@@ -71,9 +71,11 @@ def sync_environment() -> dict[str, str]:
             env[f"GIT_CONFIG_VALUE_{index}"] = helper
             index += 1
         env["GIT_CONFIG_COUNT"] = str(index)
-    if env.get("CACHE_COMPILE_BYTECODE") == "true":
+    if env.get("CACHE_COMPILE_BYTECODE") == "true" and env.get("CACHE_ENVIRONMENT_TAKEN") != "true":
         # uv compiles every installed module once, in parallel. Left to the consumers, each
         # process that starts next compiles the modules it imports for itself.
+        # Not for an environment copied from the runner: the job that left it compiled it, and
+        # uv would still visit every module (7.8 s for 30,626 files that were all up to date).
         env["UV_COMPILE_BYTECODE"] = "1"
     return env
 

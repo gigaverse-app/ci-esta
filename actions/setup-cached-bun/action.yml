@@ -91,7 +91,7 @@ runs:
       env:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
         BUN_DOWNLOADS: ${{ steps.identity.outputs.path }}
-      run: nohup python3 "$PACKAGES_SCRIPT" seed bun "$BUN_DOWNLOADS" >/dev/null 2>&1 &
+      run: nohup python3 "$PACKAGES_SCRIPT" seed bun "$BUN_DOWNLOADS" >"$RUNNER_TEMP/runner-packages-bun.log" 2>&1 &
     - id: save
       if: ${{ success() && inputs.cache-downloads == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5
