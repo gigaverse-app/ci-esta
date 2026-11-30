@@ -147,6 +147,15 @@ jobs. The [2026-11-17 measurement](benchmarks/2026-11-17-self-hosted-disk.md)
 recorded 40 seconds less setup overhead per job with this and an earlier
 service start.
 
+`setup-uv` saves that download cache after `uv cache prune --ci`, which removes
+every prebuilt wheel: the saved entry holds only wheels built from source, and
+the next job downloads the rest again. When a runner keeps packages itself, for
+example a node-local package cache that sets `UV_CACHE_DIR` before this action,
+set `download-cache: 'false'` and leave `uv-cache-path` empty. `setup-uv` then
+uses the directory already chosen and neither restores into it nor prunes it,
+so the other step saves complete packages. Give the download cache one owner
+per job.
+
 When the job starts several Python processes right after setup, such as local
 test shards, set `compile-bytecode: 'true'` and list your own source
 directories in `compile-paths` (for example `src tests`). uv installs without

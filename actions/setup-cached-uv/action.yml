@@ -28,6 +28,13 @@ inputs:
       workspace is a separate volume, set it to a path on that volume, such as
       runner.temp/setup-uv-cache, so uv links packages into .venv instead of copying them.
     default: ''
+  download-cache:
+    description: >-
+      Restore and save uv's download cache through GitHub's cache. Set to 'false' when another
+      step owns that cache, such as a runner-local package cache that has already set
+      UV_CACHE_DIR: setup-uv then neither restores into it nor prunes it after the job, and
+      with an empty uv-cache-path it keeps the directory that step chose.
+    default: 'true'
   compile-bytecode:
     description: >-
       Compile installed packages to bytecode during the sync. Worth it when several Python
@@ -53,7 +60,7 @@ runs:
     - uses: astral-sh/setup-uv@v10.0.1
       with:
         version: ${{ inputs.uv-version }}
-        enable-cache: true
+        enable-cache: ${{ inputs.download-cache }}
         prune-cache: true
         cache-local-path: ${{ inputs.uv-cache-path }}
     - id: identity

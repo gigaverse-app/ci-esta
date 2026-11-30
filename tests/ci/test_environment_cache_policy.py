@@ -32,4 +32,18 @@ def test_uv_cache_location_is_caller_owned_and_defaults_to_setup_uv():
     assert action['inputs']['uv-cache-path']['default'] == ''
     install = next(s for s in action['runs']['steps'] if 'astral-sh/setup-uv@' in s.get('uses', ''))
     assert install['with']['cache-local-path'] == '${{ inputs.uv-cache-path }}'
-    assert install['with']['enable-cache'] is True
+    assert install['with']['enable-cache'] == '${{ inputs.download-cache }}'
+
+
+def test_one_owner_for_the_download_cache():
+    """
+    Falsifies: setup-uv always restores, prunes and saves uv's download cache.
+
+    A runner-local package cache saves that directory after the job. setup-uv's post step runs
+    first and prunes every prebuilt wheel from it, so the caller must be able to turn it off.
+    Control: the default keeps GitHub's cache, as before.
+    """
+    action = yaml.safe_load(Path('actions/setup-cached-uv/action.yml').read_text())
+    assert action['inputs']['download-cache']['default'] == 'true'
+    install = next(s for s in action['runs']['steps'] if 'astral-sh/setup-uv@' in s.get('uses', ''))
+    assert install['with']['enable-cache'] == '${{ inputs.download-cache }}'
