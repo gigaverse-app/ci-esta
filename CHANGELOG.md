@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.41.4](https://github.com/gigaverse-app/ci-esta/compare/v1.41.3...v1.41.4) (2026-11-30)
+
+
+### Documentation
+
+* **adoption:** preserve producer evidence across partial reruns ([#342](https://github.com/gigaverse-app/ci-esta/issues/342)) ([b437e21](https://github.com/gigaverse-app/ci-esta/commit/b437e2159e65201784f6122eadec9ea344310ba9))
+
 ## [1.41.3](https://github.com/gigaverse-app/ci-esta/compare/v1.41.2...v1.41.3) (2026-11-30)
 
 
