@@ -85,10 +85,20 @@ runs:
         CACHE_VARIANT: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.uv-version }}-${{ inputs.cache-variant }}
         CACHE_MANIFESTS: ${{ hashFiles('**/uv.lock', '**/pyproject.toml', '**/uv.toml', '**/.python-version') }}
       run: python "$CACHE_SCRIPT" identity
+    # The ready environment an earlier job on this runner left for the same lock, interpreter and
+    # sync flags, bytecode included. The locked sync below still verifies it.
+    - id: environment
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        RUNNER_PACKAGES: ${{ inputs.runner-packages }}
+        ENVIRONMENT: venv-${{ steps.identity.outputs.key }}
+        DESTINATION: ${{ inputs.working-directory }}/.venv
+      run: python "$PACKAGES_SCRIPT" take "$ENVIRONMENT" "$DESTINATION"
     # With the runner's folder, recreating .venv is a clone of local files, which is faster than
     # downloading and unpacking an archive of it.
     - id: restore
-      if: inputs.cache-environment == 'true' && steps.packages.outputs.directory == ''
+      if: inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' && steps.environment.outputs.taken != 'true'
       uses: actions/cache/restore@v5
       continue-on-error: true
       with:
@@ -114,6 +124,15 @@ runs:
       env:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
       run: nohup python "$PACKAGES_SCRIPT" seed uv "$(uv cache dir)" >/dev/null 2>&1 &
+    # No environment for this identity on the runner yet: leave this one, the same way.
+    - if: steps.environment.outputs.publish == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        ENVIRONMENT: venv-${{ steps.identity.outputs.key }}
+        DESTINATION: ${{ inputs.working-directory }}/.venv
+      run: nohup python "$PACKAGES_SCRIPT" seed "$ENVIRONMENT" "$DESTINATION" >/dev/null 2>&1 &
     - name: Record validated cache outcome
       id: measurement
       continue-on-error: true

@@ -15,6 +15,12 @@ runner_packages = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner_packages)
 
 
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """Publishing depends on free space; the machine running these tests must not decide it."""
+    monkeypatch.setattr(runner_packages, 'roomy', lambda _root: True)
+
+
 def steps(action):
     return yaml.safe_load((ROOT / 'actions' / action / 'action.yml').read_text())['runs']['steps']
 
@@ -183,3 +189,114 @@ def test_the_environment_archive_is_not_restored_or_saved_beside_the_runner_fold
     for step in (restore, save):
         assert "steps.packages.outputs.directory == ''" in step['if']
         assert "inputs.cache-environment == 'true'" in step['if']
+
+
+def published_environment(tmp_path):
+    root = tmp_path / 'root'
+    (root / 'venv-KEY' / 'lib').mkdir(parents=True)
+    module = root / 'venv-KEY' / 'lib' / 'module.py'
+    module.write_text('x = 1')
+    os.utime(module, (1_000_000, 1_000_000))
+    return root, module
+
+
+def test_a_job_starts_from_the_environment_an_earlier_job_left(tmp_path):
+    """
+    Falsifies: every job compiles 30,000 modules again although the runner holds them compiled.
+
+    Bytecode stays valid only while a module keeps its modification time, so the copy must keep it.
+    Control: the published environment itself is untouched, and another identity finds nothing.
+    """
+    root, module = published_environment(tmp_path)
+    destination = tmp_path / 'work' / '.venv'
+    destination.parent.mkdir()
+    assert runner_packages.take('venv-KEY', destination, allowed='true', root=str(root)) is True
+    assert (destination / 'lib' / 'module.py').read_text() == 'x = 1'
+    assert (destination / 'lib' / 'module.py').stat().st_mtime == module.stat().st_mtime == 1_000_000
+    (destination / 'lib' / 'module.py').write_text('x = 2')
+    assert module.read_text() == 'x = 1'
+    assert runner_packages.take('venv-OTHER', tmp_path / 'work' / 'other', allowed='true', root=str(root)) is False
+    assert not (tmp_path / 'work' / 'other').exists()
+
+
+@pytest.mark.parametrize('case', ['existing', 'declined', 'no-root'])
+def test_an_environment_is_never_copied_over_one_or_against_the_callers_choice(tmp_path, case):
+    root, _ = published_environment(tmp_path)
+    destination = tmp_path / '.venv'
+    if case == 'existing':
+        destination.mkdir()
+    taken = runner_packages.take('venv-KEY', destination, allowed='false' if case == 'declined' else 'true',
+                                 root='' if case == 'no-root' else str(root))
+    assert taken is False
+    assert not destination.exists() or list(destination.iterdir()) == []
+
+
+def test_a_copy_that_fails_leaves_nothing_for_the_sync_to_trip_over(tmp_path, monkeypatch):
+    """Falsifies: half an environment stays in place and the job trusts it."""
+    root, _ = published_environment(tmp_path)
+    destination = tmp_path / '.venv'
+
+    def failing(command, **_):
+        Path(command[-1]).mkdir()
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(runner_packages.subprocess, 'run', failing)
+    assert runner_packages.take('venv-KEY', destination, allowed='true', root=str(root)) is False
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(('stderr', 'published'), [
+    ("cp: cannot open 'a/x.pyc.123' for reading: No such file or directory\n", True),
+    ("cp: error writing 'b/x': No space left on device\n", False),
+])
+def test_a_file_the_running_job_replaced_does_not_stop_the_publish_but_a_real_failure_does(
+    tmp_path, monkeypatch, stderr, published
+):
+    """The copy runs while the job continues, and Python writes bytecode through temporary names."""
+    source = tmp_path / 'venv'
+    source.mkdir()
+    root = tmp_path / 'root'
+    root.mkdir()
+
+    def partial(command, **_):
+        Path(command[-1]).mkdir()
+        return subprocess.CompletedProcess(command, 1, stderr=stderr)
+
+    monkeypatch.setattr(runner_packages.subprocess, 'run', partial)
+    assert runner_packages.seed('venv-KEY', source, root=str(root)) is published
+    assert [p.name for p in root.iterdir()] == (['venv-KEY'] if published else [])
+
+
+def test_nothing_is_published_once_the_runner_disk_is_half_full(tmp_path, monkeypatch):
+    """Falsifies: environments pile up until the node evicts running jobs. Control: half free publishes."""
+    source = tmp_path / 'cache'
+    source.mkdir()
+    root = tmp_path / 'root'
+    root.mkdir()
+    monkeypatch.undo()
+    usage = runner_packages.shutil.disk_usage
+    monkeypatch.setattr(runner_packages.shutil, 'disk_usage', lambda _: type(usage(root))(100, 51, 49))
+    assert runner_packages.seed('uv', source, root=str(root)) is False
+    monkeypatch.setattr(runner_packages.shutil, 'disk_usage', lambda _: type(usage(root))(100, 50, 50))
+    assert runner_packages.seed('uv', source, root=str(root)) is True
+
+
+def test_the_action_copies_the_environment_before_any_archive_and_publishes_it_after_the_sync():
+    """
+    Falsifies: the archive is downloaded over a copied environment, or the job waits for the publish.
+
+    Control: the copy and the publish name the environment by its full identity, so a changed lock,
+    interpreter or sync flag never receives another one's environment.
+    """
+    uv = steps('setup-cached-uv')
+    names = [s.get('id') for s in uv]
+    take = next(s for s in uv if s.get('id') == 'environment')
+    publish = next(s for s in uv if ' seed "$ENVIRONMENT" ' in s.get('run', ''))
+    assert names.index('identity') < names.index('environment') < names.index('restore') < names.index('sync')
+    assert uv.index(next(s for s in uv if s.get('id') == 'sync')) < uv.index(publish)
+    assert take['env']['ENVIRONMENT'] == publish['env']['ENVIRONMENT'] == 'venv-${{ steps.identity.outputs.key }}'
+    assert take['env']['RUNNER_PACKAGES'] == '${{ inputs.runner-packages }}'
+    assert "steps.environment.outputs.taken != 'true'" in next(s for s in uv if s.get('id') == 'restore')['if']
+    assert publish['if'] == "steps.environment.outputs.publish == 'true'"
+    assert publish['run'].startswith('nohup ') and publish['run'].endswith('>/dev/null 2>&1 &')
+    assert publish['continue-on-error'] is True
