@@ -17,6 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from ci_esta.github_outputs import append_outputs
 
 
+def allowed_root(allowed: str, root: str) -> bool:
+    return allowed == "true" and bool(root) and os.access(root, os.W_OK | os.X_OK)
+
+
 def directory(manager: str, *, allowed: str, root: str) -> str:
     """The manager's folder if an earlier job left one this job can write, else ''.
 
@@ -24,7 +28,7 @@ def directory(manager: str, *, allowed: str, root: str) -> str:
     files out forces every byte to disk first: 18 s for a 1.9 GB environment, against 0.1 s for
     the usual hard link from a cache beside the workspace.
     """
-    if allowed != "true" or not root:
+    if not allowed_root(allowed, root):
         return ""
     folder = Path(root) / manager
     return str(folder) if folder.is_dir() and os.access(folder, os.W_OK | os.X_OK) else ""
@@ -56,7 +60,11 @@ def main() -> None:
     root = os.environ.get("RUNNER_PACKAGES_DIR", "")
     if mode == "find":
         found = directory(manager, allowed=os.environ.get("RUNNER_PACKAGES", "true"), root=root)
+        # The workflow `env` context does not hold the runner's own variables, so the action
+        # learns from here whether there is a root to publish into.
+        publish = allowed_root(os.environ.get("RUNNER_PACKAGES", "true"), root) and not (Path(root) / manager).exists()
         append_outputs(directory=found)
+        append_outputs(publish=str(bool(publish)).lower())
         print(f"Runner-kept {manager} packages: {found or 'none yet'}")
     elif mode == "seed":
         published = seed(manager, Path(sys.argv[3]), root=root)

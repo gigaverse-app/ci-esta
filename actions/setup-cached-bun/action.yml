@@ -85,7 +85,7 @@ runs:
       run: python3 "$BUN_CACHE_SCRIPT" sync
     # No folder yet on this runner: leave this job's downloads for the next one. In the
     # background, so the job does not wait for the copy; the runner ends it with the job.
-    - if: ${{ success() && steps.packages.outputs.directory == '' && inputs.runner-packages == 'true' && env.RUNNER_PACKAGES_DIR != '' }}
+    - if: ${{ success() && steps.packages.outputs.publish == 'true' }}
       continue-on-error: true
       shell: bash
       env:

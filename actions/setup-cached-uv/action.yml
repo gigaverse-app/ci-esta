@@ -108,7 +108,7 @@ runs:
     # background, so the job does not wait for the copy; the runner ends it with the job.
     # Not after a restored .venv: uv then downloaded nothing, and an almost empty folder would send
     # the next job down the slow path this avoids.
-    - if: steps.packages.outputs.directory == '' && inputs.runner-packages == 'true' && env.RUNNER_PACKAGES_DIR != '' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.packages.outputs.publish == 'true' && steps.restore.outputs.cache-hit != 'true'
       continue-on-error: true
       shell: bash
       env:

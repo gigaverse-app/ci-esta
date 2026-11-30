@@ -83,12 +83,23 @@ def test_nothing_is_published_without_a_root_or_a_download_cache(tmp_path, root)
     assert list(target.iterdir()) == []
 
 
-def test_the_script_reports_the_folder_as_a_step_output(tmp_path):
+def outputs(tmp_path, **env):
     output = tmp_path / 'output'
-    (tmp_path / 'p' / 'bun').mkdir(parents=True)
-    env = {'PATH': os.environ['PATH'], 'GITHUB_OUTPUT': str(output), 'RUNNER_PACKAGES_DIR': str(tmp_path / 'p')}
-    subprocess.run([sys.executable, str(SCRIPT), 'find', 'bun'], check=True, env=env)
-    assert output.read_text().strip() == f"directory={tmp_path / 'p' / 'bun'}"
+    output.write_text('')
+    base = {'PATH': os.environ['PATH'], 'GITHUB_OUTPUT': str(output)}
+    subprocess.run([sys.executable, str(SCRIPT), 'find', 'bun'], check=True, env=base | env)
+    return dict(line.split('=', 1) for line in output.read_text().splitlines())
+
+
+def test_the_script_tells_the_action_whether_to_use_or_to_publish_a_folder(tmp_path):
+    """Falsifies: a job publishes over a folder, or tries to publish where no runner root exists."""
+    root = tmp_path / 'p'
+    root.mkdir()
+    assert outputs(tmp_path) == {'directory': '', 'publish': 'false'}
+    assert outputs(tmp_path, RUNNER_PACKAGES_DIR=str(root)) == {'directory': '', 'publish': 'true'}
+    assert outputs(tmp_path, RUNNER_PACKAGES_DIR=str(root), RUNNER_PACKAGES='false') == {'directory': '', 'publish': 'false'}
+    (root / 'bun').mkdir()
+    assert outputs(tmp_path, RUNNER_PACKAGES_DIR=str(root)) == {'directory': str(root / 'bun'), 'publish': 'false'}
 
 
 @pytest.mark.parametrize(('action', 'manager'), [('setup-cached-uv', 'uv'), ('setup-cached-bun', 'bun')])
@@ -102,8 +113,9 @@ def test_a_job_that_found_no_folder_publishes_one_after_installing_without_waiti
     publish = next(s for s in all_steps if f' seed {manager} ' in s.get('run', ''))
     sync = next(s for s in all_steps if s.get('id') == 'sync')
     assert all_steps.index(sync) < all_steps.index(publish)
-    assert "steps.packages.outputs.directory == ''" in publish['if']
-    assert "inputs.runner-packages == 'true'" in publish['if'] and "env.RUNNER_PACKAGES_DIR != ''" in publish['if']
+    # Not the `env` context: it does not hold the runner's own variables, so a condition on
+    # env.RUNNER_PACKAGES_DIR is always false and nothing is ever published.
+    assert "steps.packages.outputs.publish == 'true'" in publish['if'] and 'env.' not in publish['if']
     assert publish['run'].startswith('nohup ') and publish['run'].endswith('>/dev/null 2>&1 &')
     assert publish['continue-on-error'] is True
 
