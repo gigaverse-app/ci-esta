@@ -62,6 +62,12 @@ runs:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
         RUNNER_PACKAGES: ${{ inputs.runner-packages }}
       run: python "$PACKAGES_SCRIPT" uv
+    # The folder and the workspace are separate mounts, so uv's default hard link fails and it
+    # copies every file instead. A clone is instant where the filesystem supports it, and uv
+    # copies where it does not. For this install and every later uv command in the job.
+    - if: steps.packages.outputs.directory != '' && env.UV_LINK_MODE == ''
+      shell: bash
+      run: echo "UV_LINK_MODE=clone" >> "$GITHUB_ENV"
     - uses: astral-sh/setup-uv@v10.0.1
       with:
         version: ${{ inputs.uv-version }}

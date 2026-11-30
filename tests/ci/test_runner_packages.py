@@ -66,6 +66,20 @@ def test_setup_uv_never_restores_into_or_prunes_the_runner_folder():
     assert install['with']['cache-local-path'] == '${{ steps.packages.outputs.directory || inputs.uv-cache-path }}'
 
 
+def test_uv_clones_from_the_runner_folder_unless_the_caller_chose_a_link_mode():
+    """
+    Falsifies: uv keeps its default hard link, which fails across two mounts and becomes a full copy.
+
+    Measured on a 1.9 GB environment: 19 s to copy. Control: a caller's own UV_LINK_MODE is kept.
+    """
+    uv = steps('setup-cached-uv')
+    find = next(s for s in uv if s.get('id') == 'packages')
+    link = uv[uv.index(find) + 1]
+    assert link['if'] == "steps.packages.outputs.directory != '' && env.UV_LINK_MODE == ''"
+    assert link['run'] == 'echo "UV_LINK_MODE=clone" >> "$GITHUB_ENV"'
+    assert uv.index(link) < uv.index(next(s for s in uv if s.get('id') == 'sync'))
+
+
 def test_bun_installs_from_the_runner_folder_without_a_restore_or_a_save():
     """Falsifies: the job still downloads and uploads an archive of what the runner already holds."""
     bun = steps('setup-cached-bun')
