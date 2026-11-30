@@ -157,6 +157,13 @@ the folder in `RUNNER_PACKAGES_DIR`. `setup-cached-uv` then uses
 Nothing is restored before the job or uploaded after it: the first job on a
 runner downloads as usual and later jobs find the packages in place.
 
+The `.venv` archive is skipped too, whatever `cache-environment` says: with the
+packages local, uv recreates the environment by cloning files, which is faster
+than downloading an archive of it. uv is told to clone (`UV_LINK_MODE=clone`)
+unless the job already chose a link mode, because its default hard link fails
+across mounts and falls back to copying every file: 19 s for a 1.9 GB
+environment, against 0.2 s cloned.
+
 The folder replaces `uv-cache-path` and GitHub's cache for downloads. This is
 required, not an optimization: `setup-uv` saves its cache after
 `uv cache prune --ci`, which deletes every prebuilt wheel, and that would empty

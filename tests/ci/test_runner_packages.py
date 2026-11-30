@@ -93,3 +93,17 @@ def test_bun_installs_from_the_runner_folder_without_a_restore_or_a_save():
         step = next(s for s in bun if s.get('id') == name)
         assert "steps.packages.outputs.directory == ''" in step['if']
         assert "inputs.cache-downloads == 'true'" in step['if']
+
+
+def test_the_environment_archive_is_not_restored_or_saved_beside_the_runner_folder():
+    """
+    Falsifies: a job still downloads an archive of .venv although every package is on the runner.
+
+    Control: both steps keep the caller's cache-environment switch.
+    """
+    uv = steps('setup-cached-uv')
+    restore = next(s for s in uv if s.get('id') == 'restore')
+    save = next(s for s in uv if 'actions/cache/save@' in s.get('uses', ''))
+    for step in (restore, save):
+        assert "steps.packages.outputs.directory == ''" in step['if']
+        assert "inputs.cache-environment == 'true'" in step['if']

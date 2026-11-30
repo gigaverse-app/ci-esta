@@ -85,8 +85,10 @@ runs:
         CACHE_VARIANT: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.uv-version }}-${{ inputs.cache-variant }}
         CACHE_MANIFESTS: ${{ hashFiles('**/uv.lock', '**/pyproject.toml', '**/uv.toml', '**/.python-version') }}
       run: python "$CACHE_SCRIPT" identity
+    # With the runner's folder, recreating .venv is a clone of local files, which is faster than
+    # downloading and unpacking an archive of it.
     - id: restore
-      if: inputs.cache-environment == 'true'
+      if: inputs.cache-environment == 'true' && steps.packages.outputs.directory == ''
       uses: actions/cache/restore@v5
       continue-on-error: true
       with:
@@ -109,7 +111,7 @@ runs:
       env:
         MEASUREMENT_SCRIPT: ${{ github.action_path }}/../../scripts/ci/record_measurement.py
         MEASUREMENT_SCOPE: ${{ inputs.working-directory }}:${{ steps.identity.outputs.key }}
-        CACHE_ENABLED: ${{ inputs.cache-environment }}
+        CACHE_ENABLED: ${{ inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' }}
         CACHE_RESTORE_OUTCOME: ${{ steps.restore.outcome }}
         CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
         CACHE_USABLE: ${{ steps.sync.outputs.restored-usable }}
@@ -123,7 +125,7 @@ runs:
         name: ${{ steps.measurement.outputs.measurement-name }}
         path: ${{ steps.measurement.outputs.measurement-path }}
         retention-days: 7
-    - if: ${{ success() && inputs.cache-environment == 'true' && steps.restore.outputs.cache-hit != 'true' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    - if: ${{ success() && inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       uses: actions/cache/save@v5
       continue-on-error: true
       with:
