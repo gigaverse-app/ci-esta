@@ -21,6 +21,12 @@ def roomy_disk(monkeypatch):
     monkeypatch.setattr(runner_packages, 'roomy', lambda _root: True)
 
 
+def aged(folder, minutes):
+    stamp = runner_packages.time.time() - minutes * 60
+    os.utime(folder, (stamp, stamp))
+    return folder
+
+
 def steps(action):
     return yaml.safe_load((ROOT / 'actions' / action / 'action.yml').read_text())['runs']['steps']
 
@@ -267,18 +273,66 @@ def test_a_file_the_running_job_replaced_does_not_stop_the_publish_but_a_real_fa
     assert [p.name for p in root.iterdir()] == (['venv-KEY'] if published else [])
 
 
-def test_nothing_is_published_once_the_runner_disk_is_half_full(tmp_path, monkeypatch):
-    """Falsifies: environments pile up until the node evicts running jobs. Control: half free publishes."""
+def test_the_environments_used_longest_ago_make_room_and_packages_are_kept(tmp_path, monkeypatch):
+    """
+    Falsifies: once the disk is half full nothing is ever published again, or a full disk evicts jobs.
+
+    Control: removal stops as soon as there is room, so the recently used environment survives, and
+    the shared package folders are never removed.
+    """
+    root = tmp_path / 'root'
+    for name, minutes in (('venv-old', 300), ('venv-older', 600), ('venv-recent', 5), ('uv', 900), ('bun', 900)):
+        (root / name).mkdir(parents=True)
+        aged(root / name, minutes)
+    monkeypatch.setattr(runner_packages, 'roomy', lambda _root: not (root / 'venv-old').exists())
+    source = tmp_path / 'venv'
+    source.mkdir()
+    assert runner_packages.seed('venv-new', source, root=str(root)) is True
+    assert sorted(p.name for p in root.iterdir()) == ['bun', 'uv', 'venv-new', 'venv-recent']
+
+
+def test_nothing_is_published_when_removing_every_environment_leaves_no_room(tmp_path, monkeypatch):
+    """The jobs themselves fill the disk: the folder must not add to it. Control: half free publishes."""
     source = tmp_path / 'cache'
     source.mkdir()
     root = tmp_path / 'root'
-    root.mkdir()
+    (root / 'venv-kept').mkdir(parents=True)
     monkeypatch.undo()
     usage = runner_packages.shutil.disk_usage
     monkeypatch.setattr(runner_packages.shutil, 'disk_usage', lambda _: type(usage(root))(100, 51, 49))
     assert runner_packages.seed('uv', source, root=str(root)) is False
+    assert list(root.iterdir()) == []
     monkeypatch.setattr(runner_packages.shutil, 'disk_usage', lambda _: type(usage(root))(100, 50, 50))
     assert runner_packages.seed('uv', source, root=str(root)) is True
+
+
+def test_copying_an_environment_marks_it_as_used(tmp_path):
+    """Falsifies: the environment every job starts from is the first one removed."""
+    root, _ = published_environment(tmp_path)
+    before = aged(root / 'venv-KEY', 600).stat().st_mtime
+    assert runner_packages.take('venv-KEY', tmp_path / '.venv', allowed='true', root=str(root)) is True
+    assert (root / 'venv-KEY').stat().st_mtime > before + 3600
+
+
+def test_what_an_ended_job_left_half_done_is_cleared_but_work_in_progress_is_not(tmp_path):
+    """A job that ends while it publishes or removes cannot clean up after itself."""
+    root = tmp_path / 'root'
+    root.mkdir()
+    for name, minutes in (('.uv-incoming-1', 60), ('.removing-2-venv-a', 60), ('.venv-b-incoming-3', 1), ('.other', 60)):
+        (root / name).mkdir()
+        aged(root / name, minutes)
+    assert runner_packages.make_room(str(root)) is True
+    assert sorted(p.name for p in root.iterdir()) == ['.other', '.venv-b-incoming-3']
+
+
+def test_a_removed_environment_disappears_in_one_step(tmp_path, monkeypatch):
+    """Falsifies: a job copies an environment while half of its files are already deleted."""
+    root, _ = published_environment(tmp_path)
+    seen = []
+    monkeypatch.setattr(runner_packages.shutil, 'rmtree',
+                        lambda path, **_: seen.append((Path(path).name, (root / 'venv-KEY').exists())))
+    runner_packages.discard(root / 'venv-KEY')
+    assert seen == [(f'.removing-{os.getpid()}-venv-KEY', False)]
 
 
 def test_the_action_copies_the_environment_before_any_archive_and_publishes_it_after_the_sync():
