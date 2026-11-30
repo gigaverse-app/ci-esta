@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.41.2](https://github.com/gigaverse-app/ci-esta/compare/v1.41.1...v1.41.2) (2026-11-30)
+
+
+### Performance
+
+* **setup:** start from the environment an earlier job left on the runner ([#338](https://github.com/gigaverse-app/ci-esta/issues/338)) ([e616af6](https://github.com/gigaverse-app/ci-esta/commit/e616af6619c501c0397403ca448b9e1b718e7eba))
+
 ## [1.41.1](https://github.com/gigaverse-app/ci-esta/compare/v1.41.0...v1.41.1) (2026-11-30)
 
 
