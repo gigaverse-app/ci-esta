@@ -1,14 +1,18 @@
 """Native Python consumers use the same Git admission and execution contracts."""
 
+import fnmatch
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
+import yaml
 
 from ci_esta.testing.bun.execution import run_bun_tests
 from ci_esta.testing.bun.models import RunRequest, SelectionRequest
 from ci_esta.testing.bun.selection import plan_affected_tests, read_test_selection
+from ci_esta.testing.junit import BUN_SUFFIXES, plan_failure_canary
 
 
 @pytest.fixture
@@ -59,6 +63,7 @@ def test_python_api_selects_from_real_git_inputs(repository, tmp_path, path, con
         assert read_test_selection(saved, request).fallback
 
 
+# gv:test-dependency: examples/bun-tests/workflow.yml
 @pytest.mark.skipif(shutil.which("bun") is None, reason="native Bun execution runs in the required Runtime contracts job")
 def test_python_executor_retains_a_real_bun_failure(repository, tmp_path):
     version = subprocess.run(["bun", "--version"], capture_output=True, text=True, check=True).stdout.strip()
@@ -72,10 +77,22 @@ def test_python_executor_retains_a_real_bun_failure(repository, tmp_path):
     inventory.write_text(json.dumps({"schema_version": "ci-esta/bun-inventory/v1",
                                      "files": ["src/value.test.ts"], "alwaysRunFiles": []}))
     result = run_bun_tests(RunRequest(cwd=root, base=base, inventory_file=str(inventory),
-                                     policy_file="policy.json", output_directory=tmp_path / "output"))
+                                     policy_file="policy.json", output_directory=tmp_path / "bun-test-selection"))
     assert result.mode == "scoped"
     assert result.exit_code != 0
     assert result.executed_files == ["src/value.test.ts"]
+
+    # Exercise the example's artifact boundary with the JUnit that Bun actually wrote.
+    workflow = Path(__file__).resolve().parents[2] / "examples/bun-tests/workflow.yml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["tests"]["steps"]
+    resolver = next(step for step in steps if "/resolve-previous-failures@" in step.get("uses", ""))
+    upload = next(step["with"] for step in steps if "/upload-artifact@" in step.get("uses", "")
+                  and fnmatch.fnmatchcase(step["with"]["name"], resolver["with"]["artifact-pattern"]))
+    retained = [file for pattern in upload["path"].splitlines()
+                for file in tmp_path.glob(pattern.removeprefix("${{ runner.temp }}/"))]
+    assert plan_failure_canary([file for file in retained if file.suffix == ".xml"],
+                               working_directory=root, suffixes=BUN_SUFFIXES).selected_files == result.executed_files
+
 
 @pytest.mark.skipif(shutil.which('bun') is None, reason='Bun required')
 def test_preloads_and_history_preserve_fresh_execution(repository, tmp_path):

@@ -9,7 +9,10 @@ a full run; a fixed one goes on to the rest of the suite.
 It also closes a selection gap. Selection runs the tests a change can reach. A fix in a
 helper, a fixture or an unrelated module may not reach the test that failed, so
 selection alone would never re-run it and the PR could look green while that test is
-still broken. Previous failures are always re-selected, whatever the change touches.
+still broken. Reported failures within the configured file limit are re-selected even when the
+change touches none of them. The resolver defaults to 100 files. The
+[complete Bun example](../examples/bun-tests/workflow.yml) uses its inventory size
+as the limit so every runnable failed file can be returned.
 
 | Without failed-first | With failed-first |
 | --- | --- |

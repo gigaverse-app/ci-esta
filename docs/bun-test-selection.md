@@ -339,7 +339,9 @@ runtime, mode/result, and a collapsed inventory. See
 [measured impact](measured-impact.md) to add verified full/selected benchmark pairs
 without mistaking file-count reduction for a measured time saving.
 
-Upload `execution-selection.json` and `test-selection.json` even on failure.
+Upload `execution-selection.json`, `test-selection.json` and the native
+`junit-*.xml` files even on test failure. Pass the same artifact-name pattern to
+`resolve-previous-failures` so the next push can recheck those files first.
 The execution report records tested SHA/base, mode/reason/fallback, Bun version,
 complete/always-run/actual file inventories, batch statuses and wall milliseconds.
 Native timing files start empty for each invocation; previous measurements never
@@ -355,6 +357,14 @@ artifact. Source run/attempt/head identity comes from the source workflow, never
 the observer. Reporting stays outside validation; keep required jobs/gates strict.
 A selection decision is not a success receipt. This adapter never emits reusable
 completion evidence; existing receipt actions need independent full-work validation.
+
+When multiple jobs produce lane artifacts, follow the
+[partial rerun handoff](selected-gates.md#partial-reruns-and-lane-artifacts).
+`report-bun-tests` formats a native execution document with the caller's
+reporting identity. Feed it fresh execution for that attempt. Reformatting an
+older successful lane in the aggregate job would claim its tests ran again.
+For a completed-run observer, configure
+`work-selection-artifact: ci-work-selection-${{ github.event.workflow_run.run_attempt }}`.
 
 Compare selected and full runs on the same checked-out revision and runtime,
 with the same inventory, setup, batch count and flags. Retain native inventories,

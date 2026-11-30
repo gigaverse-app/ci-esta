@@ -1,12 +1,17 @@
 """Run the documented example through real planning, pytest and completion checks."""
 
+import fnmatch
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+import yaml
+
+from ci_esta.testing.gha_expressions import evaluate, evaluate_value
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "examples/pytest-shards/run_shard.py"
@@ -55,3 +60,40 @@ def test_example_retains_test_failure_and_does_not_run_empty_shards(tmp_path):
     result = subprocess.run([sys.executable, str(RUNNER)], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode != 0
     assert "Empty assigned shard" in result.stderr
+
+
+# gv:test-dependency: examples/pytest-shards/workflow.yml
+def test_partial_rerun_collects_only_the_pools_of_its_plan():
+    jobs = yaml.safe_load((RUNNER.parent / "workflow.yml").read_text())["jobs"]
+
+    def action(job, name):
+        return next(step for step in jobs[job]["steps"] if f"/{name}@" in step.get("uses", ""))
+
+    def render(template, context):
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate_value(match[1], context)), template)
+
+    plan = action("plan", "upload-artifact")
+    context = {"github": {"run_attempt": "1"}, "steps": {plan["id"]: {"outputs": {"artifact-id": "123"}}}}
+    attempt = evaluate_value(jobs["plan"]["outputs"]["attempt"], context)
+    assert attempt == "1"
+    plan_name = render(plan["with"]["name"], context)
+    context["needs"] = {"plan": {"outputs": {"attempt": attempt}}}
+    pool = action("tests", "upload-artifact")["with"]
+    layout = action("gate", "download-artifact")["with"]["pattern"]
+    learn = action("gate", "learn-test-timings")["if"]
+
+    context["matrix"] = {"pool": {"id": "a"}}
+    retained = render(pool["name"], context)
+    context["matrix"]["pool"]["id"] = "b"
+    original = render(pool["name"], context)
+    assert evaluate(learn, context)
+    context["github"]["run_attempt"] = "2"
+    assert render(action("tests", "download-artifact")["with"]["name"], context) == plan_name
+    assert render(pool["name"], context) == original and pool["overwrite"] is True
+    assert original != retained
+    assert all(fnmatch.fnmatchcase(name, render(layout, context)) for name in (original, retained))
+    assert not evaluate(learn, context)
+
+    context["needs"]["plan"]["outputs"]["attempt"] = "2"
+    assert not any(fnmatch.fnmatchcase(name, render(layout, context)) for name in (original, retained))
+    assert evaluate(learn, context)

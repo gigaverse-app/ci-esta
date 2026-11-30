@@ -39,13 +39,33 @@ jobs:
           TESTED_MERGE: ${{ steps.previous.outputs.tested-merge-sha }}
         run: git fetch --no-tags origin "$TESTED_MERGE"
       # This is your repository's complete discovery command, not a built-in Bun flag.
-      - run: bun run test:inventory > "$RUNNER_TEMP/bun-inventory.json"
+      - id: inventory
+        run: |
+          bun run test:inventory > "$RUNNER_TEMP/bun-inventory.json"
+          echo "count=$(jq '.files | length' "$RUNNER_TEMP/bun-inventory.json")" >> "$GITHUB_OUTPUT"
+      - id: failures
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: bun-test-execution-*
+          test-files: bun
+          max-files: ${{ steps.inventory.outputs.count }}
+          output: ${{ runner.temp }}/previous-bun-failures.txt
       - uses: gigaverse-app/ci-esta/actions/run-bun-tests@v1
         with:
           inventory: ${{ runner.temp }}/bun-inventory.json
           base: ${{ steps.previous.outputs.tested-merge-sha || github.event.pull_request.base.sha || github.event.before }}
+          previous-failures: ${{ steps.failures.outputs.failures-file }}
           validated-head: ${{ steps.previous.outputs.reused == 'true' && steps.previous.outputs.base-sha || '' }}
           full: ${{ github.event_name == 'pull_request' && steps.previous.outputs.reused != 'true' && 'true' || 'auto' }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bun-test-execution-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bun-test-selection/test-selection.json
+            ${{ runner.temp }}/bun-test-selection/execution-selection.json
+            ${{ runner.temp }}/bun-test-selection/junit-*.xml
+          if-no-files-found: error
       - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
         if: github.event_name == 'pull_request'
         run: 'true'
@@ -55,14 +75,7 @@ jobs:
         run: 'true'
       - uses: actions/upload-artifact@v7
         if: always()
-        with:
-          name: bun-test-execution-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/bun-test-selection/test-selection.json
-            ${{ runner.temp }}/bun-test-selection/execution-selection.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: always()
+        continue-on-error: true
         with:
           name: ci-work-selection-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bun-test-selection/ci-work-selection.json
