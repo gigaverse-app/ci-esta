@@ -13,6 +13,12 @@ inputs:
   cache-downloads:
     description: Restore/save package downloads. Disable when a fresh install is faster; frozen installation and measurements still run.
     default: 'true'
+  runner-packages:
+    description: >-
+      Use the folder a self-hosted runner keeps packages in between jobs, named by its
+      RUNNER_PACKAGES_DIR variable, as Bun's download cache; nothing is then restored or saved.
+      'false' ignores it.
+    default: 'true'
   measurement-name:
     description: Cache identity in the report; make this distinct for multiple setups in one job.
     default: Bun dependencies
@@ -36,6 +42,18 @@ runs:
       id: bun
       with:
         bun-version-file: ${{ inputs.bun-version-file }}
+    - id: packages
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        RUNNER_PACKAGES: ${{ inputs.runner-packages }}
+      run: python3 "$PACKAGES_SCRIPT" bun
+    # For this install and every later Bun command in the job.
+    - if: steps.packages.outputs.directory != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ steps.packages.outputs.directory }}
+      run: echo "BUN_INSTALL_CACHE_DIR=$PACKAGES" >> "$GITHUB_ENV"
     - id: identity
       shell: bash
       env:
@@ -45,7 +63,7 @@ runs:
         BUN_CACHE_INPUTS: ${{ hashFiles('**/bun.lock', '**/package.json', '!**/node_modules/**') }}
       run: python3 "$BUN_CACHE_SCRIPT" identity
     - id: restore
-      if: inputs.cache-downloads == 'true'
+      if: inputs.cache-downloads == 'true' && steps.packages.outputs.directory == ''
       uses: actions/cache/restore@v5
       continue-on-error: true
       with:
@@ -66,7 +84,7 @@ runs:
         BUN_WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: python3 "$BUN_CACHE_SCRIPT" sync
     - id: save
-      if: ${{ success() && inputs.cache-downloads == 'true' && steps.restore.outputs.cache-hit != 'true' }}
+      if: ${{ success() && inputs.cache-downloads == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5
       continue-on-error: true
       with:

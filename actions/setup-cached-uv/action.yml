@@ -28,6 +28,12 @@ inputs:
       workspace is a separate volume, set it to a path on that volume, such as
       runner.temp/setup-uv-cache, so uv links packages into .venv instead of copying them.
     default: ''
+  runner-packages:
+    description: >-
+      Use the folder a self-hosted runner keeps packages in between jobs, named by its
+      RUNNER_PACKAGES_DIR variable, as uv's download cache. It then takes the place of
+      uv-cache-path and of GitHub's cache for downloads, which would prune it. 'false' ignores it.
+    default: 'true'
   compile-bytecode:
     description: >-
       Compile installed packages to bytecode during the sync. Worth it when several Python
@@ -50,12 +56,26 @@ runs:
     - uses: actions/setup-python@v6
       with:
         python-version: ${{ inputs.python-version }}
+    - id: packages
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        RUNNER_PACKAGES: ${{ inputs.runner-packages }}
+      run: python "$PACKAGES_SCRIPT" uv
+    # The folder and the workspace are separate mounts, so uv's default hard link fails and it
+    # copies every file instead. A clone is instant where the filesystem supports it, and uv
+    # copies where it does not. For this install and every later uv command in the job.
+    - if: steps.packages.outputs.directory != '' && env.UV_LINK_MODE == ''
+      shell: bash
+      run: echo "UV_LINK_MODE=clone" >> "$GITHUB_ENV"
     - uses: astral-sh/setup-uv@v10.0.1
       with:
         version: ${{ inputs.uv-version }}
-        enable-cache: true
+        # setup-uv prunes every prebuilt wheel before it saves. Jobs share the runner's folder,
+        # so it must stay whole: no restore into it and no prune of it.
+        enable-cache: ${{ steps.packages.outputs.directory == '' }}
         prune-cache: true
-        cache-local-path: ${{ inputs.uv-cache-path }}
+        cache-local-path: ${{ steps.packages.outputs.directory || inputs.uv-cache-path }}
     - id: identity
       shell: bash
       env:
@@ -65,8 +85,10 @@ runs:
         CACHE_VARIANT: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.uv-version }}-${{ inputs.cache-variant }}
         CACHE_MANIFESTS: ${{ hashFiles('**/uv.lock', '**/pyproject.toml', '**/uv.toml', '**/.python-version') }}
       run: python "$CACHE_SCRIPT" identity
+    # With the runner's folder, recreating .venv is a clone of local files, which is faster than
+    # downloading and unpacking an archive of it.
     - id: restore
-      if: inputs.cache-environment == 'true'
+      if: inputs.cache-environment == 'true' && steps.packages.outputs.directory == ''
       uses: actions/cache/restore@v5
       continue-on-error: true
       with:
@@ -89,7 +111,7 @@ runs:
       env:
         MEASUREMENT_SCRIPT: ${{ github.action_path }}/../../scripts/ci/record_measurement.py
         MEASUREMENT_SCOPE: ${{ inputs.working-directory }}:${{ steps.identity.outputs.key }}
-        CACHE_ENABLED: ${{ inputs.cache-environment }}
+        CACHE_ENABLED: ${{ inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' }}
         CACHE_RESTORE_OUTCOME: ${{ steps.restore.outcome }}
         CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
         CACHE_USABLE: ${{ steps.sync.outputs.restored-usable }}
@@ -103,7 +125,7 @@ runs:
         name: ${{ steps.measurement.outputs.measurement-name }}
         path: ${{ steps.measurement.outputs.measurement-path }}
         retention-days: 7
-    - if: ${{ success() && inputs.cache-environment == 'true' && steps.restore.outputs.cache-hit != 'true' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    - if: ${{ success() && inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       uses: actions/cache/save@v5
       continue-on-error: true
       with:
