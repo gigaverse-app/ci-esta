@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.41.1](https://github.com/gigaverse-app/ci-esta/compare/v1.41.0...v1.41.1) (2026-11-30)
+
+
+### Bug fixes
+
+* **setup:** keep the first job on a runner fast and fill its folder afterwards ([#336](https://github.com/gigaverse-app/ci-esta/issues/336)) ([0eedd98](https://github.com/gigaverse-app/ci-esta/commit/0eedd981d65b5084854028c0ef0398a5dde359c0))
+
 ## [1.41.0](https://github.com/gigaverse-app/ci-esta/compare/v1.40.0...v1.41.0) (2026-11-30)
 
 
