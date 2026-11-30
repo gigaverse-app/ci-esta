@@ -171,6 +171,21 @@ unless the job already chose a link mode, because its default hard link fails
 across mounts and falls back to copying every file: 19 s for a 1.9 GB
 environment, against 0.2 s cloned.
 
+The runner keeps ready environments the same way. After its locked sync a job
+publishes its `.venv` as `$RUNNER_PACKAGES_DIR/venv-<identity>`, where the
+identity is the one the `.venv` archive uses (lock, interpreter, sync flags,
+checkout path), with `-compiled` appended when the job compiled bytecode. A
+later job with the same identity starts from a clone of it, and the locked sync
+verifies it as always. uv is not asked to compile such an environment again:
+its bytecode arrived with it, and uv would still visit every module. Measured
+on 30 November 2026 for a 2.4 GB environment of 30,626 modules: the copy took
+2.1 s and the whole setup step 6 s, against 11 to 15 s when uv installed and
+compiled it. A changed lock has a new identity, so that job installs from the
+package folder and publishes the new environment. Nothing is published once
+half the runner's disk is in use, because nothing prunes the folder; it lives
+as long as the runner's disk does. Each publish writes its result to
+`$RUNNER_TEMP/runner-packages-*.log`.
+
 The folder replaces `uv-cache-path` and GitHub's cache for downloads. This is
 required, not an optimization: `setup-uv` saves its cache after
 `uv cache prune --ci`, which deletes every prebuilt wheel, and that would empty
