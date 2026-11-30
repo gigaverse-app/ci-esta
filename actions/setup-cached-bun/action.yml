@@ -47,7 +47,7 @@ runs:
       env:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
         RUNNER_PACKAGES: ${{ inputs.runner-packages }}
-      run: python3 "$PACKAGES_SCRIPT" bun
+      run: python3 "$PACKAGES_SCRIPT" find bun
     # For this install and every later Bun command in the job.
     - if: steps.packages.outputs.directory != ''
       shell: bash
@@ -83,6 +83,15 @@ runs:
         BUN_CACHE_SCRIPT: ${{ github.action_path }}/../../scripts/ci/bun_cache.py
         BUN_WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: python3 "$BUN_CACHE_SCRIPT" sync
+    # No folder yet on this runner: leave this job's downloads for the next one. In the
+    # background, so the job does not wait for the copy; the runner ends it with the job.
+    - if: ${{ success() && steps.packages.outputs.directory == '' && inputs.runner-packages == 'true' && env.RUNNER_PACKAGES_DIR != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        BUN_DOWNLOADS: ${{ steps.identity.outputs.path }}
+      run: nohup python3 "$PACKAGES_SCRIPT" seed bun "$BUN_DOWNLOADS" >/dev/null 2>&1 &
     - id: save
       if: ${{ success() && inputs.cache-downloads == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5

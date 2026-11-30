@@ -154,8 +154,15 @@ for example a directory of the node mounted into every runner pod. It announces
 the folder in `RUNNER_PACKAGES_DIR`. `setup-cached-uv` then uses
 `$RUNNER_PACKAGES_DIR/uv` as uv's download cache and `setup-cached-bun` uses
 `$RUNNER_PACKAGES_DIR/bun` as Bun's, for the install and for the rest of the job.
-Nothing is restored before the job or uploaded after it: the first job on a
-runner downloads as usual and later jobs find the packages in place.
+Nothing is restored before such a job or uploaded after it.
+
+A job that finds no folder yet installs exactly as it would on any runner, and
+then publishes a copy of its download cache as the folder, in the background,
+for the jobs that follow. The copy is built beside the folder and renamed into
+place, so no job sees part of it, and an existing folder is never replaced. The
+first job must not download straight into an empty folder: cloning files that
+were just written waits for them to reach the disk, which took 18 s for a 1.9 GB
+environment on 30 November 2026, against 0.1 s for the usual hard link.
 
 The `.venv` archive is skipped too, whatever `cache-environment` says: with the
 packages local, uv recreates the environment by cloning files, which is faster
