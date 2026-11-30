@@ -122,7 +122,7 @@ def test_a_job_that_found_no_folder_publishes_one_after_installing_without_waiti
     # Not the `env` context: it does not hold the runner's own variables, so a condition on
     # env.RUNNER_PACKAGES_DIR is always false and nothing is ever published.
     assert "steps.packages.outputs.publish == 'true'" in publish['if'] and 'env.' not in publish['if']
-    assert publish['run'].startswith('nohup ') and publish['run'].endswith('>/dev/null 2>&1 &')
+    assert publish['run'].startswith('nohup ') and publish['run'].endswith('.log" 2>&1 &')
     assert publish['continue-on-error'] is True
 
 
@@ -299,7 +299,7 @@ def test_the_action_copies_the_environment_before_any_archive_and_publishes_it_a
     assert take['env']['RUNNER_PACKAGES'] == '${{ inputs.runner-packages }}'
     assert "steps.environment.outputs.taken != 'true'" in next(s for s in uv if s.get('id') == 'restore')['if']
     assert publish['if'] == "steps.environment.outputs.publish == 'true'"
-    assert publish['run'].startswith('nohup ') and publish['run'].endswith('>/dev/null 2>&1 &')
+    assert publish['run'].startswith('nohup ') and publish['run'].endswith('.log" 2>&1 &')
     assert publish['continue-on-error'] is True
 
 
