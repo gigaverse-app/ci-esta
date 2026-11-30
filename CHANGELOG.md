@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.41.0](https://github.com/gigaverse-app/ci-esta/compare/v1.40.0...v1.41.0) (2026-11-30)
+
+
+### Features
+
+* **setup:** install from the folder a runner keeps packages in ([#334](https://github.com/gigaverse-app/ci-esta/issues/334)) ([ecd103b](https://github.com/gigaverse-app/ci-esta/commit/ecd103b5274b43da7b4a9e3ca4fe2922d3cff974))
+
 ## [1.40.0](https://github.com/gigaverse-app/ci-esta/compare/v1.39.0...v1.40.0) (2026-11-27)
 
 
