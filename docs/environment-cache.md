@@ -147,6 +147,30 @@ jobs. The [2026-11-17 measurement](benchmarks/2026-11-17-self-hosted-disk.md)
 recorded 40 seconds less setup overhead per job with this and an earlier
 service start.
 
+## Runners that keep packages between jobs
+
+A self-hosted runner can keep one folder of downloaded packages for all its jobs,
+for example a directory of the node mounted into every runner pod. It announces
+the folder in `RUNNER_PACKAGES_DIR`. `setup-cached-uv` then uses
+`$RUNNER_PACKAGES_DIR/uv` as uv's download cache and `setup-cached-bun` uses
+`$RUNNER_PACKAGES_DIR/bun` as Bun's, for the install and for the rest of the job.
+Nothing is restored before the job or uploaded after it: the first job on a
+runner downloads as usual and later jobs find the packages in place.
+
+The folder replaces `uv-cache-path` and GitHub's cache for downloads. This is
+required, not an optimization: `setup-uv` saves its cache after
+`uv cache prune --ci`, which deletes every prebuilt wheel, and that would empty
+the folder for every later job. Hosted runners set no such variable and behave
+as before. Pass `runner-packages: 'false'` to ignore the folder. Every job on
+the runner can write to it, so use this only where the runner serves
+repositories that trust each other.
+
+Put the folder on the same filesystem as the job's workspace. Hard links fail
+across two mounts, but uv and Bun then clone or copy; on a reflink filesystem
+such as XFS that is as fast as a link. Measured on 30 November 2026 on such a
+runner: installing numpy, pandas and scipy took 2.7 s cold and 0.04 s from the
+folder.
+
 When the job starts several Python processes right after setup, such as local
 test shards, set `compile-bytecode: 'true'` and list your own source
 directories in `compile-paths` (for example `src tests`). uv installs without

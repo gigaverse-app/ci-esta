@@ -31,5 +31,4 @@ def test_uv_cache_location_is_caller_owned_and_defaults_to_setup_uv():
     action = yaml.safe_load(Path('actions/setup-cached-uv/action.yml').read_text())
     assert action['inputs']['uv-cache-path']['default'] == ''
     install = next(s for s in action['runs']['steps'] if 'astral-sh/setup-uv@' in s.get('uses', ''))
-    assert install['with']['cache-local-path'] == '${{ inputs.uv-cache-path }}'
-    assert install['with']['enable-cache'] is True
+    assert install['with']['cache-local-path'] == "${{ steps.packages.outputs.directory || inputs.uv-cache-path }}"

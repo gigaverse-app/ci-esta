@@ -28,6 +28,12 @@ inputs:
       workspace is a separate volume, set it to a path on that volume, such as
       runner.temp/setup-uv-cache, so uv links packages into .venv instead of copying them.
     default: ''
+  runner-packages:
+    description: >-
+      Use the folder a self-hosted runner keeps packages in between jobs, named by its
+      RUNNER_PACKAGES_DIR variable, as uv's download cache. It then takes the place of
+      uv-cache-path and of GitHub's cache for downloads, which would prune it. 'false' ignores it.
+    default: 'true'
   compile-bytecode:
     description: >-
       Compile installed packages to bytecode during the sync. Worth it when several Python
@@ -50,12 +56,20 @@ runs:
     - uses: actions/setup-python@v6
       with:
         python-version: ${{ inputs.python-version }}
+    - id: packages
+      shell: bash
+      env:
+        PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
+        RUNNER_PACKAGES: ${{ inputs.runner-packages }}
+      run: python "$PACKAGES_SCRIPT" uv
     - uses: astral-sh/setup-uv@v10.0.1
       with:
         version: ${{ inputs.uv-version }}
-        enable-cache: true
+        # setup-uv prunes every prebuilt wheel before it saves. Jobs share the runner's folder,
+        # so it must stay whole: no restore into it and no prune of it.
+        enable-cache: ${{ steps.packages.outputs.directory == '' }}
         prune-cache: true
-        cache-local-path: ${{ inputs.uv-cache-path }}
+        cache-local-path: ${{ steps.packages.outputs.directory || inputs.uv-cache-path }}
     - id: identity
       shell: bash
       env:
