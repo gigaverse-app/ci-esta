@@ -26,9 +26,43 @@ def allowed_root(allowed: str, root: str) -> bool:
 
 
 def roomy(root: str) -> bool:
-    """Publish only while half the runner's disk is free: jobs need the rest, and nothing prunes."""
+    """Half the runner's disk stays free: jobs need the rest."""
     usage = shutil.disk_usage(root)
     return usage.free * 2 >= usage.total
+
+
+def discard(folder: Path) -> None:
+    """Remove a folder so that no job ever sees part of it: renamed away first, then deleted."""
+    doomed = folder.with_name(f".removing-{os.getpid()}-{folder.name}")
+    try:
+        os.rename(folder, doomed)
+    except OSError:
+        return  # Another job removed it first.
+    shutil.rmtree(doomed, ignore_errors=True)
+
+
+def make_room(root: str) -> bool:
+    """Remove the environments used longest ago until half the disk is free; say whether it is.
+
+    Also removes what a publish or a removal left behind when its job ended under it. Downloaded
+    packages are kept: they are shared by every environment and far smaller than the environments.
+    """
+    abandoned = time.time() - 30 * 60
+    for leftover in Path(root).glob(".*"):
+        if ("-incoming-" in leftover.name or leftover.name.startswith(".removing-")) and used(leftover) < abandoned:
+            shutil.rmtree(leftover, ignore_errors=True)
+    for environment in sorted(Path(root).glob("venv-*"), key=used):
+        if roomy(root):
+            break
+        discard(environment)
+    return roomy(root)
+
+
+def used(folder: Path) -> float:
+    try:
+        return folder.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def directory(manager: str, *, allowed: str, root: str) -> str:
@@ -51,7 +85,7 @@ def seed(manager: str, source: Path, *, root: str) -> bool:
     A plain copy, not a clone: cloning would wait for the source to reach the disk.
     """
     folder = Path(root) / manager
-    if not root or folder.exists() or not source.is_dir() or not roomy(root):
+    if not root or folder.exists() or not source.is_dir() or not make_room(root):
         return False
     staging = Path(root) / f".{manager}-incoming-{os.getpid()}"
     try:
@@ -81,6 +115,8 @@ def take(name: str, destination: Path, *, allowed: str, root: str) -> bool:
     folder = directory(name, allowed=allowed, root=root)
     if not folder or destination.exists():
         return False
+    # Marks the environment as used now, which is what make_room orders by.
+    os.utime(folder)
     copied = subprocess.run(["cp", "-a", "--reflink=auto", folder, str(destination)], check=False)
     if copied.returncode:
         # The caller installs from scratch, as on a runner that kept nothing.

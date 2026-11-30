@@ -181,9 +181,10 @@ its bytecode arrived with it, and uv would still visit every module. Measured
 on 30 November 2026 for a 2.4 GB environment of 30,626 modules: the copy took
 2.1 s and the whole setup step 6 s, against 11 to 15 s when uv installed and
 compiled it. A changed lock has a new identity, so that job installs from the
-package folder and publishes the new environment. Nothing is published once
-half the runner's disk is in use, because nothing prunes the folder; it lives
-as long as the runner's disk does. Each publish writes its result to
+package folder and publishes the new environment. Half the runner's disk stays
+free for the jobs: before a publish, the environments used longest ago are
+removed until it is, and if that is not enough nothing is published. The
+downloaded packages are kept, since every environment shares them. Each publish writes its result to
 `$RUNNER_TEMP/runner-packages-*.log`.
 
 The folder replaces `uv-cache-path` and GitHub's cache for downloads. This is
