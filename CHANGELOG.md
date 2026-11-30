@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.41.3](https://github.com/gigaverse-app/ci-esta/compare/v1.41.2...v1.41.3) (2026-11-30)
+
+
+### Bug fixes
+
+* **setup:** make room on the runner by removing the environments used longest ago ([#340](https://github.com/gigaverse-app/ci-esta/issues/340)) ([c28885b](https://github.com/gigaverse-app/ci-esta/commit/c28885b715fe7a41e3c66030e352ddb75c97b061))
+
 ## [1.41.2](https://github.com/gigaverse-app/ci-esta/compare/v1.41.1...v1.41.2) (2026-11-30)
 
 
