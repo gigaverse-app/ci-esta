@@ -294,9 +294,31 @@ def test_the_action_copies_the_environment_before_any_archive_and_publishes_it_a
     publish = next(s for s in uv if ' seed "$ENVIRONMENT" ' in s.get('run', ''))
     assert names.index('identity') < names.index('environment') < names.index('restore') < names.index('sync')
     assert uv.index(next(s for s in uv if s.get('id') == 'sync')) < uv.index(publish)
-    assert take['env']['ENVIRONMENT'] == publish['env']['ENVIRONMENT'] == 'venv-${{ steps.identity.outputs.key }}'
+    name = "venv-${{ steps.identity.outputs.key }}${{ inputs.compile-bytecode == 'true' && '-compiled' || '' }}"
+    assert take['env']['ENVIRONMENT'] == publish['env']['ENVIRONMENT'] == name
     assert take['env']['RUNNER_PACKAGES'] == '${{ inputs.runner-packages }}'
     assert "steps.environment.outputs.taken != 'true'" in next(s for s in uv if s.get('id') == 'restore')['if']
     assert publish['if'] == "steps.environment.outputs.publish == 'true'"
     assert publish['run'].startswith('nohup ') and publish['run'].endswith('>/dev/null 2>&1 &')
     assert publish['continue-on-error'] is True
+
+
+@pytest.mark.parametrize(('requested', 'taken', 'compiles'), [
+    ('true', 'false', True), ('true', '', True), ('true', 'true', False), ('false', 'false', False),
+])
+def test_a_copied_environment_is_not_compiled_again(monkeypatch, requested, taken, compiles):
+    """
+    Falsifies: uv walks all 30,626 modules of an environment that arrived compiled (7.8 s measured).
+
+    Control: an environment installed in this job is compiled when the caller asked for it, and
+    the action passes the sync whether the environment was copied.
+    """
+    spec = importlib.util.spec_from_file_location('environment_cache', ROOT / 'scripts/ci/environment_cache.py')
+    environment_cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(environment_cache)
+    monkeypatch.delenv('UV_COMPILE_BYTECODE', raising=False)
+    monkeypatch.setenv('CACHE_COMPILE_BYTECODE', requested)
+    monkeypatch.setenv('CACHE_ENVIRONMENT_TAKEN', taken)
+    assert ('UV_COMPILE_BYTECODE' in environment_cache.sync_environment()) is compiles
+    sync = next(s for s in steps('setup-cached-uv') if s.get('id') == 'sync')
+    assert sync['env']['CACHE_ENVIRONMENT_TAKEN'] == '${{ steps.environment.outputs.taken }}'
