@@ -39,6 +39,10 @@ human keeps merging, required-check settings, runner groups and secrets.
   the lanes' roots first: it lists every undeclared reader, declarations no test reaches and directories
   to merge in one run. Run it again before opening the PR and act on every line it prints.
   Add `ci-esta bun-declarations --strict --root …` to a CI job with Bun installed so the result stays clean.
+- When jobs exchange evidence, forward each producer's uploaded artifact identity through job and
+  reusable-workflow outputs. Test a partial rerun on the adoption PR. The gate must accept retained
+  successful siblings and fail on missing required proof. Attribute retained work to its producing
+  attempt. Follow the [partial rerun recipe](https://ci-esta.readthedocs.io/en/latest/docs/selected-gates.md#partial-reruns-and-lane-artifacts).
 - **Re-run what failed first** whenever selection runs: `resolve-previous-failures` (Bun or pytest JUnit) feeds
   `run-bun-tests` `previous-failures`, or the pytest changed-files list plus `ci-esta-pytest canary-run`. Previous
   failures are re-selected even when untouched, and a still-red PR stops after that batch. Upload each run's JUnit so the

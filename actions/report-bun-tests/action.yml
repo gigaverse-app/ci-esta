@@ -1,5 +1,7 @@
 name: Report custom Bun execution
-description: Convert an existing Bun runner's measured execution document into CI-esta work-selection evidence. Does not select or execute tests.
+description: >-
+  Format fresh Bun execution for the calling workflow run and attempt.
+  On a partial rerun, keep the original report for any retained lane and record its verified result as reused in the aggregate.
 inputs:
   execution-file:
     description: JSON file matching the run-bun-tests execution shape (mode, reason, testedSha, bunVersion, totalFiles, executedFiles, durationMs, exitCode).

@@ -13,6 +13,7 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
+      attempt: ${{ steps.upload.outputs.artifact-id && github.run_attempt }}
       pools: ${{ steps.pools.outputs.pools }}
       shards: ${{ steps.inventory.outputs.shards }}
     steps:
@@ -45,8 +46,9 @@ jobs:
           shards: ${{ steps.inventory.outputs.shards }}
           shards-per-runner: ${{ env.SHARDS_PER_RUNNER }}
       - uses: actions/upload-artifact@v7
+        id: upload
         with:
-          name: pytest-plan
+          name: pytest-plan-${{ github.run_attempt }}
           path: splits/
           if-no-files-found: error
   tests:
@@ -64,7 +66,9 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
-          name: pytest-plan
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: pytest-plan-${{ needs.plan.outputs.attempt }}
           path: splits/
       - name: Execute this pool
         env:
@@ -84,7 +88,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pytest-pool-${{ matrix.pool.id }}
+          name: pytest-pool-${{ needs.plan.outputs.attempt }}-${{ matrix.pool.id }}
+          overwrite: true
           path: |
             junit-group-*.xml
             pytest-status-group-*
@@ -106,13 +111,18 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
-          pattern: pytest-pool-*
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: pytest-pool-${{ needs.plan.outputs.attempt }}-*
           merge-multiple: true
       - uses: gigaverse-app/ci-esta/actions/verify-pytest-completion@v1
         env:
           PLAN_SHARD_COUNT: ${{ needs.plan.outputs.shards }}
           PLAN_MODE: full
+      # Aggregated XML on a partial rerun can include timings from retained pools.
       - uses: gigaverse-app/ci-esta/actions/learn-test-timings@v1
+        if: needs.plan.outputs.attempt == github.run_attempt
+        continue-on-error: true
         with:
           junit-pattern: junit-group-*.xml
           artifact-name: pytest-file-costs

@@ -44,6 +44,65 @@ only when every corresponding value is the boolean `false`. The existing
 `required` boolean-map input remains available for receipt-based admission.
 Do not combine receipt reuse with the lane example by silently omitting jobs.
 
+## Partial reruns and lane artifacts
+
+GitHub retains successful prerequisite jobs and their outputs when you rerun a failed
+job or an individual lane. For a gate that needs only the job verdicts, pass
+`toJSON(needs)` directly to `validation-gate`. Each producer can verify its own
+inventory and required work before it succeeds. This avoids a second download.
+
+When a downstream job needs the files (for example, to combine coverage), include the
+lane and producing attempt in the artifact name. Expose the attempt as a job output
+only after a successful upload. A download by exact name then either retrieves that
+producer's artifact or fails. For example, these are excerpts from two jobs:
+
+```yaml
+# In the contracts job, after its required checks
+outputs:
+  evidence-attempt: ${{ steps.upload.outputs.artifact-id && github.run_attempt }}
+steps:
+  - id: upload
+    uses: actions/upload-artifact@v7
+    with:
+      name: contracts-${{ github.run_attempt }}
+      path: ${{ runner.temp }}/contracts/
+      if-no-files-found: error
+```
+
+```yaml
+# In a job that needs the contracts files
+needs: contracts
+permissions:
+  actions: read
+steps:
+  - uses: actions/download-artifact@v8
+    with:
+      github-token: ${{ github.token }}
+      run-id: ${{ github.run_id }}
+      name: contracts-${{ needs.contracts.outputs.evidence-attempt }}
+      path: ${{ runner.temp }}/contracts/
+```
+
+Forward the producer output through `on.workflow_call.outputs` at each reusable
+workflow boundary. Give each independently routed lane its own output. A matrix
+cannot aggregate all its cells into a single output of the same name. For a dynamic
+matrix, the [pytest example](../examples/pytest-shards/workflow.yml) scopes pool
+artifacts to one producer plan and verifies the complete shard inventory after download.
+
+A successful download establishes transport. Before accepting a lane as complete,
+check its required job result and validate the checkout, inventory and completion
+evidence against the producing run and attempt. Only waive a planned skip after a
+successful planner explicitly selected it. In an aggregate work-selection report,
+use the aggregate's run, attempt and source head. Record an earlier successful lane
+as `reused` with a reference to its validated evidence and omit fresh execution
+counts and durations for it. Keep the original producer report available.
+
+On the adoption PR, rerun one producer with a successful sibling. Verify that the
+gate accepts both, the report credits only the rerun lane with fresh execution, and
+a missing or mismatched required artifact fails verification. A hosted run exercised
+this with functional tests from attempt 2 and contract tests from attempt 1.
+[GitHub rerun options](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) · [Mobile partial rerun](https://github.com/gigaverse-app/gigaverse-mobile/actions/runs/46443069239/attempts/2)
+
 Keep the aggregate contract synchronized with actual job routing:
 
 ```bash

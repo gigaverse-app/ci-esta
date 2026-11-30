@@ -26,10 +26,14 @@ It is for ordinary independent pytest files in `tests/` in a uv project.
 
 If there are fewer files than requested shards, the plan uses only nonempty
 groups. New or unmeasured files get fallback costs and remain in the inventory.
-The same plan artifact is downloaded by every pool. Timing cache misses merely
+Every pool downloads the plan from the attempt that produced it. Rerunning one
+pool replaces only that pool’s results for that plan. A new plan gets its own
+pool artifacts, so its gate cannot accidentally collect shards from an older layout. Timing cache misses merely
 affect balance; they do not remove tests. Both per-pool and global completion
-checks run before a successful result, and learned costs are saved only from a
-successful default-branch push. Separate timing keys for different OS, interpreter,
+checks run before a successful result. Timing feedback is advisory and runs
+when the plan was produced in this attempt, so a gate rerun cannot republish
+retained XML as fresh observations. Trusted default-branch pushes can publish
+shared timing checkpoints. Separate timing keys for different OS, interpreter,
 dependency and service variants.
 
 Use your actual pytest flags in the runner command. Tests that share a database,
