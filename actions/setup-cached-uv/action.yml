@@ -125,7 +125,7 @@ runs:
       shell: bash
       env:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
-      run: nohup python "$PACKAGES_SCRIPT" seed uv "$(uv cache dir)" >/dev/null 2>&1 &
+      run: nohup python "$PACKAGES_SCRIPT" seed uv "$(uv cache dir)" >"$RUNNER_TEMP/runner-packages-uv.log" 2>&1 &
     # No environment for this identity on the runner yet: leave this one, the same way.
     - if: steps.environment.outputs.publish == 'true'
       continue-on-error: true
@@ -134,7 +134,7 @@ runs:
         PACKAGES_SCRIPT: ${{ github.action_path }}/../../scripts/ci/runner_packages.py
         ENVIRONMENT: venv-${{ steps.identity.outputs.key }}${{ inputs.compile-bytecode == 'true' && '-compiled' || '' }}
         DESTINATION: ${{ inputs.working-directory }}/.venv
-      run: nohup python "$PACKAGES_SCRIPT" seed "$ENVIRONMENT" "$DESTINATION" >/dev/null 2>&1 &
+      run: nohup python "$PACKAGES_SCRIPT" seed "$ENVIRONMENT" "$DESTINATION" >"$RUNNER_TEMP/runner-packages-environment.log" 2>&1 &
     - name: Record validated cache outcome
       id: measurement
       continue-on-error: true

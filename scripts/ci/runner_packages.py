@@ -60,11 +60,13 @@ def seed(manager: str, source: Path, *, root: str) -> bool:
         # The job keeps running while this copies. A file it replaced meanwhile, such as bytecode
         # Python writes through a temporary name, is gone when cp opens it; the rest is complete.
         if copied.returncode and not all("No such file or directory" in line for line in copied.stderr.splitlines()):
+            print(f"Copy failed with status {copied.returncode}: {copied.stderr[-2000:]}")
             return False
         os.rename(staging, folder)
         return True
-    except OSError:
+    except OSError as error:
         # Another job published first, or the disk is full.
+        print(f"Not published: {error}")
         return False
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -106,8 +108,9 @@ def main() -> None:
         append_outputs(publish=str(bool(publish)).lower())
         print(f"Runner-kept environment: {'copied in %.1f s' % (time.monotonic() - started) if taken else 'none yet'}")
     elif mode == "seed":
+        started = time.monotonic()
         published = seed(manager, Path(sys.argv[3]), root=root)
-        print(f"Runner-kept {manager} packages published: {published}")
+        print(f"Runner-kept {manager} published: {published} after {time.monotonic() - started:.1f} s", flush=True)
     else:
         raise ValueError(f"Unknown operation: {mode}")
 
