@@ -69,3 +69,15 @@ jobs:
     assert sentinel.read_text() == "preserve"
     assert not (consumer / "uv.lock").exists()
     assert not list(tmp_path.glob("**/site-packages/ci_esta*")), "run checked-out source, no package build"
+    # Once stamped for this checkout and lockfile, repeat invocations bypass uv completely.
+    assert (tmp_path / "ci-esta-reporting-runtime" / ".ci-esta-runtime-stamp").is_file()
+    shim_dir = tmp_path / "no-uv"
+    shim_dir.mkdir()
+    failing_uv = shim_dir / "uv"
+    failing_uv.write_text("#!/bin/sh\necho 'uv should not be invoked when runtime stamp matches' >&2\nexit 99\n")
+    failing_uv.chmod(0o755)
+    no_uv_env = dict(env, PATH=f"{shim_dir}{os.pathsep}{env['PATH']}")
+    fast = subprocess.run([shutil.which("bash"), helper.as_posix(), "ci_esta.cli", "--version"],
+                          cwd=consumer, env=no_uv_env, capture_output=True, text=True)
+    assert fast.returncode == 0, fast.stderr
+    assert fast.stdout.strip() == f"ci-esta {source_version} (source)"

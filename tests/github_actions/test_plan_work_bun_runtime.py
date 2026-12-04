@@ -65,6 +65,86 @@ def test_the_action_installs_bun_only_when_needed_and_never_fails_planning_on_it
     assert names.index("bun") < names.index(setup["uses"]) < names.index("plan")
     assert setup["if"] == "${{ steps.bun.outputs.install == 'true' }}"
     assert setup["continue-on-error"] is True
-    # Both steps run in one uv environment, so the decision adds no second install.
+    # Both steps share the locked tool-runtime helper, so the decision adds no second sync or build.
     decide_step, plan_step = (next(step for step in steps if step.get("id") == name) for name in ("bun", "plan"))
-    assert decide_step["run"].split("python -m")[0] == plan_step["run"].split("python -m")[0]
+    assert 'scripts/ci/tool-runtime.sh' in decide_step["run"]
+    assert 'scripts/ci/tool-runtime.sh' in plan_step["run"]
+
+
+def test_bun_is_skipped_when_no_configured_or_inferred_lane_owns_js_tests(tmp_path, monkeypatch):
+    # A Python repository with helper Node tests outside its configured lane roots does not need Bun.
+    repo = tmp_path / "repo"
+    files = {
+        "tests/test_app.py": "def test_app(): pass\n",
+        "counter/test/tally.test.js": "// node --test helper\n",
+        ".github/test-lanes.json": (
+            '{"graph": {"module_roots": ["src"], "test_roots": ["tests"]},'
+            ' "lanes": {"tests": {"roots": ["tests"]}}}\n'
+        ),
+    }
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name, content in files.items():
+        write(repo, name, content)
+    commit(repo)
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: None)
+    output = tmp_path / "out-skip"
+    assert (
+        runtime.main(["--repo", str(repo), "--config", ".github/test-lanes.json", "--github-output", str(output)])
+        == 0
+    )
+    assert dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()) == {"install": "false"}
+
+    # Once a lane root covers the JS/TS test file, Bun is installed.
+    write(
+        repo,
+        ".github/test-lanes.json",
+        '{"graph": {"module_roots": ["src"], "test_roots": ["tests", "counter"]},'
+        ' "lanes": {"tests": {"roots": ["tests", "counter"]}}}\n',
+    )
+    commit(repo)
+    output_install = tmp_path / "out-install"
+    assert (
+        runtime.main(
+            ["--repo", str(repo), "--config", ".github/test-lanes.json", "--github-output", str(output_install)]
+        )
+        == 0
+    )
+    assert dict(line.split("=", 1) for line in output_install.read_text(encoding="utf-8").splitlines()) == {
+        "install": "true",
+        "version-file": "",
+    }
+
+
+
+def test_bun_is_skipped_when_inferred_workflow_lanes_do_not_cover_js_tests(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    workflow = """on: pull_request
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  tests:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).tests }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: uv run pytest tests
+"""
+    files = {
+        "tests/test_app.py": "def test_app(): pass\n",
+        "report/publish.test.cjs": "// node --test helper\n",
+        ".github/workflows/ci.yml": workflow,
+    }
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name, content in files.items():
+        write(repo, name, content)
+    commit(repo)
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: None)
+    output = tmp_path / "out-inferred"
+    assert runtime.main(["--repo", str(repo), "--github-output", str(output)]) == 0
+    assert dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()) == {"install": "false"}

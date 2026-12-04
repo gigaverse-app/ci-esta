@@ -68,7 +68,7 @@ def test_actual_action_shell_calls_shipped_planner(tmp_path, use_defaults):
     args = configure(tmp_path)
     root = Path(__file__).resolve().parents[2]
     action = yaml.safe_load((root / "actions/plan-test-policy/action.yml").read_text())
-    step = action["runs"]["steps"][1]
+    step = next(item for item in action["runs"]["steps"] if item.get("id") == "plan")
     # Only the remote setup boundary is substituted. Execute the exact shipped
     # action shell and planner using the installed package, with no application deps.
     shim = tmp_path / "uv"

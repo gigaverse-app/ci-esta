@@ -29,3 +29,33 @@ def test_canary_installs_uv_only_when_the_caller_has_none(tmp_path: Path, existi
     assert output.read_text().strip() == f"available={'true' if existing else 'false'}"
     if existing:
         assert subprocess.check_output([str(binary)], text=True).strip() == "caller-pinned-uv"
+
+
+
+@pytest.mark.parametrize(
+    "action_name",
+    [
+        "learn-test-timings",
+        "restore-test-timings",
+        "plan-work",
+        "plan-pytest-shards",
+        "plan-runner-pools",
+        "check-test-policy",
+        "plan-test-policy",
+        "test-budget",
+        "report-bun-tests",
+        "run-bun-tests",
+        "promote-merged-pr-timings",
+        "collect-pytest-changes",
+        "pytest-timings",
+        "ci-observability-enrichment",
+    ],
+)
+def test_composite_actions_reuse_caller_uv_when_available(action_name: str) -> None:
+    action = yaml.safe_load((Path("actions") / action_name / "action.yml").read_text(encoding="utf-8"))
+    steps = action["runs"]["steps"]
+    discovery = next((step for step in steps if step.get("id") == "caller-uv"), None)
+    assert discovery is not None, f"{action_name} must discover caller uv"
+    setup = next(step for step in steps if "setup-uv@" in str(step.get("uses", "")))
+    assert steps.index(discovery) < steps.index(setup)
+    assert setup["if"] == "${{ steps.caller-uv.outputs.available != 'true' }}"
