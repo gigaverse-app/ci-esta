@@ -183,6 +183,70 @@ def test_default_job_names_follow_githubs_matrix_naming(tmp_path):
     check_reuse(tmp_path, workflow)
 
 
+def test_matrix_include_only_cells_are_expanded_and_verified(tmp_path):
+    workflow = reuse_workflow(["ubuntu-latest", "windows-latest"], {
+        "tests": ["py314-ubuntu", "py314-windows", "py311-ubuntu", "minimum"],
+    })
+    workflow["env"]["TEST_LANE_JOBS"] = json.dumps({
+        "py314-ubuntu": "Test (Python 3.14, ubuntu-latest)",
+        "py314-windows": "Test (Python 3.14, windows-latest)",
+        "py311-ubuntu": "Test (Python 3.11, ubuntu-latest)",
+        "minimum": "pytest-minimum",
+    })
+    workflow["jobs"]["test"]["strategy"]["matrix"] = {
+        "include": [
+            {"python": "3.14", "os": "ubuntu-latest"},
+            {"python": "3.14", "os": "windows-latest"},
+            {"python": "3.11", "os": "ubuntu-latest"},
+        ],
+    }
+    check_reuse(tmp_path, workflow)
+
+    # Dropping one included cell from lane-keys must be rejected.
+    workflow["jobs"]["select-tests"]["steps"][1]["with"]["lane-keys"] = json.dumps({
+        "tests": ["py314-ubuntu", "py314-windows", "minimum"],
+    })
+    with pytest.raises(ValueError, match=r"omit jobs it gates: \['Test \(Python 3\.11, ubuntu-latest\)'\]"):
+        check_reuse(tmp_path, workflow)
+
+
+def test_matrix_exclude_drops_excluded_cells_and_include_extends_matching_cells(tmp_path):
+    workflow = reuse_workflow(["ubuntu-latest", "windows-latest"], {
+        "tests": ["py314-ubuntu", "py314-windows", "py311-ubuntu", "minimum"],
+    })
+    workflow["env"]["TEST_LANE_JOBS"] = json.dumps({
+        "py314-ubuntu": "Test (Python 3.14, ubuntu-latest)",
+        "py314-windows": "Test (Python 3.14, windows-latest)",
+        "py311-ubuntu": "Test (Python 3.11, ubuntu-latest)",
+        "minimum": "pytest-minimum",
+    })
+    workflow["jobs"]["test"]["strategy"]["matrix"] = {
+        "python": ["3.11", "3.14"],
+        "os": ["ubuntu-latest", "windows-latest"],
+        "exclude": [{"python": "3.11", "os": "windows-latest"}],
+        "include": [{"python": "3.14", "os": "windows-latest", "quint": True}],
+    }
+    check_reuse(tmp_path, workflow)
+
+
+def test_matrix_include_missing_referenced_key_raises_clear_error(tmp_path):
+    workflow = reuse_workflow(["ubuntu-latest", "windows-latest"], ALL_KEYS)
+    workflow["jobs"]["test"]["strategy"]["matrix"] = {
+        "include": [{"os": "ubuntu-latest"}],
+    }
+    with pytest.raises(ValueError, match=r"missing matrix\.python"):
+        check_reuse(tmp_path, workflow)
+
+
+def test_dynamic_expression_inside_matrix_include_is_rejected(tmp_path):
+    workflow = reuse_workflow(["ubuntu-latest", "windows-latest"], ALL_KEYS)
+    workflow["jobs"]["test"]["strategy"]["matrix"] = {
+        "include": [{"python": "${{ inputs.python }}", "os": "ubuntu-latest"}],
+    }
+    with pytest.raises(ValueError, match="static matrix"):
+        check_reuse(tmp_path, workflow)
+
+
 def plain_gate_workflow(gate_needs: list[str]) -> dict:
     """A Validation gate with no planner and no lanes, as agent setup adds to a workflow with none."""
     return {"on": "pull_request", "jobs": {
