@@ -188,7 +188,7 @@ class TestLazyProfileImports:
 class TestActionMetadata:
     def test_action_wraps_the_module_for_venv_less_jobs(self) -> None:
         action = yaml.safe_load(ACTION_PATH.read_text())
-        run_step = action["runs"]["steps"][1]
+        run_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Run enrichment subcommand")
 
         assert action["runs"]["using"] == "composite"
         assert action["inputs"]["mode"]["required"] is True
@@ -205,7 +205,7 @@ class TestActionMetadata:
         A CLI subcommand the action cannot dispatch is unreachable from
         the venv-less consumer jobs the action exists for."""
         action = yaml.safe_load(ACTION_PATH.read_text())
-        dispatch_script = action["runs"]["steps"][1]["run"]
+        dispatch_script = next(step for step in action["runs"]["steps"] if step.get("name") == "Run enrichment subcommand")["run"]
         with pytest.raises(SystemExit):
             build_parser().parse_args(["not-a-subcommand"])
         error_text = capsys.readouterr().err
