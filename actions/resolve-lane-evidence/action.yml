@@ -162,50 +162,29 @@ runs:
           const receipt = validationReceipt(tested, executionContext);
           core.setOutput('receipt', receipt);
           const pr = target.pr;
-          if ((context.eventName === 'pull_request' || (context.eventName === 'push' && process.env.REUSE_AFTER_MERGE === 'true')) && Number(process.env.GITHUB_RUN_ATTEMPT) === 1 &&
-              pr?.head.repo.full_name === `${context.repo.owner}/${context.repo.repo}`) {
-            const { resolveIncrementalPrBase } = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/resolve.cjs`);
-            for (const [key, jobName] of Object.entries(lanes)) {
-              const result = await resolveIncrementalPrBase({
-                github, context, core, evidenceCache, fallbackBaseSha: pr.base.sha, headSha: pr.head.sha,
-                headRef: pr.head.ref, pullRequestNumber: pr.number, pullRequestCreatedAt: pr.created_at,
-                evidenceJobName: jobName, evidenceStepName: receipt,
-                sameHeadOnly: true, maxAgeHours: 24,
-                conservativeFailures: paths.length > 0 || executionContext !== '',
-                onReuse: ({run, jobs}) => {
-                  for (const job of jobs) {
-                    const seconds = (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 1000;
-                    measuredLanes.push({lane: key, job: job.name,
-                      source_run_id: run.id, source_attempt: run.run_attempt,
-                      source_head_sha: run.head_sha, source_job_id: job.id,
-                      source_seconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null});
-                  }
-                },
-              });
-              if (result.reused) reused[key] = true;
-            }
-          }
-          // Trusted proof from the default branch's own push runs, for lanes no pull-request run proved.
-          if ((context.eventName === 'pull_request' || (context.eventName === 'push' && process.env.REUSE_AFTER_MERGE === 'true')) &&
-              Number(process.env.GITHUB_RUN_ATTEMPT) === 1) {
-            const { trustedPushProof } = require(`${process.env.GITHUB_ACTION_PATH}/trusted.cjs`);
-            for (const [key, jobName] of Object.entries(lanes)) {
-              if (reused[key]) continue;
-              try {
-                const proof = await trustedPushProof({github, context, core, jobName, receipt, cache: evidenceCache});
-                if (!proof) continue;
-                reused[key] = true;
-                for (const job of proof.jobs) {
-                  const seconds = (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 1000;
-                  measuredLanes.push({lane: key, job: job.name, source_run_id: proof.run.id, source_attempt: proof.run.run_attempt,
-                    source_head_sha: proof.run.head_sha, source_job_id: job.id,
-                    source_seconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null});
-                }
-              } catch (error) {
-                core.warning(`Default-branch evidence unavailable for '${jobName}' (${error.message}); executing fresh.`);
-              }
-            }
-          }
+          const eligibleEvent = (context.eventName === 'pull_request' || (context.eventName === 'push' && process.env.REUSE_AFTER_MERGE === 'true'))
+            && Number(process.env.GITHUB_RUN_ATTEMPT) === 1;
+          const checkPr = eligibleEvent && pr?.head.repo.full_name === `${context.repo.owner}/${context.repo.repo}`;
+          const { resolveLanes } = require(`${process.env.GITHUB_ACTION_PATH}/lanes.cjs`);
+          const { resolveIncrementalPrBase } = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/resolve.cjs`);
+          const { trustedPushProof } = require(`${process.env.GITHUB_ACTION_PATH}/trusted.cjs`);
+          const resolved = await resolveLanes({
+            lanes,
+            checkPr,
+            checkTrusted: eligibleEvent,
+            core,
+            resolvePr: (jobName, onReuse) => resolveIncrementalPrBase({
+              github, context, core, evidenceCache, fallbackBaseSha: pr.base.sha, headSha: pr.head.sha,
+              headRef: pr.head.ref, pullRequestNumber: pr.number, pullRequestCreatedAt: pr.created_at,
+              evidenceJobName: jobName, evidenceStepName: receipt,
+              sameHeadOnly: true, maxAgeHours: 24,
+              conservativeFailures: paths.length > 0 || executionContext !== '',
+              onReuse,
+            }),
+            resolveTrusted: (jobName) => trustedPushProof({github, context, core, jobName, receipt, cache: evidenceCache}),
+          });
+          Object.assign(reused, resolved.reused);
+          measuredLanes.push(...resolved.measuredLanes);
           const {evidenceSearch} = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/search.cjs`);
           evidenceSearch(github, context, evidenceCache).audit(core, 'complete', Object.keys(lanes));
           core.setOutput('reused', JSON.stringify(reused));
