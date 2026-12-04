@@ -37,19 +37,30 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v10.0.1
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
     # Bun tests are planned from Bun's module graph. Without Bun the planner runs every lane holding them,
-    # so a repository with Bun tests gets Bun here unless the caller installed it already.
+    # so a repository with Bun tests in a planned lane gets Bun here unless the caller installed it already.
     - id: bun
       shell: bash
       env:
         SHARED_ACTION_PATH: ${{ github.action_path }}
-      # The same interpreter and environment the plan step reuses, so this costs no second install.
+        PLAN_CONFIG: ${{ inputs.config }}
+      # The same locked runtime the plan step reuses, so this costs no second sync or package build.
       run: |
-        uv run --no-project --python 3.14 --with "${SHARED_ACTION_PATH}/../..[selection]" \
-          python -m ci_esta.testing.bun.runtime --github-output "$GITHUB_OUTPUT"
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
+          ci_esta.testing.bun.runtime ${PLAN_CONFIG:+--config "$PLAN_CONFIG"} --github-output "$GITHUB_OUTPUT"
     - if: ${{ steps.bun.outputs.install == 'true' }}
       uses: oven-sh/setup-bun@v2
       # A failed install leaves the planner's conservative fallback: every Bun lane runs.
@@ -72,8 +83,8 @@ runs:
         PLAN_FULL: ${{ inputs.full }}
         PLAN_PREVIOUS_FAILURES: ${{ inputs.previous-failures }}
       run: |
-        uv run --no-project --python 3.14 --with "${SHARED_ACTION_PATH}/../..[selection]" \
-          python -m ci_esta.testing.work_plan ${PLAN_CONFIG:+--config "$PLAN_CONFIG"} --base "$PLAN_BASE" --pr-head "$PLAN_PR_HEAD" \
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
+          ci_esta.testing.work_plan ${PLAN_CONFIG:+--config "$PLAN_CONFIG"} --base "$PLAN_BASE" --pr-head "$PLAN_PR_HEAD" \
           --full "$PLAN_FULL" --action-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" \
           ${PLAN_PREVIOUS_FAILURES:+--previous-failures "$PLAN_PREVIOUS_FAILURES"} \
           | tee test-lanes.json

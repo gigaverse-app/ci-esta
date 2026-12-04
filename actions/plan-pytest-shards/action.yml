@@ -19,7 +19,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v10.0.1
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
     - name: Partition every current test module
@@ -27,7 +37,6 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         SHARED_ACTION_PATH: ${{ github.action_path }}
-        PYTHONPATH: ${{ github.action_path }}/../../src
         TEST_ROOT: ${{ inputs.test-root }}
         SHARDS: ${{ inputs.shards }}
         DURATIONS: ${{ inputs.durations }}
@@ -35,6 +44,6 @@ runs:
       run: |
         # Timing history changes weights only; discovery always includes new files.
         if [ ! -f "$DURATIONS" ]; then printf '{}\n' > "$DURATIONS"; fi
-        uv run --no-project --python 3.14 --with "${SHARED_ACTION_PATH}/../..[selection]" \
-          python -m ci_esta.testing.cli plan --exact-files \
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
+          ci_esta.testing.cli plan --exact-files \
           --durations "$DURATIONS" --test-root "$TEST_ROOT" --shards "$SHARDS" --output-dir "$OUTPUT_DIR"

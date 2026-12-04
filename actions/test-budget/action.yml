@@ -23,7 +23,17 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v10.0.1
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
         # Runs from the action's own path; the job may have no checkout.
@@ -38,6 +48,6 @@ runs:
         REQUESTED: ${{ inputs.requested-seconds }}
         RESOLUTION: ${{ inputs.resolution }}
       run: |
-        uv run --no-project --python 3.14 --with "${SHARED_ACTION_PATH}/../.." \
-          python -m ci_esta.policy.budget --total "$TOTAL" --started-at "$STARTED_AT" \
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
+          ci_esta.policy.budget --total "$TOTAL" --started-at "$STARTED_AT" \
           --reserve "$RESERVE" --requested "$REQUESTED" --resolution "$RESOLUTION"

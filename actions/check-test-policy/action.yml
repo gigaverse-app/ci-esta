@@ -19,7 +19,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v10.0.1
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
     - shell: bash
@@ -31,5 +41,5 @@ runs:
         LANES: ${{ inputs.lanes }}
         WORKFLOW_CASES: ${{ inputs.workflow-cases }}
       run: |
-        uv run --no-project --python 3.14 --with "${SHARED_ACTION_PATH}/../.." \
-          python -m ci_esta.policy.verify "$POLICY" "$CASES" "$WORKFLOW_CASES" --work "$WORK" --lanes "$LANES"
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
+          ci_esta.policy.verify "$POLICY" "$CASES" "$WORKFLOW_CASES" --work "$WORK" --lanes "$LANES"

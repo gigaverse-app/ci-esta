@@ -19,7 +19,7 @@ def test_action_owns_toolchain_before_scope_computation() -> None:
     setup = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
     scope = next(step for step in steps if step.get("id") == "scope")
     assert steps.index(setup) < steps.index(scope)
-    assert setup["if"] == "steps.base.outputs.proven == 'true'"
+    assert setup["if"] == "steps.base.outputs.proven == 'true' && steps.caller-uv.outputs.available != 'true'"
     # A tool download failure must retain the script's conservative full check.
     assert setup["continue-on-error"] is True
     assert setup["with"]["enable-cache"] is False
