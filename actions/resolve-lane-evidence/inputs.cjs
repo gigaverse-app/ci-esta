@@ -142,31 +142,43 @@ async function inventoryIdentity(github, shared, repo, ref, paths) {
   const commit = await objects.commit(ref);
   const treeSha = commit.tree.sha;
   const cache = new Map();
-  const listing = async (sha) => {
+  const listing = (sha) => {
     if (!cache.has(sha)) {
-      const data = await objects.tree(sha);
-      if (data.truncated) throw new Error(`tree ${sha} is truncated`);
-      cache.set(sha, data.tree);
+      cache.set(sha, Promise.resolve().then(async () => {
+        const data = await objects.tree(sha);
+        if (data.truncated) throw new Error(`tree ${sha} is truncated`);
+        return data.tree;
+      }));
     }
     return cache.get(sha);
   };
-  const pin = shared ? await resolvePin(objects, gitObjects(shared, { owner: 'gigaverse-app', repo: 'backend-common' }), treeSha) : null;
-  const lines = [];
-  for (const input of [...new Set(paths.map((p) => p.replace(/\/$/, '')))].sort()) {
-    let tree = treeSha;
-    let entry;
-    const parts = input.split('/');
-    for (let i = 0; i < parts.length; i++) {
-      entry = (await listing(tree)).find((e) => e.path === parts[i]);
-      if (!entry || (i < parts.length - 1 && entry.type !== 'tree')) { entry = null; break; }
-      tree = entry.sha;
-    }
-    let value = entry?.sha || 'missing';
-    if (pin && entry?.type === 'blob' && PIN_FILES.has(input)) {
-      value = digest([normalizePin(await objects.blob(entry.sha), pin.commit, pin.tree)]);
-    }
-    lines.push(`${input} ${entry?.mode || '-'} ${value}`);
-  }
+  const pinPromise = shared
+    ? resolvePin(objects, gitObjects(shared, { owner: 'gigaverse-app', repo: 'backend-common' }), treeSha)
+    : Promise.resolve(null);
+  const uniquePaths = [...new Set(paths.map((p) => p.replace(/\/$/, '')))].sort();
+  // Promise.all preserves sorted path order while fetching independent subtrees concurrently.
+  const [pin, lines] = await Promise.all([
+    pinPromise,
+    Promise.all(uniquePaths.map(async (input) => {
+      let tree = treeSha;
+      let entry;
+      const parts = input.split('/');
+      for (let i = 0; i < parts.length; i++) {
+        entry = (await listing(tree)).find((e) => e.path === parts[i]);
+        if (!entry || (i < parts.length - 1 && entry.type !== 'tree')) { entry = null; break; }
+        tree = entry.sha;
+      }
+      let value = entry?.sha || 'missing';
+      if (entry?.type === 'blob' && PIN_FILES.has(input)) {
+        const resolvedPin = await pinPromise;
+        if (resolvedPin) {
+          value = digest([normalizePin(await objects.blob(entry.sha), resolvedPin.commit, resolvedPin.tree)]);
+        }
+      }
+      return `${input} ${entry?.mode || '-'} ${value}`;
+    })),
+  ]);
+  void pin;
   return `inventory-v1 ${digest(lines)}`;
 }
 
