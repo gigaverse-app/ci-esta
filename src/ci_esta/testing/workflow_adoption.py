@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import re
 from pathlib import Path
@@ -10,7 +9,7 @@ from pathlib import Path
 import yaml
 
 from ci_esta.testing.lane_inference import EXTENDS, resolve
-from ci_esta.workflow_graph import job_needs, lane_references, prerequisites
+from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 
 DEFAULT_GATE = "Validation gate"
 
@@ -154,17 +153,27 @@ def _job_names(job_id: str, job: dict) -> list[str]:
     matrix = (job.get("strategy") or {}).get("matrix")
     if matrix is None:
         cells: list[dict] = [{}]
-    elif isinstance(matrix, dict) and all(isinstance(axis, list) for axis in matrix.values()):
-        cells = [dict(zip(matrix, values)) for values in itertools.product(*matrix.values())]
     else:
-        raise ValueError(f"{job_id}: reuse coverage needs a static matrix of lists (no include, exclude or expressions)")
+        expanded = matrix_combinations(matrix)
+        if expanded is None:
+            raise ValueError(f"{job_id}: reuse coverage needs a static matrix (no dynamic expressions or empty axes)")
+        cells = expanded
     template = job.get("name")
     names = []
     for cell in cells:
         if template is None:
             names.append(f"{job_id} ({', '.join(str(value) for value in cell.values())})" if cell else job_id)
             continue
-        name = MATRIX_REFERENCE.sub(lambda match: str(cell[match.group(1)]), str(template))
+
+        def _value(match: re.Match[str], current: dict = cell) -> str:
+            key = match.group(1)
+            if key not in current:
+                raise ValueError(
+                    f"{job_id}: reuse coverage cannot evaluate its name {template!r} (missing matrix.{key})"
+                )
+            return str(current[key])
+
+        name = MATRIX_REFERENCE.sub(_value, str(template))
         if "${{" in name:
             raise ValueError(f"{job_id}: reuse coverage cannot evaluate its name {template!r}")
         names.append(name)
