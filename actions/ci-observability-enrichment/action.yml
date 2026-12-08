@@ -98,7 +98,17 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
     - name: Install reporting toolchain
+      if: ${{ steps.caller-uv.outputs.available != 'true' }}
       continue-on-error: true
       uses: astral-sh/setup-uv@v10.0.1
       with:

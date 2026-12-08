@@ -65,8 +65,18 @@ runs:
             core.warning(`Could not read checks on ${process.env.CLEAN_BASE} (${error.message}); running the full check.`);
           }
           core.setOutput('proven', proven ? 'true' : 'false');
-    - name: Install the isolated scope toolchain
+    - name: Discover caller uv
+      id: caller-uv
       if: steps.base.outputs.proven == 'true'
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install the isolated scope toolchain
+      if: steps.base.outputs.proven == 'true' && steps.caller-uv.outputs.available != 'true'
       # Failure must preserve scope.sh's full-check fallback, never skip checking.
       continue-on-error: true
       uses: astral-sh/setup-uv@v10.0.1
