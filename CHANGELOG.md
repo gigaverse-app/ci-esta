@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.41.4](https://github.com/gigaverse-app/ci-esta/compare/v1.41.3...v1.41.4) (2026-12-08)
+
+
+### Performance
+
+* **actions:** reuse caller uv and share stamped tool-runtime across actions ([#347](https://github.com/gigaverse-app/ci-esta/issues/347)) ([4375391](https://github.com/gigaverse-app/ci-esta/commit/43753910d0babeee6efd74a2bdbd160744ab579b))
+* **evidence:** resolve independent lanes and inventory subtrees concurrently ([#348](https://github.com/gigaverse-app/ci-esta/issues/348)) ([3d1b54e](https://github.com/gigaverse-app/ci-esta/commit/3d1b54edcfba3446f2f2abd124bdf39fd483e697))
+
+
+### Documentation
+
+* **adoption:** preserve producer evidence across partial reruns ([#342](https://github.com/gigaverse-app/ci-esta/issues/342)) ([b437e21](https://github.com/gigaverse-app/ci-esta/commit/b437e2159e65201784f6122eadec9ea344310ba9))
+
 ## [1.41.3](https://github.com/gigaverse-app/ci-esta/compare/v1.41.2...v1.41.3) (2026-11-30)
 
 
