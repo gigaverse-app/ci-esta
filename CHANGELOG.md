@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.43.0](https://github.com/gigaverse-app/ci-esta/compare/v1.42.0...v1.43.0) (2026-12-20)
+
+
+### Features
+
+* **cache:** default to automatic backend selection and zstd on Jog ([#355](https://github.com/gigaverse-app/ci-esta/issues/355)) ([3bcbfde](https://github.com/gigaverse-app/ci-esta/commit/3bcbfde309b84831628e12390214de17536a8287))
+
+
+### Bug fixes
+
+* **testing:** publish the diagnostic child PID atomically ([#353](https://github.com/gigaverse-app/ci-esta/issues/353)) ([c0a0201](https://github.com/gigaverse-app/ci-esta/commit/c0a0201058fbb72074f321b43283f2d7bab06fc4))
+
 ## [1.42.0](https://github.com/gigaverse-app/ci-esta/compare/v1.41.3...v1.42.0) (2026-12-20)
 
 
