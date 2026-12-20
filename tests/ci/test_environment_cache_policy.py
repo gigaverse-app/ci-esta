@@ -1,7 +1,24 @@
 """Cache policy may change setup cost, never locked synchronization."""
 from pathlib import Path
 
+import pytest
 import yaml
+
+from ci_esta.testing.gha_expressions import evaluate_value
+
+
+@pytest.mark.parametrize("manager", ["uv", "bun"])
+def test_setup_defaults_to_auto_with_branch_scoped_jog_archives(manager: str) -> None:
+    action = yaml.safe_load(Path(f"actions/setup-cached-{manager}/action.yml").read_text())
+    defaults = {key: spec["default"] for key, spec in action["inputs"].items()}
+    assert defaults["cache-backend"] == "auto"
+    assert defaults["jog-share"] == "branch"
+    save = next(step for step in action["runs"]["steps"] if step.get("id") == "jog-save")
+    compression = save["with"]["compression"]
+    assert evaluate_value(compression, {"inputs": defaults}) == "zstd"
+    for override in ("zstd-fast", "none"):
+        inputs = {**defaults, "jog-compression": override}
+        assert evaluate_value(compression, {"inputs": inputs}) == override
 
 
 def test_environment_cache_opt_out_retains_locked_sync():

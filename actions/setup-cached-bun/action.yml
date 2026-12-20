@@ -18,15 +18,15 @@ inputs:
     default: 'true'
   cache-backend:
     description: >-
-      Cache action for Bun downloads when enabled: 'auto' uses usejog/cache@v1.0.1 on Jog runners and
-      actions/cache@v5 elsewhere. The default is 'actions'. Set 'jog' to force Jog.
-    default: 'actions'
+      'auto' (default) uses usejog/cache on runners whose names start with 'jog-' and
+      actions/cache elsewhere. Set 'actions' or 'jog' to force a backend.
+    default: 'auto'
   jog-share:
     description: Jog cache sharing scope when using usejog/cache/save@v1.0.1 ('branch' or 'pr').
     default: 'branch'
   jog-compression:
-    description: Archive compression for usejog/cache/save@v1.0.1 ('zstd-fast', 'zstd', or 'none').
-    default: 'zstd-fast'
+    description: "Compression for new Jog archives: 'zstd' (default), 'zstd-fast', or 'none'."
+    default: 'zstd'
   save-cache-on-pr:
     description: Save Bun download cache on PR misses ('true' default). Set 'false' to limit saves to default-branch runs.
     default: 'true'

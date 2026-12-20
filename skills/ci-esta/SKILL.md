@@ -453,8 +453,9 @@ Human actions: merge; required check; settings
 - Unknown timings and unknown prices stay unknown, never zero. Rounded minutes and dollars are estimates, not
   invoices; use `runner-sku-rates-json` with real rates for larger runners. Enable `runner-pricing-plugins: auto`
   to price Jog jobs by the second when their runner names and labels match. Then pass a read-only `JOG_TOKEN` to include Jog host CPU/memory/disk/I/O telemetry and
-  30-day right-sizing advice (`ci-esta jog advice`), and prefer `setup-cached-uv` with `cache-backend: auto` on Jog
-  to skip redundant download caches on `.venv` hits.
+  30-day right-sizing advice (`ci-esta jog advice`). Both `setup-cached-uv` and `setup-cached-bun` default to
+  `cache-backend: auto`, using native Jog archives with `zstd` on Jog and `actions/cache` elsewhere. Set
+  `cache-backend: actions` to retain existing stock archives on Jog. Exact `.venv` hits skip uv's download cache.
 - Completion receipts are written by the pytest plugin after every required test, never by `echo $?`. An aggregate
   gate fails on missing, failed, cancelled or unexpectedly skipped prerequisites.
 - If API access is unavailable, prepare the change and the exact `ci-esta report` commands and mark live impact
