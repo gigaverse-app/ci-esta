@@ -1,5 +1,6 @@
 """Shards on a shared node must not all land on its lowest-numbered CPUs."""
 
+import json
 import os
 import random
 import sys
@@ -7,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from ci_esta.testing import cpu_placement
+from ci_esta.testing.cli import main
 from ci_esta.testing.cpu_placement import busy_fractions, place_shards, read_cores, read_cpu_times
 from ci_esta.testing.local_shards import LocalShardRunConfig, run_local_shards
 
@@ -122,3 +125,57 @@ def test_core_topology_is_read_from_sibling_lists_and_defaults_to_one_core_per_c
         topology.mkdir(parents=True)
         (topology / "thread_siblings_list").write_text(siblings + "\n")
     assert read_cores([0, 1, 2, 5], tmp_path) == {0: 0, 1: 1, 2: 0, 5: 5}
+
+
+@pytest.mark.parametrize(
+    "budget, expected",
+    [(8, [1, 2, 1, 2, 2]), (6, [1, 1, 1, 2, 1]), (5, [1] * 5), (32, [1, 2, 2, 2, 2])],
+)
+def test_spares_follow_local_timings_within_affinity_and_budget(monkeypatch, budget, expected):
+    allowed = list(range(2, 22, 2))
+    monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: allowed)
+    monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: {c: float(c == 20) for c in allowed})
+    monkeypatch.setattr(cpu_placement, "read_cores", lambda cpus: {c: c for c in cpus})
+    masks = cpu_placement.plan_shard_cpus(range(2, 7), cpu_budget=budget, weights=[999, 0, 8, 4, 10, 8])
+    assigned = [str(masks[i]).split(",") for i in range(2, 7)]
+    assert list(map(len, assigned)) == expected
+    cpus = [int(cpu) for mask in assigned for cpu in mask]
+    assert len(set(cpus)) == len(cpus)
+    assert set(cpus) <= set(allowed) - {20}
+
+
+def test_cli_gives_only_measured_parallel_work_a_second_cpu(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: [1, 3, 5, 7, 9, 11])
+    monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: dict.fromkeys(range(12), 0.0))
+    Path("tests").mkdir()
+    for name in ("slow", "parallel", "new"):
+        Path(f"tests/test_{name}.py").touch()
+    Path(".test_durations").write_text(json.dumps({"tests/test_slow.py": 30, "tests/test_parallel.py::test_a": 10}))
+    plan = ["plan", "--shards", "3", "--output-dir", "splits", "--exact-files"]
+    assert main(plan + ["--cpu-plan", "splits/cpu.json", "--parallel-path", "tests/test_parallel.py",
+                        "--parallel-path", "tests/test_new.py"]) == 0
+    assert json.loads(Path("splits/cpu.json").read_text()) == [0, 10, 0]
+    worker = ("import os, pathlib; pathlib.Path(os.environ['GV_PYTEST_SHARD_INDEX'])"
+              ".write_text(os.environ['CI_ESTA_SHARD_CPU'])")
+    assert main(["run-local", "--shards", "3", "--log-dir", "logs", "--cpu-budget", "6",
+                 "--cpu-plan", "splits/cpu.json", "--", sys.executable, "-c", worker]) == 0
+    assert [len(Path(str(i)).read_text().split(",")) for i in range(1, 4)] == [1, 2, 1]
+
+
+@pytest.mark.parametrize("data", [None, "broken", "[1]", "[1, -2]", "[1, NaN]", "[1, true]"])
+def test_invalid_or_missing_weights_preserve_default_affinity(tmp_path, data):
+    plan = tmp_path / "weights.json"
+    if data is not None:
+        plan.write_text(data)
+    config = LocalShardRunConfig(shard_count=2, command=["pytest"], log_dir=tmp_path, cpu_budget=4, cpu_plan=plan)
+    assert config.cpu_weights() == []
+
+
+def test_no_idle_sample_or_spare_cpu_keeps_single_pins(monkeypatch):
+    monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: {})
+    for allowed in ([], [1], [1, 2], [1, 2, 3]):
+        monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: allowed)
+        masks = cpu_placement.plan_shard_cpus([1, 2], cpu_budget=4, weights=[1, 2])
+        assert len(masks) == (2 if allowed else 0)
+        assert all(isinstance(mask, int) for mask in masks)

@@ -23,7 +23,7 @@ ci-esta-resources ci-esta-pytest run-local --shards 12 --log-dir shard-logs -- \
 ```
 
 `run-local` supplies each command's `GV_PYTEST_SHARD_INDEX` and `GV_PYTEST_SHARD_COUNT`.
-On Linux it also sets `CI_ESTA_SHARD_CPU`, one distinct CPU per shard. A shard
+By default on Linux it also sets `CI_ESTA_SHARD_CPU`, one distinct CPU per shard. A shard
 command that pins itself should use it, for example
 `taskset --cpu-list "$CI_ESTA_SHARD_CPU" pytest ...`, and not derive a CPU from
 the shard index: runner pods without a CPU limit see their whole node, so "the
@@ -34,6 +34,31 @@ the allowed set in order. The
 Use pytest-selective's duration-balanced assignments inside each process. Always
 run the completion gate against the planned global shard count; resource logs
 and successful subprocess startup are not evidence that tests completed.
+
+To use spare CPUs without starting more pytest processes, keep the shard count
+chosen by test impact and pass a CPU plan to each local pool. For example, with
+five shards on an eight-vCPU runner, up to three shards can use two CPUs each.
+
+```bash
+ci-esta-pytest plan --exact-files --shards 5 --output-dir splits \
+  --durations .test_durations --cpu-plan splits/cpu.json
+ci-esta-pytest run-local --shards 5 --cpu-budget 8 --cpu-plan splits/cpu.json \
+  --log-dir shard-logs -- bash deployment/scripts/ci/run_unit_test_shard.sh
+```
+
+Use the same selected test roots and timing snapshot as usual. Generate the JSON
+with the manifests for that run. It contains measured seconds per global shard.
+Repeat `--parallel-path tests/test_example.py` on `plan` to count only files
+known to benefit from another CPU. Otherwise all measured files contribute.
+The launcher reserves the usual primary CPUs, then gives at most one extra idle
+CPU per shard in descending weight order within its local range. Missing or
+invalid hints, zero weights and unmeasured CPUs give no extra allocation.
+Set the budget to the CPU capacity of this pool, especially on a shared node.
+
+The wrapper must accept a comma-separated `CI_ESTA_SHARD_CPU` via
+`taskset --cpu-list`. A second CPU can help subprocesses and threaded native code.
+A single-threaded test may see no benefit. Compare the slowest shard and whole
+pool time on the same selection before enabling this for a lane.
 
 The planner packs whole files by duration and does not know the lane's `-m`
 filter. A shard can therefore receive only files that filter deselects, for

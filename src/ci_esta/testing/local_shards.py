@@ -9,7 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, FiniteFloat, TypeAdapter, ValidationError
 
 from ci_esta.measurements import MeasurementIdentity, ShardInterval, ShardPoolMeasurement
 from ci_esta.testing.cpu_placement import plan_shard_cpus
@@ -23,10 +23,26 @@ class LocalShardRunConfig(ShardRange):
 
     command: list[str] = Field(min_length=1)
     log_dir: Path
+    cpu_budget: int | None = Field(default=None, ge=1)
+    cpu_plan: Path | None = None
     environment: dict[str, str] = Field(default_factory=dict)
     success_tail_lines: int = Field(default=20, ge=0)
     failure_tail_lines: int = Field(default=200, ge=0)
     progress_interval_seconds: float = Field(default=60, gt=0)
+
+    def cpu_weights(self) -> list[float]:
+        """Bad timing hints must never suppress a test or prevent it running."""
+        if self.cpu_plan is None:
+            return []
+        try:
+            weights = TypeAdapter(list[FiniteFloat]).validate_json(self.cpu_plan.read_bytes(), strict=True)
+            if len(weights) == self.shard_count and all(weight >= 0 for weight in weights):
+                return weights
+        except (OSError, ValidationError):
+            pass
+        print("Ignoring missing or invalid CPU plan. Using one CPU per shard.", flush=True)
+        return []
+
 
 def _tail(path: Path, line_count: int) -> str:
     if line_count == 0:
@@ -92,9 +108,9 @@ def run_local_shards(config: LocalShardRunConfig) -> int:
     origin = time.monotonic()
     starts: dict[int, float] = {}
     intervals: list[ShardInterval] = []
-    # One CPU per shard, chosen once for the whole pool. Advisory: a shard command
+    # Choose affinity once for the whole pool. Advisory: a shard command
     # pins itself (taskset) only if it reads CI_ESTA_SHARD_CPU.
-    cpus = plan_shard_cpus(list(config.shard_indices))
+    cpus = plan_shard_cpus(list(config.shard_indices), cpu_budget=config.cpu_budget, weights=config.cpu_weights())
     if cpus:
         print("Shard CPUs: " + " ".join(f"{shard}:{cpu}" for shard, cpu in sorted(cpus.items())), flush=True)
     try:
