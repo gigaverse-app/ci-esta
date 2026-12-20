@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.44.0](https://github.com/gigaverse-app/ci-esta/compare/v1.43.0...v1.44.0) (2026-12-20)
+
+
+### Features
+
+* **actions:** expose timing restore hits and forward the graph cache policy ([#356](https://github.com/gigaverse-app/ci-esta/issues/356)) ([4a5fd81](https://github.com/gigaverse-app/ci-esta/commit/4a5fd8188a05d9fe5060b94e675cf457928be2ab))
+
 ## [1.43.0](https://github.com/gigaverse-app/ci-esta/compare/v1.42.0...v1.43.0) (2026-12-20)
 
 
