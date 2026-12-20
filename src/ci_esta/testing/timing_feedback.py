@@ -12,7 +12,7 @@ from ci_esta.measurements import MeasurementIdentity
 from ci_esta.testing.junit import junit_report_identity, learn_junit_timings, write_learned_timings
 from ci_esta.testing.merged_pr_timings import TimingMeasurements, automatic_name, measurement_name
 from ci_esta.testing.timing_artifacts import action_histories, artifact_name, github_client, history_branch
-from ci_esta.testing.timing_store import learn_with_history
+from ci_esta.testing.timing_store import learn_complete_files, learn_with_history
 
 
 def _event_pull_request() -> GitHubPullRequestV1 | None:
@@ -32,14 +32,19 @@ def main() -> None:
             run = client.get_run(int(os.environ["GITHUB_RUN_ID"]),
                                  run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")))
             history = Path(os.environ["RUNNER_TEMP"]) / f"{artifact_name(key)}-{run.id}-{run.run_attempt}.json"
-            learned = learn_with_history(
-                reports, history=history, key=key, output=output,
-                complete_files=os.environ.get("INPUT_COMPLETE_FILES") == "true",
-                # Keep reruns of an old checkout before newer source workflows,
-                # including reporting-only reruns that download earlier reports.
-                observed_at=run.created_at,
-                snapshots=action_histories(client, key), run_id=run.id, attempt=run.run_attempt,
-            )
+            complete_files = os.environ.get("INPUT_COMPLETE_FILES") == "true"
+            observed_only = run.event == "pull_request" and os.environ.get("INPUT_PR_OBSERVATIONS_ONLY") == "true"
+            if observed_only:
+                learned = learn_complete_files(reports, complete_files)
+                write_learned_timings(learned, output)
+            else:
+                learned = learn_with_history(
+                    reports, history=history, key=key, output=output, complete_files=complete_files,
+                    # Keep reruns of an old checkout before newer source workflows,
+                    # including reporting-only reruns that download earlier reports.
+                    observed_at=run.created_at,
+                    snapshots=action_histories(client, key), run_id=run.id, attempt=run.run_attempt,
+                )
             origin = MeasurementIdentity(run_id=run.id, run_attempt=run.run_attempt, head_sha=run.head_sha)
             pull = _event_pull_request()
             if (os.environ.get("INPUT_MERGED_PR_LEARNING", "true") == "true"
@@ -67,7 +72,7 @@ def main() -> None:
                 measured = TimingMeasurements(
                     key=key, shard=os.environ.get("INPUT_MEASUREMENT_SHARD", "all"),
                     run_id=run.id, attempt=run.run_attempt, head_sha=run.head_sha,
-                    complete_files=True,  # learn_with_history already enforces the caller's declaration.
+                    complete_files=True,  # learn_complete_files already checked the declaration.
                     report_count=expected, observed_at=run.created_at, durations=learned.durations,
                 )
                 name = measurement_name(key, measured.shard, run.id, run.run_attempt)
@@ -82,7 +87,9 @@ def main() -> None:
                 and os.environ.get("GITHUB_REF") == f"refs/heads/{history_branch()}"
             )
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
-                stream.write(f"history-path={history}\nhistory-name={artifact_name(key)}\npublish={str(publish).lower()}\n")
+                if not observed_only:
+                    stream.write(f"history-path={history}\nhistory-name={artifact_name(key)}\n")
+                stream.write(f"publish={str(publish).lower()}\n")
         finally:
             client.close()
     else:

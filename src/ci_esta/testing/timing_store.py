@@ -147,6 +147,12 @@ def write_history(state: TimingHistory, path: Path) -> None:
     write_atomic_text(state.model_dump_json(indent=2) + "\n", path)
 
 
+def learn_complete_files(reports: list[Path], complete_files: bool, working_directory: Path = Path(".")) -> LearnedTimings:
+    if not complete_files:
+        raise ValueError("retention requires --complete-files; partial cases within a file cannot replace its cost")
+    return learn_junit_timings(reports, working_directory)
+
+
 def learn_with_history(
     reports: list[Path], *, history: Path, key: str, output: Path,
     complete_files: bool, observed_at: datetime, working_directory: Path = Path("."),
@@ -159,9 +165,7 @@ def learn_with_history(
 to each observed file in this lane. JUnit alone cannot prove absence of -k/-m
 or node-level selection. Different fixed marker lanes require different keys.
     """
-    if not complete_files:
-        raise ValueError("retention requires --complete-files; partial cases within a file cannot replace its cost")
-    learned = learn_junit_timings(reports, working_directory)
+    learned = learn_complete_files(reports, complete_files, working_directory)
     tracked = tracked_python_files(working_directory, inventory)
     stamp = observation_stamp(observed_at, run_id, attempt)
     history.parent.mkdir(parents=True, exist_ok=True)

@@ -28,6 +28,9 @@ inputs:
   complete-files:
     description: Declare that reports cover every case in each observed file within this lane. Required with history-key.
     default: 'false'
+  pr-observations-only:
+    description: With history-key, export just observed file costs on pull requests. Skip checkpoint reads and keep merged PR provenance checks.
+    default: 'false'
   history-publish:
     description: Publish history on successful trusted-branch runs. False computes locally without publication.
     default: 'true'
@@ -74,6 +77,7 @@ runs:
         INPUT_MEASUREMENT_SHARD: ${{ inputs.measurement-shard }}
         INPUT_MEASUREMENT_REPORT_COUNT: ${{ inputs.measurement-report-count }}
         INPUT_COMPLETE_FILES: ${{ inputs.complete-files }}
+        INPUT_PR_OBSERVATIONS_ONLY: ${{ inputs.pr-observations-only }}
         INPUT_HISTORY_PUBLISH: ${{ inputs.history-publish }}
         INPUT_HISTORY_BRANCH: ${{ inputs.history-branch }}
         INPUT_HISTORY_MAX_DOWNLOADS: ${{ inputs.history-max-downloads }}
