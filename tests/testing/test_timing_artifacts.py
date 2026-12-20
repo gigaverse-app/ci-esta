@@ -126,7 +126,8 @@ def test_download_budget_never_silently_discards_an_uncovered_writer():
 @pytest.mark.parametrize("event,branch,publish", [("push", "main", True), ("pull_request", "main", False),
                                                 ("push", "feature", False)])
 @pytest.mark.parametrize("replay", [False, True])
-def test_action_learns_partial_run_and_gates_publication(tmp_path, monkeypatch, event, branch, publish, replay):
+@pytest.mark.parametrize("pr_only", [False, True])
+def test_action_learns_partial_run_and_gates_publication(tmp_path, monkeypatch, event, branch, publish, replay, pr_only):
     monkeypatch.chdir(tmp_path)
     import subprocess
     subprocess.run(["git", "init", "-q"], check=True)
@@ -150,12 +151,16 @@ def test_action_learns_partial_run_and_gates_publication(tmp_path, monkeypatch, 
         "RUNNER_TEMP": str(tmp_path),
     }.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("INPUT_PR_OBSERVATIONS_ONLY", str(pr_only).lower())
+    observed_only = pr_only and event == "pull_request"
+    if observed_only:
+        monkeypatch.setattr(timing_feedback, "action_histories", lambda *_: pytest.fail("read history on PR"))
     timing_feedback.main()
-    assert json.loads(Path("costs.json").read_text()) == (
-        {"test_a.py": 10} if replay else {"test_a.py": 10, "test_b.py": 20}
-    )
+    expected = {"test_a.py": 10} if replay else {"test_a.py": 10, "test_b.py": 20}
+    assert json.loads(Path("costs.json").read_text()) == ({file: 20} if observed_only else expected)
     assert f"publish={str(publish).lower()}" in Path("output").read_text()
     outputs = dict(line.split("=", 1) for line in Path("output").read_text().splitlines())
+    assert ("history-path" in outputs) == (not observed_only)
     measured = json.loads(Path(outputs["measurement-path"]).read_text())
     assert measured["durations"] == {file: 20}
     assert measured["observed_at"] == server.runs[2]["created_at"]

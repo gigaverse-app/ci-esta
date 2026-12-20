@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -377,11 +378,20 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         except Exception as error:
             latest_jobs = []
             errors.append(f"latest-attempt jobs unavailable: {error}")
-        if config.analyze_critical_path and not job_dependencies:
-            try:
-                job_dependencies = client.workflow_dependencies(run_metadata, latest_jobs)
-            except Exception as error:
-                errors.append(f"critical-path graph unavailable: {error}")
+        from ci_esta.ci_observability.efficiency import collect_measurements
+
+        # Both reads depend on the validated attempt snapshot. Keep workflow expansion
+        # serial within its own worker and reuse the existing bounded artifact downloader.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            graph = None
+            if config.analyze_critical_path and not job_dependencies:
+                graph = pool.submit(client.workflow_dependencies, run_metadata, latest_jobs)
+            measurements, measurement_errors = collect_measurements(client, run_metadata, latest_jobs)
+            if graph is not None:
+                try:
+                    job_dependencies = graph.result()
+                except Exception as error:
+                    errors.append(f"critical-path graph unavailable: {error}")
         try:
             # On a first attempt, latest jobs already ARE the whole attempt history.
             # Retain the separate read for reruns and reports of older attempts.
@@ -450,8 +460,6 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             lane_selection=lane_selection,
             job_dependencies=job_dependencies,
         )
-        from ci_esta.ci_observability.efficiency import collect_measurements
-        measurements, measurement_errors = collect_measurements(client, run_metadata, latest_jobs)
         for child in children:
             if child.jobs[0].parent_run_attempt == run_metadata.run_attempt:
                 extra, issues = collect_measurements(client, child.run, child.jobs)

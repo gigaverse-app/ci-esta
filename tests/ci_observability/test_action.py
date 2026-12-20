@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 from typing import TypedDict
 from unittest.mock import MagicMock, patch
 
@@ -91,6 +92,35 @@ def _config(tmp_path: Path, *, post_sticky: bool = True) -> ActionConfig:
         post_sticky=post_sticky,
         append_summary=True,
     )
+
+
+def test_graph_and_measurements_overlap_and_graph_failure_keeps_report(tmp_path):
+    config = _config(tmp_path, post_sticky=False).model_copy(update={"analyze_critical_path": True})
+    listing = Event()
+    overlap = Event()
+
+    def graph(*_):
+        if listing.wait(timeout=2):
+            overlap.set()
+        raise ValueError("missing workflow")
+
+    def artifacts(*args, **kwargs):
+        listing.set()
+        overlap.wait(timeout=2)
+        return []
+
+    with (
+        patch.object(GitHubActionsClient, "get_run", return_value=_run_metadata()),
+        patch.object(GitHubActionsClient, "list_jobs", return_value=[_job()]),
+        patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[_status()]),
+        patch.object(GitHubActionsClient, "workflow_dependencies", side_effect=graph),
+        patch.object(GitHubActionsClient, "list_artifacts", side_effect=artifacts),
+    ):
+        assert run(config, LATER) == 0
+    assert overlap.is_set()
+    report = json.loads(config.report_output.read_text())
+    assert report["collection_errors"] == ["critical-path graph unavailable: missing workflow"]
+    assert len(report["billing_jobs"]) == 1
 
 
 def _run_metadata() -> GitHubRunV1:

@@ -93,7 +93,10 @@ def test_automatic_restore_never_relaxes_source_admission(change):
 
 
 
-def test_existing_learn_and_restore_actions_need_no_new_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pr_only", [False, True])
+def test_learn_and_restore_preserve_automatic_provenance(tmp_path, monkeypatch, pr_only):
+    if pr_only:
+        monkeypatch.setenv("INPUT_PR_OBSERVATIONS_ONLY", "true")
     monkeypatch.chdir(tmp_path)
     subprocess.run(["git", "init", "-q"], check=True)
     Path("test_a.py").write_text("def test_ok(): pass\n")
