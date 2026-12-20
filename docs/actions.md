@@ -61,6 +61,16 @@ implementation directly; there are no generated aliases.
 
 Each link below is the public action's complete input/output contract.
 
+The `test-impact` action forwards `save-cache` to pytest-selective. Leave it at
+`'true'` to reuse prior work on the same PR. Set it to `default-branch` when a
+default-branch workflow keeps the shared graph warm, or `'false'` for restore only.
+Explicit warm-only runs still save in default-branch mode.
+
+The `restore-test-timings` output `restored` is `'true'` only after exporting
+retained observations. A seed alone, an empty checkpoint or unavailable history
+gives `'false'` in non-strict mode. Callers can use this to load a secondary
+duration cache only on misses. Unmeasured files still use the local seed on hits.
+
 Opt in to partial-run retention with the matching `restore-test-timings` action and
 a stable `history-key`. See the [executable retention tutorial](learned-test-timings.md#retain-history-across-partial-runs).
 

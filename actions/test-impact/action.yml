@@ -1,6 +1,11 @@
 name: Cached test impact selection
 description: Select affected Python test files from both Git trees, falling back to all configured roots.
 inputs:
+  save-cache:
+    description: >-
+      Forward the graph save policy to pytest-selective. 'true' saves on misses,
+      'default-branch' saves on the default branch or warm-only runs, and 'false' skips saves.
+    default: 'true'
   warm-only:
     description: Populate the checked-out merged-tree cache without selecting or running tests.
     default: 'false'
@@ -93,6 +98,7 @@ runs:
   - id: upstream
     uses: gigaverse-app/pytest-selective/actions/test-impact@v1
     with:
+      save-cache: ${{ inputs.save-cache }}
       warm-only: ${{ inputs.warm-only }}
       config: ${{ inputs.config }}
       base: ${{ inputs.base }}

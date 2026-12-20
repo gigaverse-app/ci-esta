@@ -174,7 +174,9 @@ def test_restore_keeps_unobserved_seed_and_replaces_observed_nodes(tmp_path, mon
     for key, value in {"INPUT_TIMING_OUTPUT": "costs.json", "INPUT_HISTORY_KEY": "unit",
                        "INPUT_HISTORY_BRANCH": "main"}.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GITHUB_OUTPUT", "output")
     timing_artifacts.restore()
+    assert Path("output").read_text() == "restored=true\n"
     assert json.loads(Path("costs.json").read_text()) == {"test_a.py": 10, "test_b.py": 20}
 
 
@@ -189,5 +191,24 @@ def test_unavailable_history_preserves_seed_or_unknown_cost_fallback(tmp_path, m
     for key, value in {"INPUT_TIMING_OUTPUT": "costs.json", "INPUT_HISTORY_KEY": "unit",
                        "INPUT_HISTORY_BRANCH": "main"}.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GITHUB_OUTPUT", "output")
     timing_artifacts.restore()
+    assert Path("output").read_text() == "restored=false\n"
     assert json.loads(Path("costs.json").read_text()) == ({"test_a.py": 42} if seed else {})
+
+
+@pytest.mark.parametrize("empty_checkpoint", [False, True])
+def test_seed_alone_never_counts_as_restored_history(tmp_path, monkeypatch, empty_checkpoint):
+    monkeypatch.chdir(tmp_path)
+    Path("costs.json").write_text('{"test_a.py":42}')
+    state = checkpoint(1, "test_a.py", 10)
+    state.observations.clear()
+    server = ArtifactServer({10: state} if empty_checkpoint else {})
+    monkeypatch.setattr(timing_artifacts, "github_client", server.client)
+    for key, value in {"INPUT_TIMING_OUTPUT": "costs.json", "INPUT_HISTORY_KEY": "unit",
+                       "INPUT_HISTORY_BRANCH": "main", "GITHUB_OUTPUT": "output",
+                       "INPUT_MERGED_PR_LEARNING": "false"}.items():
+        monkeypatch.setenv(key, value)
+    timing_artifacts.restore()
+    assert Path("output").read_text() == "restored=false\n"
+    assert json.loads(Path("costs.json").read_text()) == {"test_a.py": 42}
