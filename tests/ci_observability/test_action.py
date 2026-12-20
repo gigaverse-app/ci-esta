@@ -368,10 +368,10 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     inputs = workflow[True]["workflow_call"]["inputs"]
     forwarded = workflow["jobs"]["report"]["steps"][1]["with"]
     action = yaml.safe_load(Path("actions/ci-observability/action.yml").read_text())
-    assert inputs["jog-pricing"]["default"] is False
-    assert forwarded["jog-pricing"] == "${{ inputs.jog-pricing }}"
-    assert action["inputs"]["jog-pricing"]["default"] == "false"
-    assert action["runs"]["steps"][1]["env"]["INPUT_JOG_PRICING"] == "${{ inputs.jog-pricing }}"
+    assert inputs["runner-pricing-plugins"]["default"] == ""
+    assert forwarded["runner-pricing-plugins"] == "${{ inputs.runner-pricing-plugins }}"
+    assert action["inputs"]["runner-pricing-plugins"]["default"] == ""
+    assert action["runs"]["steps"][1]["env"]["INPUT_RUNNER_PRICING_PLUGINS"] == "${{ inputs.runner-pricing-plugins }}"
     assert inputs["runner-sku-rates-json"]["default"] == "[]"
     assert forwarded["runner-sku-rates-json"] == "${{ inputs.runner-sku-rates-json }}"
     assert action["runs"]["steps"][1]["env"]["INPUT_RUNNER_SKU_RATES_JSON"] == "${{ inputs.runner-sku-rates-json }}"
@@ -387,10 +387,10 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     monkeypatch.setenv("INPUT_RUNNER_SKU_RATES_JSON", json.dumps([mapping]))
     monkeypatch.setenv("INPUT_RUN_ATTEMPT", str(RUN_ATTEMPT))
     monkeypatch.setenv("INPUT_COMMIT_SHA", HEAD_SHA)
-    monkeypatch.setenv("INPUT_JOG_PRICING", str(label.startswith("jog")))
+    monkeypatch.setenv("INPUT_RUNNER_PRICING_PLUGINS", "jog" if label.startswith("jog") else "")
     parsed = ActionConfig.from_environment()
     config = _config(tmp_path, post_sticky=False).model_copy(
-        update={"runner_sku_rates": parsed.runner_sku_rates, "jog_pricing": parsed.jog_pricing}
+        update={"runner_sku_rates": parsed.runner_sku_rates, "pricing_plugins": parsed.pricing_plugins}
     )
     with (
         patch.object(GitHubActionsClient, "get_run", return_value=_run_metadata()),
