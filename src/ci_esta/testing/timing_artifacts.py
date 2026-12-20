@@ -12,6 +12,7 @@ from zipfile import BadZipFile
 import httpx
 
 from ci_esta.ci_observability.github import GitHubActionsClient
+from ci_esta.github_outputs import append_outputs
 from ci_esta.testing.automatic_timings import learn_merged_observations
 from ci_esta.testing.timing_history import Observation
 from ci_esta.testing.timing_store import TimingHistory, combine_histories
@@ -74,6 +75,7 @@ def restore() -> None:
     """On unavailable history keep a seed, or create {} for inventory fallback."""
     output = Path(os.environ["INPUT_TIMING_OUTPUT"])
     key = os.environ["INPUT_HISTORY_KEY"]
+    restored = False
     client = github_client()
     try:
         states = action_histories(client, key)
@@ -85,6 +87,9 @@ def restore() -> None:
             except (ValueError, OSError, BadZipFile, httpx.HTTPError) as exc:
                 print(f"::warning::Merged PR timing discovery unavailable ({type(exc).__name__}); retaining checkpoints")
         has_history = bool(states or state.imports)
+        # Count retained observations before adding seed-only files. An empty
+        # checkpoint must still allow a caller to load its fallback manifest.
+        has_observations = bool(state.observations)
         if output.exists() and has_history:
             # A committed seed remains useful for files never measured by this
             # history. Replace all nodes of observed files, never add their cost twice.
@@ -96,6 +101,7 @@ def restore() -> None:
             state = TimingHistory.model_validate(state.model_dump())
         if has_history or not output.exists():
             state.export(output)
+            restored = has_history and has_observations
         print(f"Restored {len(state.observations)} timing observations from {len(states)} checkpoints "
               f"and {len(state.imports)} admitted merged PR sources")
     except (ValueError, OSError, BadZipFile, httpx.HTTPError) as exc:
@@ -106,6 +112,7 @@ def restore() -> None:
             TimingHistory(key=key).export(output)
     finally:
         client.close()
+    append_outputs(restored=restored)
 
 
 if __name__ == "__main__":

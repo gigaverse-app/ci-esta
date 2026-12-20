@@ -22,6 +22,10 @@ inputs:
   github-token:
     description: Token with actions read permission.
     default: ${{ github.token }}
+outputs:
+  restored:
+    description: "'true' only when the exported manifest includes retained observations beyond the seed."
+    value: ${{ steps.restore.outputs.restored }}
 runs:
   using: composite
   steps:
@@ -38,7 +42,8 @@ runs:
       uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
-    - shell: bash
+    - id: restore
+      shell: bash
       env:
         SHARED_ACTION_PATH: ${{ github.action_path }}
         PYTHONPATH: ${{ github.action_path }}/../../src
