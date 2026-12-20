@@ -11,7 +11,7 @@ import os
 import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cached_property
 from time import perf_counter
 from typing import Any, Literal, Self, overload
@@ -122,6 +122,8 @@ class GitHubActionsClient:
     ) -> None:
         self._repository = repository
         self._workflow_source_token = workflow_source_token
+        self._default_branch: str | None = None
+        self._run_artifacts: dict[int, list[GitHubArtifactV1]] = {}
         self._client = httpx.Client(
             base_url=api_url.rstrip("/"),
             headers={
@@ -244,6 +246,9 @@ class GitHubActionsClient:
         if run.workflow_id is None or run.head_branch is None:
             return []
         candidates: list[GitHubRunV1] = []
+        # GitHub returns workflow runs newest-first by created_at; runs created
+        # more than 24h before this run cannot still be active/overlapping it.
+        cutoff = run.created_at - timedelta(hours=24)
         page = 1
         while True:
             response = self._client.get(
@@ -258,7 +263,7 @@ class GitHubActionsClient:
             response.raise_for_status()
             batch = GitHubRunsPageV1.model_validate_json(response.content).workflow_runs
             candidates.extend(batch)
-            if len(batch) < 100:
+            if len(batch) < 100 or batch[-1].created_at < cutoff:
                 break
             page += 1
         return [
@@ -277,9 +282,11 @@ class GitHubActionsClient:
         ]
 
     def default_branch(self) -> str:
-        response = self._client.get(f"/repos/{self._repository}")
-        response.raise_for_status()
-        return GitHubRepositoryV1.model_validate_json(response.content).default_branch
+        if self._default_branch is None:
+            response = self._client.get(f"/repos/{self._repository}")
+            response.raise_for_status()
+            self._default_branch = GitHubRepositoryV1.model_validate_json(response.content).default_branch
+        return self._default_branch
 
     def pull_request(self, number: int) -> GitHubPRDetailsV1:
         response = self._client.get(f"/repos/{self._repository}/pulls/{number}")
@@ -367,6 +374,9 @@ class GitHubActionsClient:
     def list_artifacts(self, name: str | None, run_id: int | None = None,
                        *, recent_pages: int | None = None) -> list[GitHubArtifactV1]:
         """Unexpired artifacts called `name`, newest first: one run's, or the whole repository's."""
+        if run_id is not None and recent_pages is None and run_id in self._run_artifacts:
+            cached = self._run_artifacts[run_id]
+            return list(cached) if name is None else [artifact for artifact in cached if artifact.name == name]
         path = f"/actions/runs/{run_id}/artifacts" if run_id is not None else "/actions/artifacts"
         artifacts: list[GitHubArtifactV1] = []
         page = 1
@@ -381,11 +391,14 @@ class GitHubActionsClient:
             if len(batch) < 100 or (recent_pages is not None and page >= recent_pages):
                 break
             page += 1
-        return sorted(
+        result = sorted(
             (artifact for artifact in artifacts if not artifact.expired),
             key=lambda artifact: artifact.created_at,
             reverse=True,
         )
+        if run_id is not None and name is None and recent_pages is None:
+            self._run_artifacts[run_id] = result
+        return result
 
     def read_single_file_artifact(self, artifact_id: int, *, max_bytes: int = 10_000_000) -> bytes:
         """

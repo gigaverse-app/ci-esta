@@ -534,3 +534,74 @@ def test_client_rejects_an_artifact_that_is_not_one_file() -> None:
 def test_artifacts_from_fork_pull_requests_are_not_from_the_same_repository(fork: bool, same: bool) -> None:
     assert artifact(1, RUN_ID, fork=fork).from_same_repository is same
     assert GitHubArtifactV1(id=1, name=ARTIFACT_NAME, expired=False, created_at=NOW).from_same_repository is False
+
+
+def test_list_artifacts_caches_full_run_listing_for_subsequent_named_lookups() -> None:
+    requests: list[httpx.Request] = []
+    first = artifact(1, RUN_ID, created_at=NOW).model_copy(update={"name": "one"})
+    second = artifact(2, RUN_ID, created_at=OLDER).model_copy(update={"name": "two"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _page([first, second])
+
+    client = GitHubActionsClient(REPOSITORY, TOKEN, API_URL, transport=httpx.MockTransport(handler))
+    try:
+        all_items = client.list_artifacts(None, run_id=RUN_ID)
+        named_one = client.list_artifacts("one", run_id=RUN_ID)
+        named_two = client.list_artifacts("two", run_id=RUN_ID)
+        missing = client.list_artifacts("absent", run_id=RUN_ID)
+    finally:
+        client.close()
+
+    assert len(requests) == 1
+    assert [item.id for item in all_items] == [1, 2]
+    assert [item.id for item in named_one] == [1]
+    assert [item.id for item in named_two] == [2]
+    assert missing == []
+
+
+def test_list_overlapping_prior_runs_stops_paginating_past_24h_cutoff() -> None:
+    from datetime import timedelta
+
+    pages_seen: list[int] = []
+    current = GitHubRunV1(
+        id=RUN_ID,
+        name=WORKFLOW_NAME,
+        workflow_id=WORKFLOW_ID,
+        run_attempt=1,
+        status="completed",
+        created_at=NOW,
+        head_sha=HEAD_SHA,
+        head_branch=BRANCH,
+        event="pull_request",
+    )
+    old_time = NOW - timedelta(hours=30)
+    first_page = [
+        GitHubRunV1(
+            id=1000 + i,
+            name=WORKFLOW_NAME,
+            workflow_id=WORKFLOW_ID,
+            run_attempt=1,
+            status="completed",
+            created_at=old_time,
+            updated_at=old_time,
+            head_sha=HEAD_SHA,
+            head_branch=BRANCH,
+            event="pull_request",
+        )
+        for i in range(100)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        pages_seen.append(page)
+        return httpx.Response(200, json=GitHubRunsPageV1(workflow_runs=first_page).model_dump(mode="json"))
+
+    client = GitHubActionsClient(REPOSITORY, TOKEN, API_URL, transport=httpx.MockTransport(handler))
+    try:
+        assert client.list_overlapping_prior_runs(current, PR_NUMBER) == []
+    finally:
+        client.close()
+
+    assert pages_seen == [1]
