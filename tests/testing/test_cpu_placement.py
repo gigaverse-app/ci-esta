@@ -79,7 +79,7 @@ def test_each_shard_process_is_told_its_cpu_where_the_platform_supports_it(tmp_p
         ".write_text(os.environ.get('CI_ESTA_SHARD_CPU', ''))\n"
     )
     config = LocalShardRunConfig(shard_count=3, command=[sys.executable, str(worker)], log_dir=tmp_path / "logs",
-                                 environment={"OUT": str(tmp_path)})
+                                 adaptive_cpus=False, environment={"OUT": str(tmp_path)})
     assert run_local_shards(config) == 0
     told = [(tmp_path / str(shard)).read_text() for shard in (1, 2, 3)]
     if not hasattr(os, "sched_getaffinity"):
@@ -136,6 +136,7 @@ def test_spares_follow_local_timings_within_affinity_and_budget(monkeypatch, bud
     monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: allowed)
     monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: {c: float(c == 20) for c in allowed})
     monkeypatch.setattr(cpu_placement, "read_cores", lambda cpus: {c: c for c in cpus})
+    monkeypatch.setattr(cpu_placement, "cpu_quota", lambda: None)
     masks = cpu_placement.plan_shard_cpus(range(2, 7), cpu_budget=budget, weights=[999, 0, 8, 4, 10, 8])
     assigned = [str(masks[i]).split(",") for i in range(2, 7)]
     assert list(map(len, assigned)) == expected
@@ -144,10 +145,15 @@ def test_spares_follow_local_timings_within_affinity_and_budget(monkeypatch, bud
     assert set(cpus) <= set(allowed) - {20}
 
 
+RECORD_ASSIGNED_CPUS = ("import os, pathlib; pathlib.Path(os.environ['GV_PYTEST_SHARD_INDEX'])"
+                        ".write_text(os.environ['CI_ESTA_SHARD_CPU'])")
+
+
 def test_cli_gives_only_measured_parallel_work_a_second_cpu(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: [1, 3, 5, 7, 9, 11])
     monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: dict.fromkeys(range(12), 0.0))
+    monkeypatch.setattr(cpu_placement, "cpu_quota", lambda: None)
     Path("tests").mkdir()
     for name in ("slow", "parallel", "new"):
         Path(f"tests/test_{name}.py").touch()
@@ -156,10 +162,8 @@ def test_cli_gives_only_measured_parallel_work_a_second_cpu(tmp_path, monkeypatc
     assert main(plan + ["--cpu-plan", "splits/cpu.json", "--parallel-path", "tests/test_parallel.py",
                         "--parallel-path", "tests/test_new.py"]) == 0
     assert json.loads(Path("splits/cpu.json").read_text()) == [0, 10, 0]
-    worker = ("import os, pathlib; pathlib.Path(os.environ['GV_PYTEST_SHARD_INDEX'])"
-              ".write_text(os.environ['CI_ESTA_SHARD_CPU'])")
     assert main(["run-local", "--shards", "3", "--log-dir", "logs", "--cpu-budget", "6",
-                 "--cpu-plan", "splits/cpu.json", "--", sys.executable, "-c", worker]) == 0
+                 "--cpu-plan", "splits/cpu.json", "--", sys.executable, "-c", RECORD_ASSIGNED_CPUS]) == 0
     assert [len(Path(str(i)).read_text().split(",")) for i in range(1, 4)] == [1, 2, 1]
 
 
@@ -179,3 +183,55 @@ def test_no_idle_sample_or_spare_cpu_keeps_single_pins(monkeypatch):
         masks = cpu_placement.plan_shard_cpus([1, 2], cpu_budget=4, weights=[1, 2])
         assert len(masks) == (2 if allowed else 0)
         assert all(isinstance(mask, int) for mask in masks)
+
+@pytest.mark.parametrize(
+    "flags,quota,widths",
+    [
+        ([], None, [2, 2, 2, 1, 1]),
+        ([], 6, [2, 1, 1, 1, 1]),
+        (["--cpu-budget", "7"], None, [2, 2, 1, 1, 1]),
+        (["--cpu-budget", "8"], 5, [1] * 5),
+        (["--no-adaptive-cpus"], None, [1] * 5),
+    ],
+)
+def test_default_handoff_to_local_pool(tmp_path, monkeypatch, flags, quota, widths):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cpu_placement, "allowed_cpus", lambda: list(range(8)))
+    monkeypatch.setattr(cpu_placement, "busy_fractions", lambda: dict.fromkeys(range(8), 0.0))
+    monkeypatch.setattr(cpu_placement, "cpu_quota", lambda: quota)
+    Path("tests").mkdir()
+    history = {f"tests/test_{i}.py": 20 - i for i in range(6)}
+    for path in history:
+        Path(path).touch()
+    Path(".test_durations").write_text(json.dumps(history))
+    assert main(["plan", "--shards", "6", "--output-dir", "splits", "--exact-files"]) == 0
+    # Exercise a runner that owns only the last five global shards.
+    assert json.loads(Path("splits/ci-esta-cpu.json").read_text()) == list(history.values())
+    assert main(["run-local", "--shards", "6", "--first-shard", "2", "--log-dir", "logs",
+                 *flags, "--", sys.executable, "-c", RECORD_ASSIGNED_CPUS]) == 0
+    assert [len(Path(str(i)).read_text().split(",")) for i in range(2, 7)] == widths
+
+def test_cpu_quota_uses_tightest_visible_group_and_rounds_down(tmp_path):
+    membership = tmp_path / "membership"
+    membership.write_text("0::/pool/worker")
+    worker = tmp_path / "pool/worker"
+    worker.mkdir(parents=True)
+    (tmp_path / "cpu.max").write_text("max 100000")
+    assert cpu_placement.cpu_quota(tmp_path, membership) is None
+    (worker / "cpu.max").write_text("800000 100000")
+    (worker.parent / "cpu.max").write_text("650000 100000")
+    assert cpu_placement.cpu_quota(tmp_path, membership) == 6
+
+
+def test_legacy_cpu_quota(tmp_path):
+    controller = tmp_path / "cpu"
+    controller.mkdir()
+    (controller / "cpu.cfs_quota_us").write_text("350000")
+    (controller / "cpu.cfs_period_us").write_text("100000")
+    assert cpu_placement.cpu_quota(tmp_path, tmp_path / "missing") == 3
+
+
+def test_unranked_shards_start_at_equal_priority(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = LocalShardRunConfig(shard_count=2, command=["pytest"], log_dir=tmp_path)
+    assert config.cpu_weights() == [1, 1]

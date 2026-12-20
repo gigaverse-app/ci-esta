@@ -15,6 +15,8 @@ from ci_esta.measurements import MeasurementIdentity, ShardInterval, ShardPoolMe
 from ci_esta.testing.cpu_placement import plan_shard_cpus
 from ci_esta.testing.runner_pools import ShardRange
 
+CPU_PLAN_NAME = "ci-esta-cpu.json"
+
 
 class LocalShardRunConfig(ShardRange):
     """
@@ -23,6 +25,7 @@ class LocalShardRunConfig(ShardRange):
 
     command: list[str] = Field(min_length=1)
     log_dir: Path
+    adaptive_cpus: bool = True
     cpu_budget: int | None = Field(default=None, ge=1)
     cpu_plan: Path | None = None
     environment: dict[str, str] = Field(default_factory=dict)
@@ -32,10 +35,14 @@ class LocalShardRunConfig(ShardRange):
 
     def cpu_weights(self) -> list[float]:
         """Bad timing hints must never suppress a test or prevent it running."""
-        if self.cpu_plan is None:
+        if not self.adaptive_cpus:
             return []
+        path = self.cpu_plan or Path("splits") / CPU_PLAN_NAME
+        if self.cpu_plan is None and not path.exists():
+            # Shards supplied directly, without a planner, start at equal priority.
+            return [1.0] * self.shard_count
         try:
-            weights = TypeAdapter(list[FiniteFloat]).validate_json(self.cpu_plan.read_bytes(), strict=True)
+            weights = TypeAdapter(list[FiniteFloat]).validate_json(path.read_bytes(), strict=True)
             if len(weights) == self.shard_count and all(weight >= 0 for weight in weights):
                 return weights
         except (OSError, ValidationError):

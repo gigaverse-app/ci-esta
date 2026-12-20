@@ -9,6 +9,8 @@ index = int(os.environ["GV_PYTEST_SHARD_INDEX"])
 paths = Path(f"splits/group-{index}.txt").read_text().splitlines()
 if not paths:
     raise SystemExit("Empty assigned shard: use the nonempty shard count emitted by the plan job")
+if cpus := os.environ.get("CI_ESTA_SHARD_CPU"):
+    os.sched_setaffinity(0, {int(cpu) for cpu in cpus.split(",")})
 raise SystemExit(
     subprocess.run(
         [
