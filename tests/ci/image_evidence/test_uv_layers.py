@@ -1,10 +1,12 @@
 """Frozen layer ownership, graph changes and an offline Docker build context."""
 
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from packaging.utils import canonicalize_name
 
 from ci_esta.image_evidence import cli, uv_layers
 
@@ -92,3 +94,12 @@ def test_misnested_markers_cannot_consume_unmanaged_instructions(tmp_path: Path)
     misplaced = DOCKERFILE.replace("# ci-esta:end build\n", "") + "# ci-esta:end build\n"
     with pytest.raises(ValueError):
         uv_layers.render(config, misplaced)
+
+
+def test_standalone_name_normalizers_follow_packaging(tmp_path: Path) -> None:
+    release = Path(__file__).resolve().parents[3] / "actions/resolve-lane-evidence/release_version.py"
+    normalized_name = runpy.run_path(str(release))["normalized_name"]
+    config = tmp_path / "layers.toml"
+    for name in ("Example__pkg.Tools", "HTTP2", "abc-._Def", "a"):
+        config.write_text(f'[layers]\nexample = "{name}"\n')
+        assert uv_layers.read_layers(config)["example"] == canonicalize_name(name) == normalized_name(name)
