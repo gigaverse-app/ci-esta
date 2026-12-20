@@ -295,7 +295,7 @@ unneeded rows explicitly so future maintainers know they were considered.
 | `ci-esta-resources`; `ci_esta.testing.pytest_watchdog` | Opt-in Linux resource reports and pytest progress/thread diagnostics; verify original exit status and cleanup. See [diagnostics](../runners-and-diagnostics.md#resource-and-pytest-diagnostics). |
 | `ci-esta-postgres-clone` | Clone disposable test databases for isolated workers. Requires the `postgres` extra; replaces worker databases. Follow the [database recipe](../critical-path-optimizations.md#parallel-django-tests-without-repeating-migrations). |
 | `ci-esta-enrich` | Adapt supported consumer evidence into the shared report; inspect its subcommands and [integrations](../integrations.md). Repository-specific adapters are not universal discovery. |
-| `ci-esta-image` | Specialist image digest, sanitization, disposable pull and node-observation probes. Inspect `--help`; Docker/Kubernetes access and explicit disposable targets are caller-owned. These are not baseline adoption commands. |
+| `ci-esta-image` | Specialist uv dependency layers, image digest, sanitization, disposable pull and node-observation probes. Inspect `--help`; Docker/Kubernetes access and explicit disposable targets are caller-owned. These are not baseline adoption commands. |
 | `ci-esta-drill` | Live mutation/PR drills for the built-in Gigaverse consumer profiles. It creates or changes remote test resources; do not run it as a generic read-only audit. See the [implementation contract](../../src/ci_esta/drill.py). |
 | `examples/timing-history/run.py`, `examples/pytest-shards/run_shard.py` | Executable learning example and a small exact-file runner to adapt to your isolation requirements. |
 | `scripts/ci/environment_cache.py`, `coverage-policy.cjs`, `record_measurement.py` | Implementation helpers owned by setup, coverage and measurement actions. Invoke the owning action instead of vendoring these files. |
@@ -332,3 +332,66 @@ Moving `@v1` actions receive compatible published action updates. Immutable pins
 and installed packages need explicit updates; local skills need refreshes too.
 Installing a newer release does not enable optional retention, reuse, comments,
 external metrics or new workflow jobs. Keep those choices visible in configuration.
+
+
+## Reuse Python dependencies across BuildKit images
+
+Use `ci-esta-image uv-layers` when multiple services share a locked uv project and
+you want independent Docker layers. Keep your own Dockerfile, installer, registry
+policy, and final frozen environment check. The planner needs Python 3.11+. Its
+`partition` function also needs `packaging` in the export stage.
+
+Define the optional layers in a TOML file. Map a stable output name to a uv group.
+The first selected layer containing a distribution owns it. Unassigned packages
+go to the automatic `service` layer. Use an empty `[layers]` table to keep only
+the remainder above the base. Reserve names used by other build stages.
+
+```toml
+reserved = ["base", "tools"]
+
+[layers]
+language = "nlp"
+media = "video"
+
+[templates]
+build = '''
+FROM tools AS @layer@-builder
+COPY --from=exports /req/@layer@.txt /req/input.txt
+RUN install-overlay /req/input.txt /payload
+'''
+runtime = 'COPY --link --from=@layer@-builder /payload/ /app/.venv/'
+```
+
+In your Dockerfile put matching `# ci-esta:begin build` and `# ci-esta:end build`
+lines at the builder insertion point. Repeat for `runtime` at the final assembly
+point. A separate verification block can copy the same overlays without
+`--link` before checking the complete environment.
+
+```bash
+ci-esta-image uv-layers layers.toml Dockerfile --freeze
+python ci_esta_uv_layers.py layers.toml Dockerfile --check
+```
+
+Commit the Dockerfile and the frozen standalone module alongside the configuration.
+After changing the mapping run the second command without `--check`. Refresh the
+module with the first command when upgrading CI-esta. Normal builds need no
+CI-esta install or repository access for the planner.
+
+In the target-platform export stage, use the frozen module as follows. The caller's
+`export` function must return frozen uv requirements text for a comma-separated
+group selection, including base dependencies, without headers or annotations.
+Pass only optional groups in `selected`. Keep the same project and exclusions for
+all exports. The caller provides the output directory and the installer.
+
+```python
+from ci_esta_uv_layers import partition, read_layers
+
+for name, text in partition(base_text, selected, read_layers(config), export).items():
+    (output / f"{name}.txt").write_text(text)
+```
+
+Here `install-overlay` represents your installer. Use `uv pip install --no-deps`
+with the selected requirements, keep interpreter paths identical, skip empty
+exports, and verify the combined environment using `uv sync --frozen --check`
+with the original selection. Give concurrent writers separate cache mounts.
+Cross-builder hits depend on importing matching trusted cache records.
