@@ -65,7 +65,10 @@ def test_resource_wrapper_forwards_termination_and_reaps_children(tmp_path: Path
     ready = tmp_path / "ready"
     process = subprocess.Popen(
         [sys.executable, "-m", "ci_esta.diagnostics", sys.executable, "-c",
-         "import os, pathlib, time; pathlib.Path('ready').write_text(str(os.getpid())); time.sleep(60)"],
+         # Publish only a complete PID. Creating the final file before writing
+         # allowed the parent to read an empty string and fail the entire CI run.
+         "import os, pathlib, time; pid = pathlib.Path('ready.tmp'); "
+         "pid.write_text(str(os.getpid())); pid.replace('ready'); time.sleep(60)"],
         cwd=tmp_path, env={**os.environ, "CI_TEST_RESOURCE_OBSERVABILITY": "true"},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
