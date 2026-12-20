@@ -232,68 +232,6 @@ class RunnerCpuAllocation(BaseModel):
         return self.covered_seconds * self.cores - self.used_core_seconds
 
 
-class JogStepResourcesV1(BaseModel):
-    """Per-step host measurements from Jog's advice/runs?jobId API."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    step_number: int = Field(ge=1)
-    step_name: str | None = None
-    measured_seconds: float = Field(ge=0)
-    avg_cores: float = Field(ge=0)
-    memory_peak_bytes: int | None = Field(default=None, ge=0)
-    io_stall_seconds: float | None = Field(default=None, ge=0)
-
-
-class JogJobTelemetryV1(BaseModel):
-    """Authoritative per-job host telemetry and charge from Jog's API."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    size: str
-    billed_seconds: float = Field(ge=0)
-    billed_cost_usd: Decimal = Field(ge=0)
-    outcome: str | None = None
-    counted: str | None = None
-    cpu_peak_cores: float | None = Field(default=None, ge=0)
-    cpu_load_buckets_usec: list[int] = Field(default_factory=list)
-    memory_peak_bytes: int | None = Field(default=None, ge=0)
-    memory_anon_peak_bytes: int | None = Field(default=None, ge=0)
-    memory_limit_bytes: int | None = Field(default=None, ge=0)
-    memory_kills: int = Field(default=0, ge=0)
-    disk_peak_bytes: int | None = Field(default=None, ge=0)
-    io_read_bytes: int | None = Field(default=None, ge=0)
-    io_write_bytes: int | None = Field(default=None, ge=0)
-    io_stall_seconds: float | None = Field(default=None, ge=0)
-    network_rx_bytes: int | None = Field(default=None, ge=0)
-    network_tx_bytes: int | None = Field(default=None, ge=0)
-    steps: list[JogStepResourcesV1] = Field(default_factory=list)
-
-
-class JogJobAdviceV1(BaseModel):
-    """Right-sizing advice for a repository job from Jog's 30-day advice API."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    job_name: str
-    workflow_file: str
-    kind: str
-    reason: str = ""
-    size: str
-    recommended_size: str | None = None
-    title: str
-    detail: str = ""
-    sample_runs: int = Field(default=0, ge=0)
-    median_seconds: float | None = Field(default=None, ge=0)
-    after_median_seconds: float | None = Field(default=None, ge=0)
-    cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
-    after_cost_usd: Decimal | None = Field(default=None, ge=0)
-    memory_peak_bytes: int | None = Field(default=None, ge=0)
-    memory_p95_bytes: int | None = Field(default=None, ge=0)
-    disk_peak_bytes: int | None = Field(default=None, ge=0)
-    killed: int = Field(default=0, ge=0)
-
-
 class ObservedJobV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -323,7 +261,6 @@ class ObservedJobV1(BaseModel):
     runner_name: str | None = None
     runner_group_name: str | None = None
     cpu_allocation: RunnerCpuAllocation | None = None
-    jog_telemetry: JogJobTelemetryV1 | None = None
     steps: list[ObservedStepV1] = Field(default_factory=list)
 
 
@@ -550,7 +487,6 @@ class CiObservabilityReportV1(BaseModel):
     measurements: list[ExecutionMeasurement] = Field(default_factory=list)
     measurement_errors: list[str] = Field(default_factory=list)
     critical_path: CriticalPathResult | None = None
-    jog_advice: list[JogJobAdviceV1] = Field(default_factory=list)
 
     @property
     def attempt_elapsed_seconds(self) -> float | None:

@@ -11,13 +11,13 @@ from pathlib import Path
 VALID_CACHE_SOURCES = {"host", "peer", "r2", "lookup", "none"}
 
 
-def _jog_cache_metadata() -> dict[str, object]:
+def _cache_metadata() -> dict[str, object]:
     extra: dict[str, object] = {}
     source = os.environ.get("CACHE_SOURCE", "").strip().lower()
     if source in VALID_CACHE_SOURCES:
         extra["cache_source"] = source
     raw_size = os.environ.get("CACHE_SIZE_BYTES", "").strip()
-    if raw_size.isdigit():
+    if raw_size.isascii() and raw_size.isdigit() and len(raw_size) <= 20:
         extra["cache_size_bytes"] = int(raw_size)
     matched_scope = os.environ.get("CACHE_MATCHED_SCOPE", "").strip()
     if matched_scope:
@@ -43,7 +43,7 @@ def record(kind: str) -> None:
             outcome = "unavailable"
         elif os.environ["CACHE_HIT"] == "true":
             outcome = "hit" if os.environ["CACHE_USABLE"] == "true" else "repaired"
-        data.update(outcome=outcome, sync_seconds=float(os.environ["CACHE_SYNC_SECONDS"]), **_jog_cache_metadata())
+        data.update(outcome=outcome, sync_seconds=float(os.environ["CACHE_SYNC_SECONDS"]), **_cache_metadata())
     elif kind == "cache-operation":
         restore = os.environ.get("CACHE_RESTORE_OUTCOME", "")
         matched = os.environ.get("CACHE_MATCHED_KEY", "")
@@ -63,7 +63,7 @@ def record(kind: str) -> None:
                     restore_step=os.environ.get("CACHE_RESTORE_STEP", ""),
                     save_step=os.environ.get("CACHE_SAVE_STEP", ""),
                     sync_outcome=os.environ.get("CACHE_SYNC_OUTCOME") or None,
-                    **_jog_cache_metadata())
+                    **_cache_metadata())
         for phase in ("restore", "save", "sync"):
             value = os.environ.get(f"CACHE_{phase.upper()}_SECONDS")
             data[f"{phase}_seconds"] = float(value) if value else None

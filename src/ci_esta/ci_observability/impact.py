@@ -52,7 +52,7 @@ class ImpactResult(BaseModel):
 _seconds = partial(elapsed_seconds, strict=True)
 
 
-def _measure(request, run, jobs, *, rates=(), jog_pricing="auto"):
+def _measure(request, run, jobs, *, rates=(), pricing_plugins=("auto",)):
     if run.status != "completed" or run.conclusion != "success":
         raise ValueError("benchmark run did not complete successfully")
     if not jobs or any(job.run_attempt != run.run_attempt for job in jobs):
@@ -69,6 +69,8 @@ def _measure(request, run, jobs, *, rates=(), jog_pricing="auto"):
             selected = [job for job in selected if job.name == request.job and job.conclusion == "success"]
             if len(selected) != 1:
                 raise ValueError("benchmark job missing, ambiguous or unsuccessful")
+        if not selected:
+            raise ValueError("benchmark has no executed jobs")
         private = run.repository.private if run.repository else None
         total = Decimal(0)
         for job in selected:
@@ -79,7 +81,7 @@ def _measure(request, run, jobs, *, rates=(), jog_pricing="auto"):
                 runner_name=job.runner_name,
                 rates=rates,
                 repository_private=private,
-                jog_pricing=jog_pricing,
+                pricing_plugins=pricing_plugins,
             )
             if charge is None:
                 raise ValueError(f"benchmark job runner is unpriced: {job.labels or ['none']}")
@@ -101,7 +103,7 @@ def _measure(request, run, jobs, *, rates=(), jog_pricing="auto"):
     return total
 
 
-def collect_impact(client, requests: list[ImpactComparison], *, rates=(), jog_pricing="auto") -> list[ImpactResult]:
+def collect_impact(client, requests: list[ImpactComparison], *, rates=(), pricing_plugins=("auto",)) -> list[ImpactResult]:
     cache = {}
     results = []
     for request in requests:
@@ -118,7 +120,7 @@ def collect_impact(client, requests: list[ImpactComparison], *, rates=(), jog_pr
                 if (run.id, run.run_attempt, run.head_sha) != (ref.run_id, ref.run_attempt, ref.head_sha):
                     raise ValueError("benchmark source identity mismatch")
                 workflows.append((run.workflow_id, run.name))
-                samples.append(_measure(request, run, jobs, rates=rates, jog_pricing=jog_pricing))
+                samples.append(_measure(request, run, jobs, rates=rates, pricing_plugins=pricing_plugins))
             if workflows[0] != workflows[1]:
                 raise ValueError("benchmark runs belong to different workflows")
             if request.metric == "cost":
@@ -150,23 +152,18 @@ def render_impact(results: list[ImpactResult], repository: str) -> str:
             lines.append(f"| {label} | unavailable | unavailable | — |")
             notes.append(f"- {label}: {markdown.inline(result.error)}")
             continue
-        if item.metric == "cost":
-            before_usd, after_usd = result.before_usd, result.after_usd
-            assert before_usd is not None and after_usd is not None
-
-            def link_usd(ref, value):
-                return f"[{_format_impact_usd(value)}](https://github.com/{repository}/actions/runs/{ref.run_id}/attempts/{ref.run_attempt})"
-
-            reduction = ("≈100%" if after_usd == 0 else f"{(before_usd - after_usd) / before_usd * 100:.1f}%") if before_usd else "—"
-            lines.append(f"| {label} | {link_usd(item.before, before_usd)} | {link_usd(item.after, after_usd)} | {reduction} |")
-            notes.append(f"- **{label}** ({item.comparison.replace('_', ' ')}): {markdown.inline(item.context)}")
-            continue
-        before, after = result.before_seconds, result.after_seconds
+        cost = item.metric == "cost"
+        before, after = ((result.before_usd, result.after_usd) if cost else
+                         (result.before_seconds, result.after_seconds))
         assert before is not None and after is not None
-        def link(ref, seconds):
-            value = "<1s" if seconds == 0 else format_seconds(seconds)
+
+        def link(ref, amount):
+            value = _format_impact_usd(amount) if cost else ("<1s" if amount == 0 else format_seconds(amount))
             return f"[{value}](https://github.com/{repository}/actions/runs/{ref.run_id}/attempts/{ref.run_attempt})"
-        reduction = ("≈100%" if after == 0 else f"{(before - after) / before * 100:.1f}%") if before else "—"
+
+        reduction = f"{(before - after) / before * 100:.1f}%" if before else "—"
+        if before and not after:
+            reduction = "100%" if cost else "≈100%"
         lines.append(f"| {label} | {link(item.before, before)} | {link(item.after, after)} | {reduction} |")
         notes.append(f"- **{label}** ({item.comparison.replace('_', ' ')}): {markdown.inline(item.context)}")
     return "\n".join([*lines, "", "<details><summary>Benchmark scope and evidence</summary>", "", *notes,

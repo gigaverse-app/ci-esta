@@ -6,13 +6,14 @@ from decimal import Decimal
 import pytest
 
 from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1, RunnerSkuRateV1
+from ci_esta.ci_observability.providers import PLUGINS, PluginRate, parse_plugins
 from ci_esta.ci_observability.report import _runner_cost, build_report, render_markdown
 from ci_esta.ci_observability.work_selection import WorkDecisionV1, WorkSelectionV1
 from tests.ci_observability.builders import RECORDED_AT
 from tests.ci_observability.efficiency_builders import pool, report
 
 
-def priced_report(labels, *, rates=(), public=None):
+def priced_report(labels, *, rates=(), public=None, pricing_plugins=()):
     run = GitHubRunV1(id=431, run_attempt=2, head_sha="a" * 40, name="CI", status="completed",
                      created_at=RECORDED_AT, run_started_at=RECORDED_AT)
     observed_at = RECORDED_AT + timedelta(seconds=175)
@@ -22,7 +23,7 @@ def priced_report(labels, *, rates=(), public=None):
                       labels=labels, started_at=run.run_started_at, completed_at=observed_at)
     return build_report(repository="org/repo", pull_request_number=1, run=run, latest_jobs=[job],
                         billing_jobs=[job], commit_statuses=[], gate_selectors=[], observed_at=observed_at,
-                        runner_sku_rates=list(rates))
+                        runner_sku_rates=list(rates), pricing_plugins=pricing_plugins)
 
 
 @pytest.mark.parametrize("labels,rate", [(["ubuntu-latest"], "0.006"), (["ubuntu-24.04"], "0.006"),
@@ -175,3 +176,58 @@ def test_disabled_caches_are_known_outcomes():
     sticky = render_markdown(measured)
     assert "1 disabled</strong> environment caches" in sticky
     assert "unavailable</strong> environment cache hits" not in sticky
+
+
+@pytest.mark.parametrize("suffix,rate", [
+    ("", "0.0012"), ("-4vcpu", "0.0024"), ("-8vcpu", "0.0044"), ("-16vcpu", "0.0088"), ("-32vcpu", "0.0176"),
+])
+@pytest.mark.parametrize("tier,multiplier", [("jog", 1), ("jog-max", 2)])
+def test_jog_catalog_requires_opt_in_and_charges_public_jobs(suffix, rate, tier, multiplier):
+    labels = [tier + suffix]
+    assert priced_report(labels).runner_cost.estimated_cost_usd is None
+    cost = priced_report(labels, pricing_plugins=("jog",), public=True).runner_cost
+    assert cost.by_sku[0].usd_per_minute == Decimal(rate) * multiplier
+
+
+def test_jog_bills_each_attempt_before_summing_and_keeps_github_minutes():
+    job = priced_report(["jog-8vcpu"]).billing_jobs[0]
+    first = job.model_copy(update={"wall_seconds": 1, "rounded_minutes": 1, "run_attempt": 1})
+    retry = job.model_copy(update={"wall_seconds": 61, "rounded_minutes": 2})
+    hosted = retry.model_copy(update={"runner_labels": ["ubuntu-latest"]})
+    cost = _runner_cost([first, retry, hosted], [], pricing_plugins=("jog",))
+    assert cost.billed_attempts == [1, 2]
+    assert cost.estimated_cost_usd == Decimal("0.000074") + Decimal("0.004474") + Decimal("0.012")
+    override = RunnerSkuRateV1(sku="private", runner_label="jog-8vcpu", usd_per_minute=Decimal("0.02"))
+    assert _runner_cost([retry], [override], pricing_plugins=("jog",)).estimated_cost_usd == Decimal("0.04")
+    for labels in (["jog-64vcpu"], ["self-hosted", "jog"]):
+        unknown = first.model_copy(update={"runner_labels": labels})
+        assert _runner_cost([retry, unknown], [], pricing_plugins=("jog",)).estimated_cost_usd is None
+
+
+def test_plugins_can_use_different_billing_rules_in_one_report(monkeypatch):
+    class BlockRate(PluginRate):
+        name = "blocks"
+        billing_unit = "per 30s block"
+        description = "Example block pricing"
+
+        @classmethod
+        def match(cls, label, repository_private):
+            if label not in {"build-box", "jog"}:
+                return None
+            return cls(sku="standard", runner_label=label, usd_per_minute=Decimal("0.02"), allocated_cores=4)
+
+        def charge(self, seconds):
+            return ((seconds + 29) // 30) * self.usd_per_minute / 2
+
+    monkeypatch.setitem(PLUGINS, BlockRate.name, BlockRate)
+    plugins = parse_plugins("blocks\njog")
+    sample = priced_report(["build-box"], pricing_plugins=plugins)
+    assert sample.runner_cost.estimated_cost_usd == Decimal("0.06")
+    assert "Example block pricing" in render_markdown(sample)
+    job = sample.billing_jobs[0]
+    jobs = [job.model_copy(update={"runner_labels": [label]}) for label in ["jog-8vcpu", "ubuntu-latest"]]
+    cost = _runner_cost([job, *jobs], [], pricing_plugins=plugins)
+    assert cost.estimated_cost_usd == Decimal("0.06") + Decimal("0.012834") + Decimal("0.018")
+    assert priced_report(["jog"], pricing_plugins=plugins).runner_cost.estimated_cost_usd is None
+    with pytest.raises(ValueError, match="unknown"):
+        parse_plugins("unregistered")

@@ -356,6 +356,7 @@ def test_cli_without_explicit_head_uses_source_metadata(tmp_path):
 @pytest.mark.parametrize("label,sku,price,expected", [
     ("ubuntu-latest", "actions_linux", "0.006", "0.012"),
     ("custom-runner", "actions_linux", "0.006", None),
+    ("jog-8vcpu", "actions_linux", None, "0.004474"),
     ("ubuntu-latest", "actions_linux", None, "0.012"),
     ("8vcpu-runner", "linux_8_core", None, "0.044"),
     ("8vcpu-runner", "linux_8_core", "0.009", "0.018"),
@@ -368,12 +369,13 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     forwarded = workflow["jobs"]["report"]["steps"][1]["with"]
     action = yaml.safe_load(Path("actions/ci-observability/action.yml").read_text())
     report_step = next(step for step in action["runs"]["steps"] if step.get("id") == "report")
+    assert inputs["runner-pricing-plugins"]["default"] == ""
+    assert forwarded["runner-pricing-plugins"] == "${{ inputs.runner-pricing-plugins }}"
+    assert action["inputs"]["runner-pricing-plugins"]["default"] == ""
+    assert report_step["env"]["INPUT_RUNNER_PRICING_PLUGINS"] == "${{ inputs.runner-pricing-plugins }}"
     assert inputs["runner-sku-rates-json"]["default"] == "[]"
     assert forwarded["runner-sku-rates-json"] == "${{ inputs.runner-sku-rates-json }}"
     assert report_step["env"]["INPUT_RUNNER_SKU_RATES_JSON"] == "${{ inputs.runner-sku-rates-json }}"
-    assert inputs["jog-pricing"]["default"] == "auto"
-    assert forwarded["jog-pricing"] == "${{ inputs.jog-pricing }}"
-    assert report_step["env"]["INPUT_JOG_PRICING"] == "${{ inputs.jog-pricing }}"
     assert report_step["env"]["INPUT_JOG_TOKEN"] == "${{ inputs.jog-token }}"
     for name, metadata in action["inputs"].items():
         if "default" in metadata:
@@ -387,17 +389,25 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     monkeypatch.setenv("INPUT_RUNNER_SKU_RATES_JSON", json.dumps([mapping]))
     monkeypatch.setenv("INPUT_RUN_ATTEMPT", str(RUN_ATTEMPT))
     monkeypatch.setenv("INPUT_COMMIT_SHA", HEAD_SHA)
-    rates = ActionConfig.from_environment().runner_sku_rates
-    config = _config(tmp_path, post_sticky=False).model_copy(update={"runner_sku_rates": rates})
+    monkeypatch.setenv("INPUT_RUNNER_PRICING_PLUGINS", "jog" if label.startswith("jog") else "")
+    parsed = ActionConfig.from_environment()
+    config = _config(tmp_path, post_sticky=False).model_copy(
+        update={"runner_sku_rates": parsed.runner_sku_rates, "pricing_plugins": parsed.pricing_plugins}
+    )
     with (
         patch.object(GitHubActionsClient, "get_run", return_value=_run_metadata()),
-        patch.object(GitHubActionsClient, "list_jobs", return_value=[_job().model_copy(update={"labels": [label]})]),
+        patch.object(GitHubActionsClient, "list_jobs", return_value=[_job().model_copy(update={"labels": [label], "runner_name": "runner"})]),
         patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[_status()]),
     ):
         assert run(config, LATER) == 0
     report = json.loads(config.report_output.read_text())
     assert report["runner_cost"]["estimated_cost_usd"] == expected
-    badge = f"![est. cost: ${float(expected):.2f}]" if expected else "![est. cost: unavailable]"
+    if label == "jog-8vcpu":
+        assert "Jog pricing" in config.markdown_output.read_text(encoding="utf-8")
+        assert report["billing_jobs"][0]["cpu_allocation"]["cores"] == 8
+        badge = "![est. cost: $0.004474]"
+    else:
+        badge = f"![est. cost: ${float(expected):.2f}]" if expected else "![est. cost: unavailable]"
     assert badge in config.markdown_output.read_text(encoding="utf-8")
 
 

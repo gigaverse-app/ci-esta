@@ -229,9 +229,9 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     if caches or not operations:
         body += ["#### Environment caching", ""]
     if caches:
-        has_jog_cache = any(item.cache_source is not None or item.cache_size_bytes is not None for item in caches)
-        if has_jog_cache:
-            from ci_esta.ci_observability.jog import format_bytes
+        has_cache_details = any(item.cache_source is not None or item.cache_size_bytes is not None for item in caches)
+        if has_cache_details:
+            from ci_esta.ci_observability.enrichment.primitives import format_bytes
 
             body += [
                 "| Job | Observed outcome after locked sync | Cache tier | Size | Validation / sync |",
@@ -258,9 +258,9 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     elif not operations:
         body += ["No validated environment cache outcomes were recorded.", ""]
     if operations:
-        has_jog_op = any(item.cache_source is not None or item.cache_size_bytes is not None for item in operations)
-        if has_jog_op:
-            from ci_esta.ci_observability.jog import format_bytes
+        has_operation_details = any(item.cache_source is not None or item.cache_size_bytes is not None for item in operations)
+        if has_operation_details:
+            from ci_esta.ci_observability.enrichment.primitives import format_bytes
 
             body += [
                 "#### Download, build and tool caches",
@@ -372,10 +372,5 @@ def render_sharding(report: CiObservabilityReportV1) -> str:
         # Older producers supplied only this signal. Structured timings above own
         # the same numbers when available; keep the signal in the raw report.
         body += ["", *(f"{markdown.inline(signal.label)}: {markdown.inline(signal.value)}." for signal in signals)]
-    has_jog_telemetry = any(job.jog_telemetry is not None for job in report.billing_jobs)
-    if has_jog_telemetry:
-        body += ["", "Host CPU, memory, disk and I/O measurements are reported in the Jog runner telemetry section; "
-                 "predicted-duration error remains unavailable unless separately measured."]
-    else:
-        body += ["", "CPU quota, throttling and predicted-duration error are unavailable unless separately measured."]
+    body += ["", "CPU quota, throttling and predicted-duration error are unavailable unless separately measured."]
     return markdown.report_section("Sharding & runner efficiency", [], body, metrics=metrics)

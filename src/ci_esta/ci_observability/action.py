@@ -24,7 +24,6 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.github import GitHubActionsClient, linked_worker_runs
 from ci_esta.ci_observability.impact import ImpactComparison, collect_impact
-from ci_esta.ci_observability.jog import JOG_API_URL, JogApiClient, load_jog_token
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
@@ -33,11 +32,10 @@ from ci_esta.ci_observability.models import (
     GitHubJobV1,
     GitHubRunJobsV1,
     GitHubRunV1,
-    JogJobAdviceV1,
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
-from ci_esta.ci_observability.pricing import JogPricingSetting, jog_label, parse_jog_pricing
+from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, parse_plugins
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -81,9 +79,7 @@ class ActionConfig(BaseModel):
     prometheus_output: Path
     post_sticky: bool
     append_summary: bool
-    jog_pricing: JogPricingSetting = "auto"
-    jog_token: str = Field(default="", repr=False)
-    jog_api_url: str = JOG_API_URL
+    pricing_plugins: tuple[str, ...] = ()
     runner_sku_rates: list[RunnerSkuRateV1] = Field(default_factory=list)
     #: Each artifact holds one JSON file. Empty disables the section or the reference.
     test_selection_artifact: str = ""
@@ -127,9 +123,7 @@ class ActionConfig(BaseModel):
             prometheus_output=Path(os.environ["INPUT_PROMETHEUS_OUTPUT"]),
             post_sticky=os.environ.get("INPUT_POST_STICKY", "true").lower() == "true",
             append_summary=os.environ.get("INPUT_APPEND_SUMMARY", "true").lower() == "true",
-            jog_pricing=parse_jog_pricing(os.environ.get("INPUT_JOG_PRICING", "auto")),
-            jog_token=load_jog_token(),
-            jog_api_url=os.environ.get("INPUT_JOG_API_URL", JOG_API_URL).strip() or JOG_API_URL,
+            pricing_plugins=parse_plugins(os.environ.get("INPUT_RUNNER_PRICING_PLUGINS", "")),
             runner_sku_rates=RUNNER_SKU_RATES_ADAPTER.validate_json(
                 os.environ.get("INPUT_RUNNER_SKU_RATES_JSON", "[]")
             ),
@@ -451,7 +445,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             repository_signals=config.repository_signals,
             extensions=config.extensions,
             runner_sku_rates=config.runner_sku_rates,
-            jog_pricing=config.jog_pricing,
+            pricing_plugins=config.pricing_plugins,
             test_selection=test_selection,
             lane_selection=lane_selection,
             job_dependencies=job_dependencies,
@@ -463,65 +457,29 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 extra, issues = collect_measurements(client, child.run, child.jobs)
                 measurements.extend(extra)
                 measurement_errors.extend(f"worker {child.run.id}: {issue}" for issue in issues)
-        report = report.model_copy(update={
-            "measurements": measurements,
-            "measurement_errors": measurement_errors,
-            "work_selection": _work_selection(client, config, run_metadata),
-            "measured_impact": collect_impact(
-                client,
-                config.impact_comparisons,
-                rates=config.runner_sku_rates,
-                jog_pricing=config.jog_pricing,
-            ),
-        })
+        report = report.model_copy(update={"measurements": measurements, "measurement_errors": measurement_errors,
+                                           "work_selection": _work_selection(client, config, run_metadata),
+                                           "measured_impact": collect_impact(
+                                               client, config.impact_comparisons, rates=config.runner_sku_rates,
+                                               pricing_plugins=config.pricing_plugins)})
         from ci_esta.ci_observability.allocation import collect
-        repo_private = run_metadata.repository.private if run_metadata.repository else None
-        has_jog_jobs = any(
-            jog_label(job.runner_labels, job.runner_name, jog_pricing=config.jog_pricing) is not None
-            for job in report.billing_jobs
-        )
-        jog_org = config.repository.split("/", 1)[0] if "/" in config.repository else ""
-        jog_client = (
-            JogApiClient(config.jog_token, api_url=config.jog_api_url)
-            if config.jog_token and jog_org and has_jog_jobs
-            else None
-        )
-        jog_advice: list[JogJobAdviceV1] = []
-        try:
-            allocated_jobs = collect(
-                report.billing_jobs,
-                config.runner_sku_rates,
-                os.environ.get("INPUT_RUNNER_PROMETHEUS_URL"),
-                os.environ.get("INPUT_RUNNER_NAMESPACE") or "arc-runners",
-                repository_private=repo_private,
-                jog_pricing=config.jog_pricing,
-                jog_client=jog_client,
-                jog_org=jog_org,
-                resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
-                read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024),
-            )
-            if jog_client is not None:
-                try:
-                    observed_names = {job.name for job in report.billing_jobs}
-                    jog_advice = [
-                        item
-                        for item in jog_client.get_advice(jog_org, config.repository)
-                        if item.job_name in observed_names
-                    ]
-                except Exception as error:
-                    print(f"::warning::Jog advice unavailable: {error}")
-        finally:
-            if jog_client is not None:
-                jog_client.close()
-        updates: dict[str, object] = {"billing_jobs": allocated_jobs, "jog_advice": jog_advice}
-        if any(job.jog_telemetry is not None for job in allocated_jobs):
-            updates["runner_cost"] = _runner_cost(
-                allocated_jobs,
-                config.runner_sku_rates,
-                repo_private,
-                jog_pricing=config.jog_pricing,
-            )
-        report = report.model_copy(update=updates)
+        private = run_metadata.repository.private if run_metadata.repository else None
+        evidence = collect_evidence(report, run_metadata.path, config.runner_sku_rates, private, config.pricing_plugins)
+        samples = {key: row for data in evidence.values() for key, row in data.jobs.items()}
+        if evidence:
+            extensions = {**report.extensions, EXTENSION: {
+                name: data.model_dump(mode="json") for name, data in evidence.items()
+            }}
+            cost = _runner_cost(report.billing_jobs, config.runner_sku_rates, private,
+                                pricing_plugins=config.pricing_plugins, evidence=samples)
+            report = report.model_copy(update={"extensions": extensions, "runner_cost": cost})
+        allocated_jobs = collect(report.billing_jobs, config.runner_sku_rates, os.environ.get("INPUT_RUNNER_PROMETHEUS_URL"),
+                                 os.environ.get("INPUT_RUNNER_NAMESPACE") or "arc-runners",
+                                 repository_private=private, evidence=samples,
+                                 pricing_plugins=config.pricing_plugins,
+                                 resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
+                                 read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024))
+        report = report.model_copy(update={"billing_jobs": allocated_jobs})
         reference_to_record = _own_reference(report, config, run_metadata, observed_at)
     except Exception as error:
         report = build_unavailable_report(

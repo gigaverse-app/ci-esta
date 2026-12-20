@@ -24,23 +24,23 @@ inputs:
     default: 'true'
   cache-backend:
     description: >-
-      Cache action for the expanded .venv: 'auto' (default) uses usejog/cache@v1 on Jog runners
+      Cache action for the expanded .venv: 'auto' uses usejog/cache@v1.0.1 on Jog runners
       for 3-tier NVMe/peer/R2 telemetry and optional PR sharing, and actions/cache@v5 elsewhere.
-      Set 'actions' or 'jog' to force one backend.
-    default: 'auto'
+      The default is 'actions'. Set 'jog' to force Jog.
+    default: 'actions'
   jog-share:
     description: >-
-      Jog cache sharing scope when using usejog/cache/save@v1: 'branch' (default) saves on the
+      Jog cache sharing scope when using usejog/cache/save@v1.0.1: 'branch' (default) saves on the
       default branch only; 'pr' lets same-repo PRs and internal branches save and share warm .venv
       entries across branches.
     default: 'branch'
   jog-promote:
     description: >-
-      Protected-branch promotion mode for usejog/cache@v1 (requires org/repo policy on usejog.com):
+      Protected-branch promotion mode for usejog/cache@v1.0.1 (requires org/repo policy on usejog.com):
       'off' (default), 'exact', or 'prefix'.
     default: 'off'
   jog-compression:
-    description: "Archive compression for usejog/cache/save@v1: 'zstd-fast' (default), 'zstd', or 'none'."
+    description: "Archive compression for usejog/cache/save@v1.0.1: 'zstd-fast' (default), 'zstd', or 'none'."
     default: 'zstd-fast'
   uv-cache-path:
     description: >-
@@ -115,14 +115,14 @@ runs:
         DESTINATION: ${{ inputs.working-directory }}/.venv
       run: python "$PACKAGES_SCRIPT" take "$ENVIRONMENT" "$DESTINATION"
     # Restore the exact .venv BEFORE setup-uv so an exact hit skips restoring and saving uv's
-    # separate download cache. On Jog runners, usejog/cache/restore@v1 exposes 3-tier source
+    # separate download cache. On Jog runners, usejog/cache/restore@v1.0.1 exposes 3-tier source
     # (host NVMe / peer / R2), compressed size, and optional PR-to-PR sharing.
     - id: jog-restore
       if: >-
         inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' &&
         steps.environment.outputs.taken != 'true' &&
         (inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-')))
-      uses: usejog/cache/restore@v1
+      uses: usejog/cache/restore@v1.0.1
       continue-on-error: true
       with:
         path: ${{ inputs.working-directory }}/.venv
@@ -212,13 +212,13 @@ runs:
         ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
          (inputs.jog-share == 'pr' &&
-          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)))
-      uses: usejog/cache/save@v1
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)))
+      uses: usejog/cache/save@v1.0.1
       continue-on-error: true
       with:
         path: ${{ inputs.working-directory }}/.venv
         key: ci-esta-venv-${{ inputs.cache-salt }}-${{ steps.identity.outputs.key }}
-        share: ${{ inputs.jog-share }}
+        share: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && inputs.jog-share || 'branch' }}
         promote: ${{ inputs.jog-promote != 'off' }}
         compression: ${{ inputs.jog-compression }}
     - if: >-

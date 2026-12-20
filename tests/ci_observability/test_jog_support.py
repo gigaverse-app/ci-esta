@@ -20,12 +20,6 @@ from ci_esta.ci_observability import allocation
 from ci_esta.ci_observability.action import ActionConfig, run
 from ci_esta.ci_observability.github import GitHubActionsClient
 from ci_esta.ci_observability.impact import ImpactComparison, RunReference, collect_impact, render_impact
-from ci_esta.ci_observability.jog import (
-    JogApiClient,
-    load_jog_token,
-    parse_job_run_telemetry,
-)
-from ci_esta.ci_observability.jog_cli import main as jog_cli_main
 from ci_esta.ci_observability.models import (
     CommitStatusGateSelectorV1,
     GateKind,
@@ -36,11 +30,19 @@ from ci_esta.ci_observability.models import (
     RunnerSkuRateV1,
 )
 from ci_esta.ci_observability.pricing import (
-    JOG_RATES,
     estimate_job_cost,
+)
+from ci_esta.ci_observability.providers.jog_api import (
+    JogApiClient,
+    load_jog_token,
+    parse_job_run_telemetry,
+)
+from ci_esta.ci_observability.providers.jog_catalog import (
+    JOG_RATES,
     jog_cores,
     jog_memory_bytes,
 )
+from ci_esta.ci_observability.providers.jog_cli import main as jog_cli_main
 from ci_esta.ci_observability.report import _observe_job, _runner_cost, build_report, render_markdown
 from ci_esta.measurements import CacheMeasurement, CacheOperationMeasurement
 from tests.ci_observability.builders import RECORDED_AT
@@ -56,7 +58,7 @@ def _jog_report(
     seconds: int = 61,
     rates: list[RunnerSkuRateV1] = (),
     public: bool | None = None,
-    jog_pricing: bool | str = "auto",
+    pricing_plugins: tuple[str, ...] = ("auto",),
 ):
     run_meta = GitHubRunV1(
         id=501,
@@ -91,7 +93,7 @@ def _jog_report(
         gate_selectors=[],
         observed_at=completed,
         runner_sku_rates=list(rates),
-        jog_pricing=jog_pricing,
+        pricing_plugins=pricing_plugins,
     )
 
 
@@ -125,17 +127,17 @@ def test_all_twelve_jog_and_jog_max_labels_auto_price_and_size(label: str, cores
 
 def test_auto_mode_requires_verified_jog_runner_name_while_explicit_modes_override() -> None:
     # Unverified self-hosted runner using a jog label stays unpriced in auto mode.
-    unverified = _jog_report(["jog-8vcpu"], runner_name="my-custom-box", jog_pricing="auto")
+    unverified = _jog_report(["jog-8vcpu"], runner_name="my-custom-box", pricing_plugins=("auto",))
     assert unverified.runner_cost.estimated_cost_usd is None
-    # Explicit jog_pricing=True prices without runner_name.
-    forced = _jog_report(["jog-8vcpu"], runner_name=None, jog_pricing=True)
+    # Explicit pricing_plugins=("jog",) prices without runner_name.
+    forced = _jog_report(["jog-8vcpu"], runner_name=None, pricing_plugins=("jog",))
     assert forced.runner_cost.estimated_cost_usd == Decimal("0.004474")
-    # Explicit jog_pricing=False disables built-in Jog catalog even for jog-* runner_name.
-    disabled = _jog_report(["jog-8vcpu"], runner_name="jog-vm-1", jog_pricing=False)
+    # Explicit pricing_plugins=() disables built-in Jog catalog even for jog-* runner_name.
+    disabled = _jog_report(["jog-8vcpu"], runner_name="jog-vm-1", pricing_plugins=())
     assert disabled.runner_cost.estimated_cost_usd is None
     # Multi-label or unknown sizes stay unpriced.
     for labels in (["self-hosted", "jog"], ["jog-64vcpu"]):
-        assert _jog_report(labels, runner_name="jog-vm-1", jog_pricing=True).runner_cost.estimated_cost_usd is None
+        assert _jog_report(labels, runner_name="jog-vm-1", pricing_plugins=("jog",)).runner_cost.estimated_cost_usd is None
 
 
 def test_mixed_jog_and_github_billing_keeps_per_second_and_per_minute_separate() -> None:
@@ -144,24 +146,24 @@ def test_mixed_jog_and_github_billing_keeps_per_second_and_per_minute_separate()
     retry_jog = base.model_copy(update={"job_id": 2, "wall_seconds": 61.0, "rounded_minutes": 2, "rounding_waste_seconds": 59.0, "run_attempt": 2})
     gh_job = base.model_copy(update={"job_id": 3, "runner_labels": ["ubuntu-latest"], "runner_name": "GitHub Actions 1", "wall_seconds": 61.0, "rounded_minutes": 2, "rounding_waste_seconds": 59.0})
 
-    cost = _runner_cost([short_jog, retry_jog, gh_job], [], repository_private=True, jog_pricing="auto")
+    cost = _runner_cost([short_jog, retry_jog, gh_job], [], repository_private=True, pricing_plugins=("auto",))
     assert cost.estimated_cost_usd == Decimal("0.000074") + Decimal("0.004474") + Decimal("0.012")
     # Only the GitHub minute-billed job contributes rounding waste.
     assert cost.rounding_waste_seconds == 59.0
     # Caller override still wins over Jog catalog.
     override = RunnerSkuRateV1(sku="private", runner_label="jog-8vcpu", usd_per_minute=Decimal("0.02"))
-    assert _runner_cost([retry_jog], [override], jog_pricing="auto").estimated_cost_usd == Decimal("0.04")
+    assert _runner_cost([retry_jog], [override], pricing_plugins=("auto",)).estimated_cost_usd == Decimal("0.04")
 
 
 def test_pure_jog_markdown_shows_raw_time_microdollar_cost_and_jog_citation() -> None:
     measured = _jog_report(["jog-8vcpu"], runner_name="jog-vm-9", seconds=61)
     rendered = render_markdown(measured)
     assert "![runner: 1m 1s]" in rendered
-    assert "![est. cost: $0.0045]" in rendered
-    assert "Jog runner rates: [Jog pricing](https://usejog.com/docs/pricing/)" in rendered
-    assert "per-second" in rendered
+    assert "![est. cost: $0.004474]" in rendered
+    assert "[Jog pricing](https://usejog.com/docs/pricing/)" in rendered
+    assert "per second" in rendered
     assert "save 1 min" not in rendered
-    assert "| job | runner labels | runner / group | attempt | wall | est. cost |" in rendered
+    assert "| job | runner labels | runner / group | attempt | wall | cost |" in rendered
 
 
 def test_jog_api_client_headers_retries_and_telemetry_parsing() -> None:
@@ -247,14 +249,14 @@ def test_jog_api_client_headers_retries_and_telemetry_parsing() -> None:
     assert ("/api/orgs/gigaverse-app/advice/runs", "5") in calls
     assert ("/api/orgs/gigaverse-app/advice", "4") in calls
     assert run_payload is not None
-    telemetry, covered, used, peak = parse_job_run_telemetry(run_payload, step_names={2: "Run pytest"})
+    telemetry = parse_job_run_telemetry(run_payload, step_names={2: "Run pytest"})
     assert telemetry.billed_cost_usd == Decimal("0.004474")
     assert telemetry.memory_limit_bytes == 32 * 1024**3
     assert telemetry.io_stall_seconds == 0.75
     assert telemetry.steps[0].step_name == "Run pytest"
-    assert covered == 60.0
-    assert used == pytest.approx(180.0)
-    assert peak == pytest.approx(5.2)
+    assert telemetry.covered_seconds == 60.0
+    assert telemetry.used_core_seconds == pytest.approx(180.0)
+    assert telemetry.peak_cores == pytest.approx(5.2)
     assert len(advice) == 1 and advice[0].recommended_size == "jog-4vcpu"
 
 
@@ -310,7 +312,7 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path)
                         "size": "jog-8vcpu",
                         "to": "jog-4vcpu",
                         "title": "Unrelated job should be filtered out",
-                        "job": {"repo": "gigaverse-app/example", "workflowFile": "other.yml", "name": "Other"},
+                        "job": {"repo": "gigaverse-app/example", "workflowFile": "other.yml", "name": "Tests"},
                         "now": {"runs": 10, "medianSeconds": 30},
                     },
                 ]
@@ -321,6 +323,7 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path)
     end = start + timedelta(seconds=61)
     run_meta = GitHubRunV1(
         id=123,
+        path=".github/workflows/ci.yml",
         name="CI",
         run_attempt=1,
         status="completed",
@@ -358,15 +361,16 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path)
         prometheus_output=tmp_path / "report.prom",
         post_sticky=False,
         append_summary=False,
-        jog_token="jog_pat_never_leaked",
+        pricing_plugins=("jog",),
     )
 
     with (
+        patch.dict(os.environ, {"INPUT_JOG_TOKEN": "jog_pat_never_leaked"}),
         patch.object(GitHubActionsClient, "get_run", return_value=run_meta),
         patch.object(GitHubActionsClient, "list_jobs", return_value=[job]),
         patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[status]),
         patch(
-            "ci_esta.ci_observability.action.JogApiClient",
+            "ci_esta.ci_observability.providers.jog_api.JogApiClient",
             side_effect=lambda token, **kw: JogApiClient(token, transport=httpx.MockTransport(jog_handler)),
         ),
     ):
@@ -383,7 +387,8 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path)
     # Authoritative Jog billed charge ($0.004400) wins over 61s catalog estimate ($0.004474).
     assert data["runner_cost"]["estimated_cost_usd"] == "0.004400"
     assert data["billing_jobs"][0]["cpu_allocation"]["used_core_seconds"] == pytest.approx(180.0)
-    assert len(data["jog_advice"]) == 1 and data["jog_advice"][0]["job_name"] == "Tests"
+    advice = data["extensions"]["ci-esta.runner-providers"]["jog"]["advice"]
+    assert len(advice) == 1 and advice[0]["job_name"] == "Tests"
     assert "Jog runner telemetry" in md
     assert "1 OOM kill" in md
     assert "Run suite" in md
@@ -421,7 +426,7 @@ def test_jog_cpu_measurement_works_without_jog_token_via_measure_runner_cpu() ->
     )
     epoch_ms = int(start.timestamp() * 1000)
     log = f"2026-12-20T00:00:49Z [ci-esta-job-cpu] start_ms={epoch_ms + 500} end_ms={epoch_ms + 49000} used_usec=90000000"
-    (row,) = allocation.collect([job], [], "http://unused-prom", "arc-runners", read_job_log=Mock(return_value=log))
+    (row,) = allocation.collect([job], [], "http://unused-prom", "arc-runners", pricing_plugins=("auto",), read_job_log=Mock(return_value=log))
     assert row.cpu_allocation is not None
     assert row.cpu_allocation.cores == 8
     assert row.cpu_allocation.used_core_seconds == pytest.approx(90.0)
@@ -436,11 +441,11 @@ def test_setup_cached_uv_and_bun_optimize_jog_caching_and_report_tier_size(tmp_p
     assert jog_restore_idx < setup_uv_idx and restore_idx < setup_uv_idx
     assert "cache-hit != 'true'" in steps[setup_uv_idx]["with"]["enable-cache"]
     assert "default_branch" in steps[setup_uv_idx]["with"]["save-cache"]
-    assert steps[jog_restore_idx]["uses"] == "usejog/cache/restore@v1"
+    assert steps[jog_restore_idx]["uses"] == "usejog/cache/restore@v1.0.1"
 
     bun_action = yaml.safe_load(Path("actions/setup-cached-bun/action.yml").read_text())
     bun_steps = bun_action["runs"]["steps"]
-    assert any(s.get("uses") == "usejog/cache/restore@v1" for s in bun_steps)
+    assert any(s.get("uses") == "usejog/cache/restore@v1.0.1" for s in bun_steps)
     assert "inputs.cache-downloads == 'auto' && !startsWith(runner.name, 'jog-')" in next(
         s for s in bun_steps if s.get("id") == "restore"
     )["if"]
@@ -612,7 +617,7 @@ def test_jog_cli_advice_and_balance_read_header_file_without_leaking_token(tmp_p
             return httpx.Response(200, json={"now": "2026-12-20T00:00:00Z", "balance": 50_000_000, "running": 100_000, "held": 0, "available": 49_900_000, "freeMinutes": {"month": 5000, "used": 1200, "left": 3800}})
         return httpx.Response(200, json={"days": [{"day": "2026-12-20", "charged": 250_000, "jobs": 42}]})
 
-    with patch("ci_esta.ci_observability.jog_cli.JogApiClient", side_effect=lambda token, **kw: JogApiClient(token, transport=httpx.MockTransport(handler))):
+    with patch("ci_esta.ci_observability.providers.jog_cli.JogApiClient", side_effect=lambda token, **kw: JogApiClient(token, transport=httpx.MockTransport(handler))):
         assert jog_cli_main(["advice", "--repository", "acme/app"]) == 0
         out_advice = capsys.readouterr().out
         assert "jog-4vcpu" in out_advice and "jog_pat_header_token" not in out_advice
@@ -627,3 +632,20 @@ def test_estimate_job_cost_matches_jog_and_github_rates() -> None:
     assert estimate_job_cost(["ubuntu-24.04"], 61.0, repository_private=True) == Decimal("0.012")
     assert estimate_job_cost(["ubuntu-24.04"], 61.0, repository_private=False) == Decimal("0")
     assert len(JOG_RATES) == 12
+
+@pytest.mark.parametrize("bad", [{"cost": None}, {"cost": -1}, {"cost": 0.5}, {"seconds": None}, {"size": "unknown"}])
+def test_incomplete_billing_evidence_cannot_replace_estimates(bad):
+    with pytest.raises(ValueError):
+        parse_job_run_telemetry({"size": "jog", "seconds": 60, "cost": 1200, **bad})
+
+
+def test_real_zero_charge_is_valid():
+    telemetry = parse_job_run_telemetry({"size": "jog", "seconds": 0, "cost": 0})
+    assert telemetry.billed_cost_usd == 0
+
+
+def test_partial_queue_cost_is_not_a_total():
+    from ci_esta.lean.queue_report import cost_summary
+
+    assert cost_summary([None, 0.002])["total_usd"] is None
+    assert cost_summary([0, 0.002])["total_usd"] == 0.002

@@ -18,14 +18,14 @@ inputs:
     default: 'true'
   cache-backend:
     description: >-
-      Cache action for Bun downloads when enabled: 'auto' uses usejog/cache@v1 on Jog runners and
-      actions/cache@v5 elsewhere. Set 'actions' or 'jog' to force one backend.
-    default: 'auto'
+      Cache action for Bun downloads when enabled: 'auto' uses usejog/cache@v1.0.1 on Jog runners and
+      actions/cache@v5 elsewhere. The default is 'actions'. Set 'jog' to force Jog.
+    default: 'actions'
   jog-share:
-    description: Jog cache sharing scope when using usejog/cache/save@v1 ('branch' or 'pr').
+    description: Jog cache sharing scope when using usejog/cache/save@v1.0.1 ('branch' or 'pr').
     default: 'branch'
   jog-compression:
-    description: Archive compression for usejog/cache/save@v1 ('zstd-fast', 'zstd', or 'none').
+    description: Archive compression for usejog/cache/save@v1.0.1 ('zstd-fast', 'zstd', or 'none').
     default: 'zstd-fast'
   save-cache-on-pr:
     description: Save Bun download cache on PR misses ('true' default). Set 'false' to limit saves to default-branch runs.
@@ -90,7 +90,7 @@ runs:
         (inputs.cache-downloads == 'true' || (inputs.cache-downloads == 'auto' && !startsWith(runner.name, 'jog-'))) &&
         steps.packages.outputs.directory == '' &&
         (inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-')))
-      uses: usejog/cache/restore@v1
+      uses: usejog/cache/restore@v1.0.1
       continue-on-error: true
       with:
         path: ${{ steps.identity.outputs.path }}
@@ -140,12 +140,12 @@ runs:
         (inputs.save-cache-on-pr == 'true' ||
          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-      uses: usejog/cache/save@v1
+      uses: usejog/cache/save@v1.0.1
       continue-on-error: true
       with:
         path: ${{ steps.identity.outputs.path }}
         key: ${{ steps.identity.outputs.key }}
-        share: ${{ inputs.jog-share }}
+        share: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && inputs.jog-share || 'branch' }}
         compression: ${{ inputs.jog-compression }}
     - id: save
       if: >-

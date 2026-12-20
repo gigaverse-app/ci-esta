@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ci_esta.ci_observability.pricing import JOG_LABELS
+from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES
 from ci_esta.workflow_graph import matrix_combinations, prerequisites
 
 Scalar = str | bool | int | float | None
@@ -290,13 +290,13 @@ def _job_jog_labels(runs_on: Scalar | list[Scalar] | dict[str, Scalar]) -> tuple
     """Return (jog_labels, has_multiple_labels_with_jog) for a job's runs-on field."""
     if isinstance(runs_on, str):
         stripped = runs_on.strip()
-        if stripped in JOG_LABELS:
+        if stripped in JOG_RATES:
             return [stripped], False
-        found = sorted({match for match in JOG_EXPR_LABEL.findall(stripped) if match in JOG_LABELS})
+        found = sorted({match for match in JOG_EXPR_LABEL.findall(stripped) if match in JOG_RATES})
         return found, False
     if isinstance(runs_on, list):
         literals = [item.strip() for item in runs_on if isinstance(item, str)]
-        found = sorted({item for item in literals if item in JOG_LABELS})
+        found = sorted({item for item in literals if item in JOG_RATES})
         return found, bool(found) and len(runs_on) > 1
     return [], False
 

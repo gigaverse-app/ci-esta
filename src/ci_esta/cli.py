@@ -70,9 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     collect.add_argument("--work-selection-artifact", default="", help="Exact artifact name for provider-neutral work decisions")
     collect.add_argument("--lane-selection-artifact", default="", help="Exact artifact name for the pytest-selective lane plan")
     collect.add_argument("--test-selection-artifact", default="", help="Exact artifact name for pytest-selective explanations")
-    collect.add_argument("--jog-pricing", choices=["auto", "true", "false"], default="auto",
-                         help="Price Jog runners by the second: auto (verified jog-* runners), true, or false")
-    collect.add_argument("--jog-api-url", default="https://usejog.com/api", help="Jog API base URL when JOG_TOKEN is set")
+    from ci_esta.ci_observability.providers import parse_plugins
+
+    collect.add_argument("--runner-pricing-plugins", type=parse_plugins, default="auto",
+                         help="Comma-separated runner providers, auto for matched runner names, or empty to disable")
     collect.add_argument("--output-dir", type=Path, default=Path("ci-esta-report"))
     collect.add_argument("--api-url", default="https://api.github.com")
     render = commands.add_parser("render", help="Render a saved JSON report without network access")
@@ -105,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         queue(argv[1:], lean=False)
         return 0
     if argv[:1] == ["jog"]:
-        from ci_esta.ci_observability.jog_cli import main as jog_cli
+        from ci_esta.ci_observability.providers.jog_cli import main as jog_cli
 
         return jog_cli(argv[1:])
     if argv[:1] == ["lanes"]:
@@ -153,10 +154,6 @@ def main(argv: list[str] | None = None) -> int:
     if not token:
         print(TOKEN_HELP, file=sys.stderr)
         return 2
-    from ci_esta.ci_observability.jog import load_jog_token
-    from ci_esta.ci_observability.pricing import parse_jog_pricing
-
-    org = args.repository.split("/", 1)[0] if "/" in args.repository else None
     return run(ActionConfig(
         repository=args.repository, github_token=token, api_url=args.api_url,
         run_id=args.run_id, run_attempt=args.run_attempt, commit_sha=args.commit_sha,
@@ -167,9 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         markdown_output=args.output_dir / "ci-observability.md",
         prometheus_output=args.output_dir / "ci-observability.prom",
         post_sticky=False, append_summary=False,
-        jog_pricing=parse_jog_pricing(args.jog_pricing),
-        jog_token=load_jog_token(org),
-        jog_api_url=args.jog_api_url,
+        pricing_plugins=args.runner_pricing_plugins,
         analyze_critical_path=args.critical_path,
         work_selection_artifact=args.work_selection_artifact,
         lane_selection_artifact=args.lane_selection_artifact,

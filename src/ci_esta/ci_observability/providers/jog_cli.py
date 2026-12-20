@@ -9,11 +9,10 @@ from datetime import date, timedelta
 
 import httpx
 
-from ci_esta.ci_observability.jog import (
+from ci_esta.ci_observability.enrichment.primitives import format_bytes
+from ci_esta.ci_observability.providers.jog_api import (
     ACTIONABLE_ADVICE_KINDS,
-    JOG_API_URL,
     JogApiClient,
-    format_bytes,
     load_jog_token,
 )
 
@@ -59,14 +58,12 @@ def main(argv: list[str] | None = None) -> int:
     advice = sub.add_parser("advice", help="Show 30-day Jog right-sizing recommendations for a repository")
     advice.add_argument("--repository", required=True, help="owner/repository")
     advice.add_argument("--goal", choices=["cost", "balanced", "speed"], default=None)
-    advice.add_argument("--api-url", default=JOG_API_URL)
     advice.add_argument("--json", action="store_true")
 
     balance = sub.add_parser("balance", help="Show Jog balance, free minutes, and recent daily spend")
     balance.add_argument("--org", required=True, help="GitHub organization or user login on Jog")
     balance.add_argument("--days", type=int, default=7, help="Number of recent days of spend to fetch (0 disables)")
     balance.add_argument("--tz", default="UTC", help="IANA timezone name for daily grouping")
-    balance.add_argument("--api-url", default=JOG_API_URL)
     balance.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
@@ -80,10 +77,10 @@ def main(argv: list[str] | None = None) -> int:
             print(JOG_TOKEN_HELP, file=sys.stderr)
             return 2
         try:
-            with JogApiClient(token, api_url=args.api_url) as client:
+            with JogApiClient(token) as client:
                 items = client.get_advice(org, args.repository, goal=args.goal)
-        except httpx.HTTPError as error:
-            print(f"ci-esta jog advice failed: {error}", file=sys.stderr)
+        except (httpx.HTTPError, ValueError, ArithmeticError, TypeError) as error:
+            print(f"ci-esta jog advice failed: {type(error).__name__}", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps([item.model_dump(mode="json") for item in items], indent=2))
@@ -96,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         print(JOG_TOKEN_HELP, file=sys.stderr)
         return 2
     try:
-        with JogApiClient(token, api_url=args.api_url) as client:
+        with JogApiClient(token) as client:
             snap = client.get_balance(args.org)
             daily = []
             if args.days > 0:
@@ -108,8 +105,8 @@ def main(argv: list[str] | None = None) -> int:
                     to_date=today.isoformat(),
                     tz=args.tz,
                 )
-    except httpx.HTTPError as error:
-        print(f"ci-esta jog balance failed: {error}", file=sys.stderr)
+    except (httpx.HTTPError, ValueError, ArithmeticError, TypeError) as error:
+        print(f"ci-esta jog balance failed: {type(error).__name__}", file=sys.stderr)
         return 1
     if snap is None:
         print(f"ci-esta jog balance: account {args.org!r} not found or not accessible", file=sys.stderr)

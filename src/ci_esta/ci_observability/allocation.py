@@ -11,16 +11,10 @@ import httpx
 from pydantic import BaseModel
 
 from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.jog import JogApiClient, apply_jog_telemetry
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
-from ci_esta.ci_observability.pricing import (
-    GITHUB_SKU_PRICES,
-    STANDARD_LABEL_SKUS,
-    JogPricingSetting,
-    jog_cores,
-    jog_label,
-    standard_cores,
-)
+from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
+from ci_esta.ci_observability.providers import PluginRate
+from ci_esta.ci_observability.providers.base import JobEvidence
 
 
 class CounterSeries(BaseModel):
@@ -145,9 +139,8 @@ def measure_log(job: ObservedJobV1, step_names: Set[str], read_job_log: Callable
 
 
 def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | None, namespace: str,
-            *, repository_private: bool | None = None, jog_pricing: JogPricingSetting = "auto",
-            jog_client: JogApiClient | None = None, jog_org: str | None = None,
-            resource_steps: Set[str] = frozenset(),
+            *, repository_private: bool | None = None, pricing_plugins: tuple[str, ...] = (),
+            evidence: dict[int, JobEvidence] | None = None, resource_steps: Set[str] = frozenset(),
             read_job_log: Callable[[int], str] | None = None) -> list[ObservedJobV1]:
     catalog = {r.runner_label: r for r in rates}
     with httpx.Client(timeout=5, trust_env=False) as client:
@@ -159,9 +152,11 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
             label = next(iter(labels), job.runner_labels[0] if len(job.runner_labels) == 1 else "")
             rate = catalog.get(label)
             cores = rate.allocated_cores if rate else None
-            resolved_jog = jog_label(job.runner_labels, job.runner_name, jog_pricing=jog_pricing) if rate is None else None
-            if cores is None and resolved_jog is not None:
-                cores = jog_cores(resolved_jog)
+            resolved = None
+            if rate is None and pricing_plugins:
+                resolved = matching_rate(job, rates, repository_private, pricing_plugins=pricing_plugins)
+                if isinstance(resolved, PluginRate):
+                    cores = resolved.allocated_cores
             standard_hosted = len(job.runner_labels) == 1 and job.runner_group_name in (None, "GitHub Actions")
             if cores is None and standard_hosted and (not rate or rate.sku == STANDARD_LABEL_SKUS.get(label)):
                 cores = standard_cores(label, repository_private)
@@ -169,32 +164,22 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
                 return job
             allocation = RunnerCpuAllocation(pool=label, cores=cores, occupied_seconds=job.wall_seconds)
             allocated_job = job.model_copy(update={"cpu_allocation": allocation})
-            if resolved_jog is not None and jog_client is not None and jog_org:
-                try:
-                    jog_run = jog_client.get_job_run(jog_org, job.job_id)
-                    if jog_run is not None:
-                        step_names = {step.number: step.name for step in job.steps}
-                        telemetry = apply_jog_telemetry(allocation, jog_run, step_names=step_names)
-                        allocated_job = allocated_job.model_copy(update={"jog_telemetry": telemetry})
-                        if allocation.covered_seconds:
-                            return allocated_job
-                except (httpx.HTTPError, ValueError):
-                    # Jog telemetry is optional; fall back to log counters or reservation only.
-                    pass
+            if evidence and (sample := evidence.get(job.job_id)):
+                allocation.peak_sampled_cores = sample.peak_cores
+                if sample.covered_seconds and sample.used_core_seconds is not None:
+                    # The host interval can include startup outside the GitHub job window.
+                    allocation.covered_seconds = min(sample.covered_seconds, allocation.occupied_seconds)
+                    allocation.used_core_seconds = sample.used_core_seconds * allocation.covered_seconds / sample.covered_seconds
+                    return allocated_job
             sku = rate.sku if rate else STANDARD_LABEL_SKUS.get(label, "")
-            dedicated_vm = (
-                resolved_jog is not None
-                or (standard_hosted and sku in {"actions_linux", "actions_linux_arm"})
-                or (sku in GITHUB_SKU_PRICES and sku.startswith("linux_"))
-            )
+            dedicated_vm = (isinstance(resolved, PluginRate) and resolved.dedicated_vm
+                            or standard_hosted and sku in {"actions_linux", "actions_linux_arm"}
+                            or sku in GITHUB_SKU_PRICES and sku.startswith("linux_"))
             slim = standard_hosted and label == "ubuntu-slim" and sku == "actions_linux_slim"
             if (dedicated_vm or slim) and read_job_log:
                 measure_log(job, resource_steps, read_job_log, allocation, job_cgroup=slim)
                 if allocation.covered_seconds:
                     return allocated_job
-            if resolved_jog is not None:
-                # Never query an internal Kubernetes Prometheus for a hosted Jog machine.
-                return allocated_job
             if not url or not rate or rate.allocated_cores is None or job.runner_group_name == "GitHub Actions":
                 return allocated_job
             start, end = job.started_at.timestamp(), job.completed_at.timestamp()

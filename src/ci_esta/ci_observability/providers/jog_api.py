@@ -6,23 +6,21 @@ import json
 import os
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.enrichment.primitives import format_seconds
+from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.models import (
-    JogJobAdviceV1,
-    JogJobTelemetryV1,
-    JogStepResourcesV1,
     ObservedJobV1,
-    RunnerCpuAllocation,
 )
-from ci_esta.ci_observability.pricing import jog_memory_bytes
+from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence
+from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_memory_bytes
 
 JOG_API_URL = "https://usejog.com/api"
 JOG_ADVICE_ROUTE_VERSION = "4"
@@ -30,6 +28,67 @@ JOG_RUNS_ROUTE_VERSION = "5"
 JOG_BILLING_ROUTE_VERSION = "1"
 MICRODOLLAR = Decimal("0.000001")
 ACTIONABLE_ADVICE_KINDS = frozenset({"failing", "more-memory", "go-back", "smaller", "larger"})
+
+
+class JogStepResourcesV1(BaseModel):
+    """Per-step host measurements from Jog's advice/runs?jobId API."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    step_number: int = Field(ge=1)
+    step_name: str | None = None
+    measured_seconds: float = Field(ge=0)
+    avg_cores: float = Field(ge=0)
+    memory_peak_bytes: int | None = Field(default=None, ge=0)
+    io_stall_seconds: float | None = Field(default=None, ge=0)
+
+
+class JogJobTelemetryV1(JobEvidence):
+    """Authoritative per-job host telemetry and charge from Jog's API."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    size: str = Field(pattern=r"^jog(-max)?(-(2|4|8|16|32)vcpu)?$")
+    billed_seconds: float = Field(ge=0)
+    outcome: str | None = None
+    counted: str | None = None
+    cpu_peak_cores: float | None = Field(default=None, ge=0)
+    cpu_load_buckets_usec: list[int] = Field(default_factory=list)
+    memory_peak_bytes: int | None = Field(default=None, ge=0)
+    memory_anon_peak_bytes: int | None = Field(default=None, ge=0)
+    memory_limit_bytes: int | None = Field(default=None, ge=0)
+    memory_kills: int = Field(default=0, ge=0)
+    disk_peak_bytes: int | None = Field(default=None, ge=0)
+    io_read_bytes: int | None = Field(default=None, ge=0)
+    io_write_bytes: int | None = Field(default=None, ge=0)
+    io_stall_seconds: float | None = Field(default=None, ge=0)
+    network_rx_bytes: int | None = Field(default=None, ge=0)
+    network_tx_bytes: int | None = Field(default=None, ge=0)
+    steps: list[JogStepResourcesV1] = Field(default_factory=list)
+
+
+class JogJobAdviceV1(BaseModel):
+    """Right-sizing advice for a repository job from Jog's 30-day advice API."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    job_name: str
+    workflow_file: str
+    kind: str
+    reason: str = ""
+    size: str
+    recommended_size: str | None = None
+    title: str
+    detail: str = ""
+    sample_runs: int = Field(default=0, ge=0)
+    median_seconds: float | None = Field(default=None, ge=0)
+    after_median_seconds: float | None = Field(default=None, ge=0)
+    cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
+    after_cost_usd: Decimal | None = Field(default=None, ge=0)
+    memory_peak_bytes: int | None = Field(default=None, ge=0)
+    memory_p95_bytes: int | None = Field(default=None, ge=0)
+    disk_peak_bytes: int | None = Field(default=None, ge=0)
+    killed: int = Field(default=0, ge=0)
 
 
 class JogBalanceSummaryV1(BaseModel):
@@ -80,11 +139,11 @@ def _nonneg_float(value: Any) -> float | None:
 
 def load_jog_token(org: str | None = None) -> str:
     """Read a Jog PAT from environment variables or a private header file, never CLI args."""
-    for env_name in ("INPUT_JOG_TOKEN", "JOG_TOKEN"):
-        value = os.environ.get(env_name, "").strip()
-        if value:
-            return value
-    if not org:
+    if "INPUT_JOG_TOKEN" in os.environ:
+        return os.environ["INPUT_JOG_TOKEN"].strip()
+    if value := os.environ.get("JOG_TOKEN", "").strip():
+        return value
+    if not org or not org.replace("-", "").isalnum():
         return ""
     config_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "jog"
     for filename in (f"advice-{org}.header", f"{org}.header"):
@@ -107,14 +166,19 @@ def parse_job_run_telemetry(
     payload: dict[str, Any],
     *,
     step_names: dict[int, str] | None = None,
-) -> tuple[JogJobTelemetryV1, float, float | None, float | None]:
+) -> JogJobTelemetryV1:
     """Parse one run entry from GET /api/orgs/{org}/advice/runs?jobId=...
 
-    Returns (telemetry, covered_seconds, used_core_seconds, peak_cores).
+    Keep the measured CPU interval and its integral together.
     """
-    size = str(payload.get("size") or "")
-    billed_seconds = _nonneg_float(payload.get("seconds")) or 0.0
-    billed_cost = _micro_usd(payload.get("cost")) or Decimal("0.000000")
+    size = payload.get("size")
+    if not isinstance(size, str) or size not in JOG_RATES:
+        raise ValueError("Unknown Jog size")
+    seconds, cost = payload.get("seconds"), payload.get("cost")
+    if type(seconds) is not int or type(cost) is not int or seconds < 0 or cost < 0:
+        raise ValueError("Expected nonnegative billed seconds and microdollars")
+    billed_seconds = seconds
+    billed_cost = Decimal(cost) * MICRODOLLAR
     cpu_peak_mc = _nonneg_float(payload.get("cpuPeakMillicpus"))
     cpu_peak_cores = round(cpu_peak_mc / 1000.0, 3) if cpu_peak_mc is not None else None
     raw_load = payload.get("loadUsec")
@@ -180,6 +244,9 @@ def parse_job_run_telemetry(
 
     telemetry = JogJobTelemetryV1(
         size=size,
+        covered_seconds=covered_seconds,
+        used_core_seconds=used_core_seconds,
+        peak_cores=peak_cores,
         billed_seconds=round(billed_seconds, 1),
         billed_cost_usd=billed_cost,
         outcome=str(payload["outcome"]) if payload.get("outcome") is not None else None,
@@ -198,25 +265,6 @@ def parse_job_run_telemetry(
         network_tx_bytes=_nonneg_int(payload.get("networkTxBytes")),
         steps=parsed_steps,
     )
-    return telemetry, covered_seconds, used_core_seconds, peak_cores
-
-
-def apply_jog_telemetry(
-    allocation: RunnerCpuAllocation,
-    payload: dict[str, Any],
-    *,
-    step_names: dict[int, str] | None = None,
-) -> JogJobTelemetryV1:
-    """Populate a job's RunnerCpuAllocation from Jog's hypervisor measurements."""
-    telemetry, covered_seconds, used_core_seconds, peak_cores = parse_job_run_telemetry(
-        payload,
-        step_names=step_names,
-    )
-    if covered_seconds > 0 and used_core_seconds is not None:
-        allocation.covered_seconds = min(covered_seconds, allocation.occupied_seconds)
-        allocation.used_core_seconds = used_core_seconds
-    if peak_cores is not None:
-        allocation.peak_sampled_cores = peak_cores
     return telemetry
 
 
@@ -270,14 +318,13 @@ class JogApiClient:
         self,
         token: str,
         *,
-        api_url: str = JOG_API_URL,
         timeout: float = 10.0,
         max_retries: int = 2,
         sleep: Callable[[float], None] = time.sleep,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._token = token
-        self._api_url = api_url.rstrip("/")
+        self._api_url = JOG_API_URL
         self._max_retries = max_retries
         self._sleep = sleep
         self._client = httpx.Client(
@@ -325,7 +372,9 @@ class JogApiClient:
                 delay = 1.0 * (attempt + 1)
                 retry_after = response.headers.get("Retry-After")
                 if retry_after and retry_after.isdigit():
-                    delay = min(float(retry_after), 10.0)
+                    delay = float(retry_after)
+                    if delay > 10:
+                        return None
                 self._sleep(delay)
                 continue
             response.raise_for_status()
@@ -391,21 +440,6 @@ class JogApiClient:
         ]
 
 
-def format_bytes(value: int | None) -> str:
-    if value is None:
-        return "unknown"
-    gib = 1024**3
-    mib = 1024**2
-    kib = 1024
-    if value >= gib:
-        return f"{value / gib:.1f} GiB"
-    if value >= mib:
-        return f"{value / mib:.0f} MiB"
-    if value >= kib:
-        return f"{value / kib:.0f} KiB"
-    return f"{value} B"
-
-
 def _format_memory(telemetry: JogJobTelemetryV1) -> str:
     peak = telemetry.memory_anon_peak_bytes if telemetry.memory_anon_peak_bytes is not None else telemetry.memory_peak_bytes
     if peak is None:
@@ -419,9 +453,8 @@ def _format_memory(telemetry: JogJobTelemetryV1) -> str:
     return text
 
 
-def render_jog_section(jobs: list[ObservedJobV1], advice: list[JogJobAdviceV1]) -> list[str]:
+def render_jog_section(measured: list[tuple[ObservedJobV1, JogJobTelemetryV1]], advice: list[JogJobAdviceV1]) -> list[str]:
     """Render Jog host telemetry and right-sizing advice when Jog API data was collected."""
-    measured = [(job, job.jog_telemetry) for job in jobs if job.jog_telemetry is not None]
     actionable = [item for item in advice if item.kind in ACTIONABLE_ADVICE_KINDS]
     if not measured and not actionable:
         return []
@@ -509,13 +542,11 @@ def render_jog_section(jobs: list[ObservedJobV1], advice: list[JogJobAdviceV1]) 
     return [markdown.report_section("Jog runner telemetry", highlights, details)]
 
 
-def render_jog_prometheus(jobs: list[ObservedJobV1]) -> list[str]:
+def render_jog_prometheus(rows_by_id: dict[int, JogJobTelemetryV1]) -> list[str]:
     """Bounded Prometheus exposition keyed by Jog runner pool."""
     by_pool: dict[str, list[JogJobTelemetryV1]] = {}
-    for job in jobs:
-        if job.jog_telemetry is not None:
-            pool = job.jog_telemetry.size or (job.runner_labels[0] if job.runner_labels else "jog")
-            by_pool.setdefault(pool, []).append(job.jog_telemetry)
+    for row in rows_by_id.values():
+        by_pool.setdefault(row.size, []).append(row)
     if not by_pool:
         return []
     lines: list[str] = []
@@ -546,3 +577,50 @@ def render_jog_prometheus(jobs: list[ObservedJobV1]) -> list[str]:
             if values:
                 lines.append(f"{metric}{{{pool_label}}} {sum(values):g}")
     return lines
+
+class JogEvidence(ProviderEvidence):
+    jobs: dict[int, JogJobTelemetryV1] = Field(default_factory=dict)
+    advice: list[JogJobAdviceV1] = Field(default_factory=list)
+
+    @classmethod
+    def collect(cls, repository: str, workflow: str | None, jobs: list[ObservedJobV1]) -> Self | None:
+        org = repository.partition("/")[0]
+        token = load_jog_token(org)
+        if not token:
+            return None
+        # Bound optional work even for large matrices or an unavailable provider.
+        deadline = time.monotonic() + 12
+        with JogApiClient(token, timeout=3, max_retries=0) as client:
+            def measure(job: ObservedJobV1) -> JogJobTelemetryV1 | None:
+                if time.monotonic() >= deadline:
+                    return None
+                try:
+                    row = client.get_job_run(org, job.job_id)
+                    if not row:
+                        return None
+                    sample = parse_job_run_telemetry(row, step_names={s.number: s.name for s in job.steps})
+                    if JOG_RATES[sample.size] == JOG_RATES[job.runner_labels[0]]:
+                        return sample
+                except (httpx.HTTPError, ValueError, TypeError, ArithmeticError):
+                    pass
+                return None
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                samples = {job.job_id: row for job, row in zip(jobs, pool.map(measure, jobs), strict=True)
+                           if row is not None}
+            advice = []
+            if workflow and time.monotonic() < deadline:
+                names = {job.name for job in jobs if not job.parent_run_attempt}
+                try:
+                    advice = [item for item in client.get_advice(org, repository)
+                              if item.job_name in names and item.workflow_file
+                              and Path(item.workflow_file).name == Path(workflow).name]
+                except (httpx.HTTPError, ValueError, TypeError, ArithmeticError):
+                    pass
+            return cls(jobs=samples, advice=advice) if samples or advice else None
+
+    def section(self, jobs: list[ObservedJobV1]) -> list[str]:
+        return render_jog_section([(j, self.jobs[j.job_id]) for j in jobs if j.job_id in self.jobs], self.advice)
+
+    def metrics(self) -> list[str]:
+        return render_jog_prometheus(self.jobs)

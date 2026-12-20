@@ -47,3 +47,18 @@ def write_pytest_metadata(
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(metadata.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+
+def format_bytes(value: int | None) -> str:
+    if value is None:
+        return "unknown"
+    gib = 1024**3
+    mib = 1024**2
+    kib = 1024
+    if value >= gib:
+        return f"{value / gib:.1f} GiB"
+    if value >= mib:
+        return f"{value / mib:.0f} MiB"
+    if value >= kib:
+        return f"{value / kib:.0f} KiB"
+    return f"{value} B"

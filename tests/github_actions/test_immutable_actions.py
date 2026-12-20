@@ -1,4 +1,4 @@
-"""Actions use published major tags, with release tags where no major is published."""
+"""Check published action tags, including the reviewed Jog cache release."""
 
 import re
 from pathlib import Path
@@ -10,10 +10,12 @@ def test_shared_actions_use_published_versions() -> None:
     major = re.compile(r"^[^@\s]+@v[1-9][0-9]*$")
     # These publishers have no moving tag for the release line in use.
     release_only = re.compile(r"^(?:astral-sh/setup-uv@v10|aquasecurity/trivy-action@v0)\.\d+\.\d+$")
+    # Restore and save share the same verified archive format and metadata contract.
+    jog_cache = {"usejog/cache/restore@v1.0.1", "usejog/cache/save@v1.0.1"}
     invalid = [
         f"{path.relative_to(root)}: {reference}"
         for path in (root / "actions").glob("*/action.y*ml")
         for reference in remote.findall(path.read_text())
-        if not (major.fullmatch(reference) or release_only.fullmatch(reference))
+        if reference not in jog_cache and not (major.fullmatch(reference) or release_only.fullmatch(reference))
     ]
     assert not invalid, "\n".join(invalid)

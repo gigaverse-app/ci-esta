@@ -78,19 +78,15 @@ inputs:
   runner-namespace:
     description: Namespace containing the single-use runner pods.
     default: arc-runners
-  jog-pricing:
-    description: >
-      Estimate Jog and Jog Max jobs by the second: 'auto' (default) prices
-      verified jog-* runners automatically, 'true' prices any official Jog
-      label, and 'false' disables built-in Jog catalog pricing. Explicit rate
-      mappings always win.
-    required: false
-    default: "auto"
   jog-token:
     description: >
       Optional read-only Jog personal access token (advice scope) to fetch
       per-job CPU, memory, disk, I/O, network, billed cost, and 30-day
       right-sizing advice from https://usejog.com/api.
+    required: false
+    default: ""
+  runner-pricing-plugins:
+    description: Optional comma-separated runner pricing plugins (jog for exact labels, auto to also require matching runner names). Explicit rates win.
     required: false
     default: ""
   runner-sku-rates-json:
@@ -202,8 +198,8 @@ runs:
         INPUT_RUNNER_PROMETHEUS_URL: ${{ inputs.runner-prometheus-url }}
         INPUT_RUNNER_CPU_LOG_STEPS: ${{ inputs.runner-cpu-log-steps }}
         INPUT_RUNNER_NAMESPACE: ${{ inputs.runner-namespace }}
-        INPUT_JOG_PRICING: ${{ inputs.jog-pricing }}
         INPUT_JOG_TOKEN: ${{ inputs.jog-token }}
+        INPUT_RUNNER_PRICING_PLUGINS: ${{ inputs.runner-pricing-plugins }}
         INPUT_RUNNER_SKU_RATES_JSON: ${{ inputs.runner-sku-rates-json }}
         INPUT_TEST_SELECTION_ARTIFACT: ${{ inputs.test-selection-artifact }}
         INPUT_FULL_SUITE_REFERENCE_ARTIFACT: ${{ inputs.full-suite-reference-artifact }}

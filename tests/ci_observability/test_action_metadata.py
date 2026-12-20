@@ -28,7 +28,7 @@ def test_action_contract_is_fail_open_and_future_compatible() -> None:
     assert action["inputs"]["required-gates-json"]["default"] == "[]"
     assert action["inputs"]["repository-signals-file"]["default"] == ""
     assert action["inputs"]["runner-sku-rates-json"]["default"] == "[]"
-    assert action["inputs"]["jog-pricing"]["default"] == "auto"
+    assert action["inputs"]["runner-pricing-plugins"]["default"] == ""
     assert action["inputs"]["jog-token"]["default"] == ""
     assert action["inputs"]["post-sticky"]["default"] == "true"
     assert report_step["continue-on-error"] is True
