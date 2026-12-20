@@ -1,4 +1,5 @@
 """Explicit benchmark pairs, measured from GitHub rather than supplied savings numbers."""
+from decimal import Decimal
 from functools import partial
 from typing import Literal
 
@@ -19,7 +20,7 @@ class RunReference(MeasurementIdentity):
 class ImpactComparison(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     label: str = Field(min_length=1, max_length=100)
-    metric: Literal["gate", "runner", "steps"]
+    metric: Literal["gate", "runner", "steps", "cost"]
     before: RunReference
     after: RunReference
     job: str | None = Field(default=None, max_length=200)
@@ -43,13 +44,15 @@ class ImpactResult(BaseModel):
     request: ImpactComparison
     before_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     after_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    before_usd: Decimal | None = Field(default=None, ge=0)
+    after_usd: Decimal | None = Field(default=None, ge=0)
     error: str | None = None
 
 
 _seconds = partial(elapsed_seconds, strict=True)
 
 
-def _measure(request, run, jobs):
+def _measure(request, run, jobs, *, rates=(), jog_pricing="auto"):
     if run.status != "completed" or run.conclusion != "success":
         raise ValueError("benchmark run did not complete successfully")
     if not jobs or any(job.run_attempt != run.run_attempt for job in jobs):
@@ -58,6 +61,30 @@ def _measure(request, run, jobs):
         raise ValueError("benchmark contains unsuccessful jobs")
     if request.metric == "runner":
         return sum(_seconds(job.started_at, job.completed_at) for job in jobs if job.conclusion != "skipped")
+    if request.metric == "cost":
+        from ci_esta.ci_observability.pricing import estimate_job_cost
+
+        selected = [job for job in jobs if job.conclusion != "skipped"]
+        if request.job:
+            selected = [job for job in selected if job.name == request.job and job.conclusion == "success"]
+            if len(selected) != 1:
+                raise ValueError("benchmark job missing, ambiguous or unsuccessful")
+        private = run.repository.private if run.repository else None
+        total = Decimal(0)
+        for job in selected:
+            wall = _seconds(job.started_at, job.completed_at)
+            charge = estimate_job_cost(
+                job.labels,
+                wall,
+                runner_name=job.runner_name,
+                rates=rates,
+                repository_private=private,
+                jog_pricing=jog_pricing,
+            )
+            if charge is None:
+                raise ValueError(f"benchmark job runner is unpriced: {job.labels or ['none']}")
+            total += charge
+        return total
     matches = [job for job in jobs if job.name == request.job and job.conclusion == "success"]
     if len(matches) != 1:
         raise ValueError("benchmark job missing, ambiguous or unsuccessful")
@@ -74,7 +101,7 @@ def _measure(request, run, jobs):
     return total
 
 
-def collect_impact(client, requests: list[ImpactComparison]) -> list[ImpactResult]:
+def collect_impact(client, requests: list[ImpactComparison], *, rates=(), jog_pricing="auto") -> list[ImpactResult]:
     cache = {}
     results = []
     for request in requests:
@@ -91,13 +118,20 @@ def collect_impact(client, requests: list[ImpactComparison]) -> list[ImpactResul
                 if (run.id, run.run_attempt, run.head_sha) != (ref.run_id, ref.run_attempt, ref.head_sha):
                     raise ValueError("benchmark source identity mismatch")
                 workflows.append((run.workflow_id, run.name))
-                samples.append(_measure(request, run, jobs))
+                samples.append(_measure(request, run, jobs, rates=rates, jog_pricing=jog_pricing))
             if workflows[0] != workflows[1]:
                 raise ValueError("benchmark runs belong to different workflows")
-            results.append(ImpactResult(request=request, before_seconds=samples[0], after_seconds=samples[1]))
+            if request.metric == "cost":
+                results.append(ImpactResult(request=request, before_usd=samples[0], after_usd=samples[1]))
+            else:
+                results.append(ImpactResult(request=request, before_seconds=samples[0], after_seconds=samples[1]))
         except Exception as error:
             results.append(ImpactResult(request=request, error=str(error)[:400]))
     return results
+
+
+def _format_impact_usd(amount: Decimal) -> str:
+    return f"${format(amount, 'f')}"
 
 
 def render_impact(results: list[ImpactResult], repository: str) -> str:
@@ -115,6 +149,17 @@ def render_impact(results: list[ImpactResult], repository: str) -> str:
         if result.error:
             lines.append(f"| {label} | unavailable | unavailable | — |")
             notes.append(f"- {label}: {markdown.inline(result.error)}")
+            continue
+        if item.metric == "cost":
+            before_usd, after_usd = result.before_usd, result.after_usd
+            assert before_usd is not None and after_usd is not None
+
+            def link_usd(ref, value):
+                return f"[{_format_impact_usd(value)}](https://github.com/{repository}/actions/runs/{ref.run_id}/attempts/{ref.run_attempt})"
+
+            reduction = ("≈100%" if after_usd == 0 else f"{(before_usd - after_usd) / before_usd * 100:.1f}%") if before_usd else "—"
+            lines.append(f"| {label} | {link_usd(item.before, before_usd)} | {link_usd(item.after, after_usd)} | {reduction} |")
+            notes.append(f"- **{label}** ({item.comparison.replace('_', ' ')}): {markdown.inline(item.context)}")
             continue
         before, after = result.before_seconds, result.after_seconds
         assert before is not None and after is not None

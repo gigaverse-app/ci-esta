@@ -367,9 +367,14 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     inputs = workflow[True]["workflow_call"]["inputs"]
     forwarded = workflow["jobs"]["report"]["steps"][1]["with"]
     action = yaml.safe_load(Path("actions/ci-observability/action.yml").read_text())
+    report_step = next(step for step in action["runs"]["steps"] if step.get("id") == "report")
     assert inputs["runner-sku-rates-json"]["default"] == "[]"
     assert forwarded["runner-sku-rates-json"] == "${{ inputs.runner-sku-rates-json }}"
-    assert action["runs"]["steps"][1]["env"]["INPUT_RUNNER_SKU_RATES_JSON"] == "${{ inputs.runner-sku-rates-json }}"
+    assert report_step["env"]["INPUT_RUNNER_SKU_RATES_JSON"] == "${{ inputs.runner-sku-rates-json }}"
+    assert inputs["jog-pricing"]["default"] == "auto"
+    assert forwarded["jog-pricing"] == "${{ inputs.jog-pricing }}"
+    assert report_step["env"]["INPUT_JOG_PRICING"] == "${{ inputs.jog-pricing }}"
+    assert report_step["env"]["INPUT_JOG_TOKEN"] == "${{ inputs.jog-token }}"
     for name, metadata in action["inputs"].items():
         if "default" in metadata:
             monkeypatch.setenv("INPUT_" + name.upper().replace("-", "_"), str(metadata["default"]))

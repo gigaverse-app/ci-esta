@@ -150,7 +150,11 @@ def test_setup_uv_never_restores_into_or_prunes_the_runner_folder():
     install = next(s for s in uv if 'astral-sh/setup-uv@' in s.get('uses', ''))
     assert uv.index(find) < uv.index(install)
     assert find['run'].endswith(' find uv') and find['env']['RUNNER_PACKAGES'] == '${{ inputs.runner-packages }}'
-    assert install['with']['enable-cache'] == "${{ steps.packages.outputs.directory == '' }}"
+    assert install['with']['enable-cache'] == (
+        "${{ steps.packages.outputs.directory == '' && "
+        "steps.restore.outputs.cache-hit != 'true' && "
+        "steps.jog-restore.outputs.cache-hit != 'true' }}"
+    )
     assert install['with']['cache-local-path'] == '${{ steps.packages.outputs.directory || inputs.uv-cache-path }}'
 
 

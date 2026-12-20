@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from math import ceil
 
+from ci_esta.ci_observability.pricing import estimate_job_cost
 from ci_esta.pagination import collect_pages
 from ci_esta.timing import iso_elapsed_seconds
 
@@ -41,6 +42,18 @@ def summary(values):
         "n": len(values),
         "median_s": statistics.median(values),
         "p95_s": values[ceil(0.95 * len(values)) - 1],
+    }
+
+
+def cost_summary(values):
+    values = sorted(x for x in values if x is not None)
+    if not values:
+        return {"n": 0}
+    return {
+        "n": len(values),
+        "median_usd": round(statistics.median(values), 6),
+        "p95_usd": round(values[ceil(0.95 * len(values)) - 1], 6),
+        "total_usd": round(sum(values), 6),
     }
 
 
@@ -113,6 +126,19 @@ def report(args: argparse.Namespace, lean: bool) -> None:
                 continue
             if not job["started_at"] or not job["completed_at"]:
                 continue
+            job_s = iso_elapsed_seconds(job["started_at"], job["completed_at"])
+            repo_meta = run.get("repository")
+            repo_private = repo_meta.get("private") if isinstance(repo_meta, dict) else None
+            est_cost = (
+                estimate_job_cost(
+                    job.get("labels", []),
+                    job_s,
+                    runner_name=job.get("runner_name"),
+                    repository_private=repo_private,
+                )
+                if job_s is not None
+                else None
+            )
             rows.append(
                 {
                     "run_id": run["id"],
@@ -126,7 +152,8 @@ def report(args: argparse.Namespace, lean: bool) -> None:
                     "verdict_s": iso_elapsed_seconds(run["created_at"], job["completed_at"])
                     if run["run_attempt"] == 1
                     else None,
-                    "job_s": iso_elapsed_seconds(job["started_at"], job["completed_at"]),
+                    "job_s": job_s,
+                    "cost_usd": float(est_cost) if est_cost is not None else None,
                     "cache_s": phase(job, cache),
                     work_key: phase(job, work),
                 }
@@ -195,6 +222,7 @@ def report(args: argparse.Namespace, lean: bool) -> None:
                 "event": e,
                 "pool": p,
                 **{k: summary(row[k] for row in rows) for k in ("queue_s", "verdict_s", "job_s", "cache_s", work_key)},
+                "cost_usd": cost_summary(row["cost_usd"] for row in rows),
             }
             for (e, p), rows in sorted(groups.items())
         ],

@@ -451,7 +451,10 @@ Human actions: merge; required check; settings
 - Never equate selected with executed, skipped tests with saved time, or a green old run with proof for new work.
 - Test selection and completion-receipt reuse are different savings; attribute each to what produced it.
 - Unknown timings and unknown prices stay unknown, never zero. Rounded minutes and dollars are estimates, not
-  invoices; use `runner-sku-rates-json` with real rates for larger runners.
+  invoices; use `runner-sku-rates-json` with real rates for larger runners. Verified `jog-*` runners are priced
+  automatically by the second; pass a read-only `JOG_TOKEN` to include Jog host CPU/memory/disk/I/O telemetry and
+  30-day right-sizing advice (`ci-esta jog advice`), and prefer `setup-cached-uv` with `cache-backend: auto` on Jog
+  to skip redundant download caches on `.venv` hits.
 - Completion receipts are written by the pytest plugin after every required test, never by `echo $?`. An aggregate
   gate fails on missing, failed, cancelled or unexpectedly skipped prerequisites.
 - If API access is unavailable, prepare the change and the exact `ci-esta report` commands and mark live impact

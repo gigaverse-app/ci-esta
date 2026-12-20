@@ -16,8 +16,9 @@ function counter() {
 }
 
 function sample() {
-  if (process.platform !== 'linux' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted'
-      || existsSync('/.dockerenv')) return;
+  const isDedicatedHosted = process.env.RUNNER_ENVIRONMENT === 'github-hosted'
+    || (process.env.RUNNER_NAME || '').startsWith('jog-');
+  if (process.platform !== 'linux' || !isDedicatedHosted || existsSync('/.dockerenv')) return;
 
   const reading = counter();
   if (!reading) return;

@@ -1,7 +1,7 @@
 name: Measure runner CPU
-description: Measure CPU time between this step and job cleanup on the assigned GitHub-hosted Linux VM or slim container.
+description: Measure CPU time between this step and job cleanup on the assigned GitHub-hosted or Jog Linux VM, or slim container.
 runs:
   using: node24
   main: snapshot.cjs
   post: snapshot.cjs
-  post-if: always() && runner.os == 'Linux' && runner.environment == 'github-hosted' && !job.container.id
+  post-if: always() && runner.os == 'Linux' && (runner.environment == 'github-hosted' || startsWith(runner.name, 'jog-')) && !job.container.id

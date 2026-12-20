@@ -1,5 +1,5 @@
 name: Report a download, build or tool cache
-description: Publish actions/cache/restore evidence; the observer obtains restore/save durations from completed job steps.
+description: Publish actions/cache/restore or usejog/cache/restore evidence; the observer obtains restore/save durations from completed job steps.
 inputs:
   name:
     description: Distinct cache name within this job.
@@ -11,16 +11,25 @@ inputs:
     description: Exact displayed Actions job name, including matrix values if present.
     default: ${{ github.job }}
   restore-outcome:
-    description: Outcome of the actions/cache/restore step, including skipped or failure.
+    description: Outcome of the cache restore step, including skipped or failure.
     required: true
   cache-hit:
-    description: Unmodified cache-hit output from actions/cache/restore.
+    description: Unmodified cache-hit output from actions/cache/restore or usejog/cache/restore.
     default: ''
   primary-key:
-    description: cache-primary-key output from actions/cache/restore.
+    description: cache-primary-key output from actions/cache/restore or usejog/cache/restore.
     default: ''
   matched-key:
-    description: cache-matched-key output from actions/cache/restore.
+    description: cache-matched-key output from actions/cache/restore or usejog/cache/restore.
+    default: ''
+  cache-source:
+    description: Optional cache-source output from usejog/cache/restore (host, peer, r2, lookup, or none).
+    default: ''
+  cache-size-bytes:
+    description: Optional cache-size-bytes output from usejog/cache/restore.
+    default: ''
+  cache-matched-scope:
+    description: Optional cache-matched-scope output from usejog/cache/restore.
     default: ''
   restore-step:
     description: Exact displayed restore step name for API timing attribution.
@@ -43,6 +52,9 @@ runs:
         CACHE_HIT: ${{ inputs.cache-hit }}
         CACHE_PRIMARY_KEY: ${{ inputs.primary-key }}
         CACHE_MATCHED_KEY: ${{ inputs.matched-key }}
+        CACHE_SOURCE: ${{ inputs.cache-source }}
+        CACHE_SIZE_BYTES: ${{ inputs.cache-size-bytes }}
+        CACHE_MATCHED_SCOPE: ${{ inputs.cache-matched-scope }}
         CACHE_RESTORE_STEP: ${{ inputs.restore-step }}
         CACHE_SAVE_STEP: ${{ inputs.save-step }}
       run: python3 "$MEASUREMENT_SCRIPT" cache-operation

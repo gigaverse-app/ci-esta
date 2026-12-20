@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ci_esta.ci_observability.pricing import JOG_LABELS
 from ci_esta.workflow_graph import matrix_combinations, prerequisites
 
 Scalar = str | bool | int | float | None
@@ -22,6 +23,31 @@ GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checkl
 PACKING_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/"
 GATE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/"
 FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first/"
+JOG_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/jog/"
+JOG_EXPR_LABEL = re.compile(r"""['"](jog(?:-max)?(?:-(?:2|4|8|16|32)vcpu)?)['"]""")
+JOG_AUTO_PACKAGE_CACHE_PATHS = frozenset({
+    "~/.npm",
+    "$home/.npm",
+    "~/.cache/pip",
+    "$home/.cache/pip",
+    "~/.cargo/registry",
+    "$home/.cargo/registry",
+    "~/.cargo/git",
+    "$home/.cargo/git",
+    "~/.hex",
+    "$home/.hex",
+    "/var/cache/apt",
+})
+CUSTOM_REGISTRY_ENV = frozenset({
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "NPM_CONFIG_REGISTRY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "SCCACHE_DIR",
+})
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
 # Words a shell or a wrapper program puts in front of the command it runs, as in `if ! nice lake build`.
@@ -59,6 +85,7 @@ class _Strategy(BaseModel):
 
 class _Job(_Step):
     name: str = ""
+    runs_on: Scalar | list[Scalar] | dict[str, Scalar] = Field(default=None, alias="runs-on")
     needs: list[str] | str = Field(default_factory=list)
     condition: Scalar = Field(default=None, alias="if")
     strategy: _Strategy | None = None
@@ -105,6 +132,8 @@ class JobSummary(BaseModel):
     gate_candidate: bool = False
     #: Its steps read prerequisites' results; adding a job to `needs` is what a gap fix needs then.
     judges_results: bool = False
+    #: Official Jog runner labels referenced by this job's runs-on.
+    jog_runners: list[str] = Field(default_factory=list)
 
 
 class WorkflowSummary(BaseModel):
@@ -257,8 +286,107 @@ def _matrix_size(matrix: dict[str, object] | str | None) -> int | None:
     return len(combinations) if combinations is not None else None
 
 
-def _summarize(source: str, parsed: _Source, raw: dict) -> WorkflowSummary:
+def _job_jog_labels(runs_on: Scalar | list[Scalar] | dict[str, Scalar]) -> tuple[list[str], bool]:
+    """Return (jog_labels, has_multiple_labels_with_jog) for a job's runs-on field."""
+    if isinstance(runs_on, str):
+        stripped = runs_on.strip()
+        if stripped in JOG_LABELS:
+            return [stripped], False
+        found = sorted({match for match in JOG_EXPR_LABEL.findall(stripped) if match in JOG_LABELS})
+        return found, False
+    if isinstance(runs_on, list):
+        literals = [item.strip() for item in runs_on if isinstance(item, str)]
+        found = sorted({item for item in literals if item in JOG_LABELS})
+        return found, bool(found) and len(runs_on) > 1
+    return [], False
+
+
+def _jog_job_findings(source: str, job_id: str, job: _Job, jog_labels: list[str], multi_label: bool) -> list[Suggestion]:
+    if not jog_labels:
+        return []
+    findings: list[Suggestion] = []
+    if multi_label:
+        findings.append(Suggestion(
+            id="jog-single-label",
+            advice=(f"{source}: '{job_id}' combines a Jog label ({', '.join(jog_labels)}) with other runs-on labels. "
+                    "Jog requires exactly one Jog label per job (for example `runs-on: jog`); extra labels such as "
+                    "`self-hosted` leave the job queued."),
+            evidence=[source],
+            guide=JOG_GUIDE,
+        ))
+
+    buildx_steps = [step for step in job.steps if step.uses.split("@", 1)[0] == "docker/setup-buildx-action"]
+    bypass_auto_docker = False
+    has_container_driver = False
+    for step in buildx_steps:
+        driver = str(step.inputs.get("driver", "")).strip()
+        driver_opts = str(step.inputs.get("driver-opts", ""))
+        pinned_version = str(step.inputs.get("version", "")).strip()
+        if driver in {"remote", "kubernetes"} or "image=" in driver_opts or pinned_version:
+            bypass_auto_docker = True
+        if driver == "docker-container" and "image=" not in driver_opts:
+            has_container_driver = True
+
+    docker_builds = [
+        step for step in job.steps
+        if step.uses.split("@", 1)[0] in {"docker/build-push-action", "docker/bake-action"}
+    ]
+    needs_multiplatform = any(
+        "," in str(step.inputs.get("platforms", ""))
+        or any(arch in str(step.inputs.get("platforms", "")).lower() for arch in ("arm64", "arm/", "386", "ppc64", "s390x"))
+        for step in docker_builds
+    )
+    if has_container_driver and not needs_multiplatform and not bypass_auto_docker:
+        findings.append(Suggestion(
+            id="jog-docker-container-driver",
+            advice=(f"{source}: '{job_id}' runs on Jog and configures docker/setup-buildx-action with "
+                    "`driver: docker-container` without multi-platform builds. Keep the default Docker driver so "
+                    "Jog's automatic Docker BuildKit layer cache applies directly."),
+            evidence=[source],
+            guide=JOG_GUIDE,
+        ))
+    if not bypass_auto_docker and any(
+        "type=gha" in str(step.inputs.get("cache-from", "")) or "type=gha" in str(step.inputs.get("cache-to", ""))
+        for step in docker_builds
+    ):
+        findings.append(Suggestion(
+            id="jog-docker-gha-cache",
+            advice=(f"{source}: '{job_id}' runs on Jog and sets `type=gha` Docker cache on a default builder. "
+                    "Jog caches Docker BuildKit layers automatically; remove `cache-from: type=gha` and "
+                    "`cache-to: type=gha` to avoid duplicate layer uploads and fallback lookups."),
+            evidence=[source],
+            guide=JOG_GUIDE,
+        ))
+
+    job_env_keys = set(job.env)
+    for step in job.steps:
+        action_name = step.uses.split("@", 1)[0]
+        if action_name not in {"actions/cache", "actions/cache/restore"}:
+            continue
+        if (job_env_keys | set(step.env)) & CUSTOM_REGISTRY_ENV:
+            continue
+        raw_path = str(step.inputs.get("path", ""))
+        paths = [
+            line.strip().rstrip("/").lower()
+            for line in raw_path.splitlines()
+            if line.strip() and not line.strip().startswith("!")
+        ]
+        if paths and all(path in JOG_AUTO_PACKAGE_CACHE_PATHS for path in paths):
+            findings.append(Suggestion(
+                id="jog-redundant-package-cache",
+                advice=(f"{source}: '{job_id}' manually caches global package download paths ({', '.join(paths)}) "
+                        "on a Jog runner. Jog accelerates public npm/pip/Cargo/Hex/apt downloads automatically; "
+                        "keep manual caches focused on project build outputs or validated virtualenvs."),
+                evidence=[source],
+                guide=JOG_GUIDE,
+            ))
+            break
+    return findings
+
+
+def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary, list[Suggestion]]:
     jobs = []
+    jog_findings: list[Suggestion] = []
     planners = {job_id for job_id, job in parsed.jobs.items()
                 if any(step.uses.startswith(PACKING_ACTIONS) for step in job.steps)}
     for job_id, job in parsed.jobs.items():
@@ -278,25 +406,29 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> WorkflowSummary:
         matrix = job.strategy.matrix if job.strategy else None
         packed_by = next((need for need in needs if need in planners
                           and re.search(rf"needs\.{re.escape(need)}\.outputs\.", str(matrix))), None)
+        jog_labels, multi_label = _job_jog_labels(job.runs_on)
+        jog_findings.extend(_jog_job_findings(source, job_id, job, jog_labels, multi_label))
         jobs.append(JobSummary(
             id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, packed_by=packed_by,
             matrix_size=_matrix_size(matrix), test_commands=sorted(set(commands)), runs_after_failure=after_failure,
             gate_candidate=aggregates or (after_failure and len(needs) >= 2 and not reusable_call and not commands),
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
+            jog_runners=jog_labels,
         ))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=_triggers(raw), jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])
         summary.outside_gate = [job.id for job in jobs if job.id not in reached]
-    return summary
+    return summary, jog_findings
 
 
-def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[tuple[str, str]]]:
+def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[tuple[str, str]], list[Suggestion]]:
     root = root.resolve()
     report = AdoptionReport()
     commands: list[tuple[str, str]] = []
     # Top-level job step names only: the jobs API, which evidence reuse reads, does not expose composite steps.
     job_steps: list[tuple[str, str]] = []
+    jog_findings: list[Suggestion] = []
     visited: set[Path] = set()
 
     def visit(path: Path, workflow: bool) -> None:
@@ -316,7 +448,9 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
             report.limitations.append(f"Could not inspect {source}; review it manually")
             return
         if workflow:
-            report.workflows.append(_summarize(source, parsed, raw))
+            summary, findings = _summarize(source, parsed, raw)
+            report.workflows.append(summary)
+            jog_findings.extend(findings)
         steps = [*parsed.runs.steps]
         for job in parsed.jobs.values():
             steps.extend([job, *job.steps])
@@ -348,7 +482,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
         name for name in ("uv.lock", "tox.ini", "noxfile.py", "pyproject.toml", "package.json", "bun.lock")
         if (root / name).is_file()
     ]
-    return report, commands, job_steps
+    return report, commands, job_steps, jog_findings
 
 
 def _pinning(actions: list[ActionUse], enforcers: list[str]) -> str:
@@ -398,11 +532,14 @@ def _next_steps(report: AdoptionReport) -> list[str]:
     if not flow.gates:
         steps.append(f"{flow.source} has no aggregate job; name the required job with --gate, or add a "
                      "validation gate before optimizing so skipped or failed work cannot pass.")
+    if any(job.jog_runners for wf in report.workflows for job in wf.jobs):
+        steps.append("Jog runners detected: set `JOG_TOKEN` (read-only advice PAT) for per-job CPU/memory/disk/I/O "
+                     "telemetry in reports, or run `ci-esta jog advice --repository OWNER/REPO` for 30-day right-sizing.")
     return steps
 
 
 def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
-    report, commands, job_steps = _inventory(root)
+    report, commands, job_steps, jog_findings = _inventory(root)
 
     def uses(*names: str) -> list[ActionUse]:
         return [item for item in report.actions if item.uses.split("@", 1)[0] in names]
@@ -413,6 +550,10 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     def advise(id: str, advice: str, sources: list[str], guide: str = GUIDE) -> None:
         if id not in (ignore or set()):
             report.suggestions.append(Suggestion(id=id, advice=advice, evidence=sorted(set(sources)), guide=guide))
+
+    for finding in jog_findings:
+        if finding.id not in (ignore or set()):
+            report.suggestions.append(finding)
 
     file_selectors = uses("gigaverse-app/pytest-selective", "gigaverse-app/pytest-selective/actions/test-impact",
                           "gigaverse-app/ci-esta/actions/test-impact")
@@ -555,6 +696,8 @@ def render(report: AdoptionReport) -> str:
                 facts.append(f"packed by '{job.packed_by}'")
             if job.test_commands:
                 facts.append("runs " + ", ".join(job.test_commands))
+            if job.jog_runners:
+                facts.append("jog: " + ", ".join(job.jog_runners))
             if facts:
                 lines.append(f"  {job.id}: {'; '.join(facts)}")
         if flow.outside_gate:

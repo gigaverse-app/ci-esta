@@ -229,23 +229,63 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     if caches or not operations:
         body += ["#### Environment caching", ""]
     if caches:
-        body += ["| Job | Observed outcome after locked sync | Validation / sync |", "|:--|:--|--:|",
-                 *(f"| {markdown.cell(markdown.code(item.job))} | {item.outcome} | {format_seconds(item.sync_seconds)} |"
-                   for item in caches), "",
-                 "Every recorded environment passed locked synchronization. A restored but unusable environment "
-                 "is recorded as repaired. Download caches are separate and are not included in these counts.", ""]
+        has_jog_cache = any(item.cache_source is not None or item.cache_size_bytes is not None for item in caches)
+        if has_jog_cache:
+            from ci_esta.ci_observability.jog import format_bytes
+
+            body += [
+                "| Job | Observed outcome after locked sync | Cache tier | Size | Validation / sync |",
+                "|:--|:--|:--|--:|--:|",
+                *(
+                    f"| {markdown.cell(markdown.code(item.job))} | {item.outcome} | "
+                    f"{item.cache_source or '—'} | "
+                    f"{format_bytes(item.cache_size_bytes) if item.cache_size_bytes else '—'} | "
+                    f"{format_seconds(item.sync_seconds)} |"
+                    for item in caches
+                ),
+                "",
+                "Every recorded environment passed locked synchronization. A restored but unusable environment "
+                "is recorded as repaired. Cache tier (`host`, `peer`, `r2`) and compressed size come from `usejog/cache`. "
+                "Download caches are separate and are not included in these counts.",
+                "",
+            ]
+        else:
+            body += ["| Job | Observed outcome after locked sync | Validation / sync |", "|:--|:--|--:|",
+                     *(f"| {markdown.cell(markdown.code(item.job))} | {item.outcome} | {format_seconds(item.sync_seconds)} |"
+                       for item in caches), "",
+                     "Every recorded environment passed locked synchronization. A restored but unusable environment "
+                     "is recorded as repaired. Download caches are separate and are not included in these counts.", ""]
     elif not operations:
         body += ["No validated environment cache outcomes were recorded.", ""]
     if operations:
-        body += ["#### Download, build and tool caches", "",
-                 "| Job | Cache | Kind | Restore outcome | Restore | Save | Locked install |",
-                 "|:--|:--|:--|:--|--:|--:|:--|"]
-        for item in operations:
-            durations = [cache_duration(value)
-                         for value in (item.restore_seconds, item.save_seconds, item.sync_seconds)]
-            sync = f"{item.sync_outcome} ({durations[2]})" if item.sync_outcome else "not recorded"
-            body.append(f"| {markdown.cell(markdown.code(item.job))} | {markdown.cell(markdown.code(item.scope))} | "
-                        f"{item.cache_kind} | {item.outcome} | {durations[0]} | {durations[1]} | {sync} |")
+        has_jog_op = any(item.cache_source is not None or item.cache_size_bytes is not None for item in operations)
+        if has_jog_op:
+            from ci_esta.ci_observability.jog import format_bytes
+
+            body += [
+                "#### Download, build and tool caches",
+                "",
+                "| Job | Cache | Kind | Restore outcome | Tier | Size | Restore | Save | Locked install |",
+                "|:--|:--|:--|:--|:--|--:|--:|--:|:--|",
+            ]
+            for item in operations:
+                durations = [cache_duration(value)
+                             for value in (item.restore_seconds, item.save_seconds, item.sync_seconds)]
+                sync = f"{item.sync_outcome} ({durations[2]})" if item.sync_outcome else "not recorded"
+                tier = item.cache_source or "—"
+                size = format_bytes(item.cache_size_bytes) if item.cache_size_bytes else "—"
+                body.append(f"| {markdown.cell(markdown.code(item.job))} | {markdown.cell(markdown.code(item.scope))} | "
+                            f"{item.cache_kind} | {item.outcome} | {tier} | {size} | {durations[0]} | {durations[1]} | {sync} |")
+        else:
+            body += ["#### Download, build and tool caches", "",
+                     "| Job | Cache | Kind | Restore outcome | Restore | Save | Locked install |",
+                     "|:--|:--|:--|:--|--:|--:|:--|"]
+            for item in operations:
+                durations = [cache_duration(value)
+                             for value in (item.restore_seconds, item.save_seconds, item.sync_seconds)]
+                sync = f"{item.sync_outcome} ({durations[2]})" if item.sync_outcome else "not recorded"
+                body.append(f"| {markdown.cell(markdown.code(item.job))} | {markdown.cell(markdown.code(item.scope))} | "
+                            f"{item.cache_kind} | {item.outcome} | {durations[0]} | {durations[1]} | {sync} |")
         body += ["", "A fallback hit restores an older compatible key. Cache restores do not establish test reuse. "
                  "Restore/save durations are overhead already included in job time; missing or skipped timings stay unavailable. "
                  "GitHub step timings have one-second resolution.", ""]
@@ -332,5 +372,10 @@ def render_sharding(report: CiObservabilityReportV1) -> str:
         # Older producers supplied only this signal. Structured timings above own
         # the same numbers when available; keep the signal in the raw report.
         body += ["", *(f"{markdown.inline(signal.label)}: {markdown.inline(signal.value)}." for signal in signals)]
-    body += ["", "CPU quota, throttling and predicted-duration error are unavailable unless separately measured."]
+    has_jog_telemetry = any(job.jog_telemetry is not None for job in report.billing_jobs)
+    if has_jog_telemetry:
+        body += ["", "Host CPU, memory, disk and I/O measurements are reported in the Jog runner telemetry section; "
+                 "predicted-duration error remains unavailable unless separately measured."]
+    else:
+        body += ["", "CPU quota, throttling and predicted-duration error are unavailable unless separately measured."]
     return markdown.report_section("Sharding & runner efficiency", [], body, metrics=metrics)
