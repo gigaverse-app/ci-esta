@@ -67,18 +67,25 @@ ci-esta report --repository OWNER/REPO --run-id RUN_ID --gate 'GATE' --critical-
 
 ## Caching optimizations on Jog
 
-Both setup actions default to `cache-backend: actions`. Choose `auto` to use
-[Jog cache](https://github.com/usejog/cache/releases/tag/v1.0.1) on Jog runners.
-Keep branch sharing for executable environments unless you trust the writers.
-Keep download caching enabled for private registries and custom proxies.
+Both setup actions default to `cache-backend: auto`. When archive caching is
+enabled, runners named `jog-*` use [Jog's native cache](https://github.com/usejog/cache/releases/tag/v1.0.1).
+Other runners use `actions/cache`. Set `cache-backend: actions` to keep using
+stock archives on Jog or `cache-backend: jog` to force the native backend.
+
+Jog's native cache stores archives separately from `actions/cache`. Expect a
+cold restore until an eligible job saves the new entry. For uv, a default-branch
+run normally does this. New native archives use `jog-compression: zstd`.
+Choose `zstd-fast` or `none` to override it. Existing entries keep their
+original compression. Sharing stays scoped to the branch by default.
 
 - **`setup-cached-uv@v1`:**
   - Restores `.venv` **before** calling `astral-sh/setup-uv`, so an exact `.venv` hit skips restoring and uploading `uv`'s separate download cache (`enable-cache: false`) while still running `uv sync --locked`.
   - Limits `setup-uv` download cache uploads to default-branch runs so PRs do not upload branch-scoped archives.
-  - Set `cache-backend: auto` to use `usejog/cache/restore@v1.0.1` and `usejog/cache/save@v1.0.1` on Jog runners, defaulting to `zstd-fast` compression and recording cache tier (`host`, `peer`, `r2`), compressed size, and matched scope in the observability report.
+  - Reports the cache tier (`host`, `peer`, `r2`), compressed size, and matched scope for native hits.
   - Opt into cross-PR `.venv` sharing with `jog-share: pr` (and protected-branch promotion with `jog-promote: exact` when enabled on `usejog.com`).
 - **`setup-cached-bun@v1`:**
-  - Set `cache-downloads: auto` to skip redundant manual Bun download archives on Jog (where Jog accelerates public npm/Bun downloads automatically) while retaining frozen `bun install` and measurements, or keep `cache-downloads: true` with `usejog/cache@v1.0.1` tier/size reporting.
+  - `cache-downloads: 'true'` keeps download archives enabled by default, including native tier and size reporting on Jog. Keep it for private registries and custom proxies.
+  - Set `cache-downloads: auto` to skip the archive on Jog when automatic package caching covers your public dependencies. Frozen installation and measurements still run.
 - **`report-cache@v1`:**
   - Accepts optional `cache-source`, `cache-size-bytes`, and `cache-matched-scope` inputs from `usejog/cache/restore@v1.0.1` so custom build caches show their NVMe/peer/R2 hit tier and size in the PR report.
 
