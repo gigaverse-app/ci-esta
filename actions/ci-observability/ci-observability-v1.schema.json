@@ -23,6 +23,18 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "job": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Job",
+          "type": "string"
+        },
+        "scope": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "Scope",
+          "type": "string"
+        },
         "cache_source": {
           "anyOf": [
             {
@@ -74,18 +86,6 @@
           "title": "Schema Version",
           "type": "string"
         },
-        "job": {
-          "maxLength": 200,
-          "minLength": 1,
-          "title": "Job",
-          "type": "string"
-        },
-        "scope": {
-          "maxLength": 1000,
-          "minLength": 1,
-          "title": "Scope",
-          "type": "string"
-        },
         "outcome": {
           "enum": [
             "hit",
@@ -131,6 +131,18 @@
         "head_sha": {
           "pattern": "^(?:[0-9a-f]{40})?$",
           "title": "Head Sha",
+          "type": "string"
+        },
+        "job": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Job",
+          "type": "string"
+        },
+        "scope": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "Scope",
           "type": "string"
         },
         "cache_source": {
@@ -182,18 +194,6 @@
           "const": "ci-esta/cache-operation/v1",
           "default": "ci-esta/cache-operation/v1",
           "title": "Schema Version",
-          "type": "string"
-        },
-        "job": {
-          "maxLength": 200,
-          "minLength": 1,
-          "title": "Job",
-          "type": "string"
-        },
-        "scope": {
-          "maxLength": 1000,
-          "minLength": 1,
-          "title": "Scope",
           "type": "string"
         },
         "cache_kind": {
@@ -432,12 +432,6 @@
           "title": "Head Sha",
           "type": "string"
         },
-        "schema_version": {
-          "const": "ci-esta/image/v1",
-          "default": "ci-esta/image/v1",
-          "title": "Schema Version",
-          "type": "string"
-        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -448,6 +442,12 @@
           "maxLength": 1000,
           "minLength": 1,
           "title": "Scope",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": "ci-esta/image/v1",
+          "default": "ci-esta/image/v1",
+          "title": "Schema Version",
           "type": "string"
         },
         "digest": {
