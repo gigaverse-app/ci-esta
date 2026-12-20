@@ -111,6 +111,7 @@ history publication should not block validation.
 | Override | Default | Use |
 | --- | --- | --- |
 | `history-key` | Empty on learning | Explicit opt-in; change the key for a fresh history |
+| `pr-observations-only` | `false` | Skip checkpoint reads on pull requests when only the current JUnit costs are needed. The output omits unobserved files. Complete-file and promotion checks still apply. Trusted writers still merge history. |
 | `history-publish` | `true` | Set `false` for a read/compute-only rollout |
 | `history-branch` | Repository default branch | Isolate a trusted branch experiment |
 | `history-max-downloads` | `20` | Raise for many concurrent uncovered writers |

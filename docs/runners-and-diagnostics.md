@@ -23,7 +23,7 @@ ci-esta-resources ci-esta-pytest run-local --shards 12 --log-dir shard-logs -- \
 ```
 
 `run-local` supplies each command's `GV_PYTEST_SHARD_INDEX` and `GV_PYTEST_SHARD_COUNT`.
-On Linux it also sets `CI_ESTA_SHARD_CPU`, one distinct CPU per shard. A shard
+On Linux it also sets `CI_ESTA_SHARD_CPU` to one CPU ID or a comma-separated pair. A shard
 command that pins itself should use it, for example
 `taskset --cpu-list "$CI_ESTA_SHARD_CPU" pytest ...`, and not derive a CPU from
 the shard index: runner pods without a CPU limit see their whole node, so "the
@@ -34,6 +34,35 @@ the allowed set in order. The
 Use pytest-selective's duration-balanced assignments inside each process. Always
 run the completion gate against the planned global shard count; resource logs
 and successful subprocess startup are not evidence that tests completed.
+
+Adaptive CPU allocation is on by default. Keep the shard count chosen by test
+impact. Five shards on an eight-vCPU runner can use three spare CPUs without
+starting more pytest processes.
+
+```bash
+ci-esta-pytest plan --exact-files --shards 5 --output-dir splits --durations .test_durations
+ci-esta-pytest run-local --shards 5 --log-dir shard-logs -- bash deployment/scripts/ci/run_unit_test_shard.sh
+```
+
+**To opt out**, add `--no-adaptive-cpus` to `run-local` before `--`. Use it if
+your wrapper expects a single integer or the lane performs better with one CPU
+per shard. The launcher advertises the assignment. Your wrapper applies it with
+`taskset --cpu-list` or the affinity API used in the example.
+
+`plan` writes estimated seconds per global shard to `ci-esta-cpu.json` beside the
+manifests. Upload the whole directory when the pool runs on a different machine.
+`run-local` reads `splits/ci-esta-cpu.json` automatically. For another directory,
+point `run-local --cpu-plan` at that file. Without the default file, shards have
+equal priority. A malformed plan or a missing explicit file leaves single CPU
+assignments in place. For exact-file plans, repeat `--parallel-path tests/test_example.py`
+to rank only measured files that benefit from parallel work.
+
+The launcher places the primary CPUs first, then gives at most one extra idle
+CPU to each shard in descending order of positive weight within the local pool.
+It checks process affinity and Linux CPU quotas. Use `--cpu-budget` to cap the
+pool further, especially on a shared node. Compare the slowest shard and the
+whole pool on the same selection. Extra CPUs can help subprocesses and native
+threads while a serial test may see no benefit.
 
 The planner packs whole files by duration and does not know the lane's `-m`
 filter. A shard can therefore receive only files that filter deselects, for
