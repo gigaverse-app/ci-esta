@@ -21,9 +21,10 @@ def read_layers(config: Path) -> dict[str, str]:
         if not isinstance(group, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", group):
             raise ValueError(f"Invalid uv group for {name}: {group!r}")
         key = _normalize(group)
-        if key in groups:
-            raise ValueError(f"Duplicate uv group: {group}")
+        if key in groups or key in reserved:
+            raise ValueError(f"Duplicate or reserved uv group: {group}")
         groups.add(key)
+        layers[name] = key
     return layers
 
 
@@ -63,19 +64,20 @@ def partition(base: str, groups: str, layers: dict[str, str], export: Callable[[
         return "".join(lines)
 
     take(base)
-    outputs = dict.fromkeys(layers, "")
-    for name, group in layers.items():
-        key = _normalize(group)
-        if key in remaining:
-            outputs[name] = take(export(group))
-            remaining.remove(key)
+    # Stage aliases are presentation. Keep input paths, cache mounts and RUNs
+    # stable across renames by keying payloads on normalized group identities.
+    outputs = dict.fromkeys(layers.values(), "")
+    for group in layers.values():
+        if group in remaining:
+            outputs[group] = take(export(group))
+            remaining.remove(group)
     outputs["service"] = take(export(groups)) if remaining else ""
     return outputs
 
 
 def render(config: Path, recipe: str) -> str:
     """Refresh only the consumer's marked blocks, including the fallback layer."""
-    layers = [*read_layers(config), "service"]
+    layers = read_layers(config) | {"service": "service"}
     templates = tomllib.loads(config.read_text(encoding="utf-8"))["templates"]
     markers = re.findall(r"^# ci-esta:(begin|end) (.+)$", recipe, re.MULTILINE)
     blocks = [key for action, key in markers if action == "begin"]
@@ -87,7 +89,7 @@ def render(config: Path, recipe: str) -> str:
         before, _, tail = recipe.partition(start)
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", key) or "@layer@" not in template or "# ci-esta:" in template:
             raise ValueError(f"Invalid layer template or markers: {key}")
-        body = "\n".join(template.replace("@layer@", name) for name in layers)
+        body = "\n".join(template.replace("@layer@", name).replace("@group@", group) for name, group in layers.items())
         lines = tail.splitlines(keepends=True)
         stop = next(i for i, line in enumerate(lines) if line.rstrip("\n") == end)
         recipe = before + start + body.rstrip() + "\n" + "".join(lines[stop:])

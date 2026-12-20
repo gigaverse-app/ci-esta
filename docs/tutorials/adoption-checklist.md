@@ -342,7 +342,7 @@ policy, and final frozen environment check. The planner needs Python 3.11+. Its
 `partition` function also needs `packaging` in the export stage.
 
 Define the optional layers in a TOML file. Map a stable output name to a uv group.
-The first selected layer containing a distribution owns it. Unassigned packages
+Use `@layer@` for stage names and `@group@` for stable requirement filenames, cache mounts and installer arguments. Renaming a stage then preserves the inputs to its expensive install. The first selected layer containing a distribution owns it. Unassigned packages
 go to the automatic `service` layer. Use an empty `[layers]` table to keep only
 the remainder above the base. Reserve names used by other build stages.
 
@@ -356,7 +356,7 @@ media = "video"
 [templates]
 build = '''
 FROM tools AS @layer@-builder
-COPY --from=exports /req/@layer@.txt /req/input.txt
+COPY --from=exports /req/@group@.txt /req/input.txt
 RUN install-overlay /req/input.txt /payload
 '''
 runtime = 'COPY --link --from=@layer@-builder /payload/ /app/.venv/'

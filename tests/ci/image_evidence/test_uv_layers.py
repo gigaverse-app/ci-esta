@@ -31,10 +31,10 @@ def test_layers_follow_group_selection_and_only_export_uncovered_groups() -> Non
 
     layers = {"first": "a", "second": "b", "unused": "d"}
     parts = uv_layers.partition("base==1\n", "b,a,c", layers, export)
-    assert set(parts) == {*layers, "service"}
-    assert parts["first"].startswith("One_Pkg==2") and "--hash=sha256:abc" in parts["first"]
-    assert parts["second"] == "Other==3\n"
-    assert parts["unused"] == ""
+    assert set(parts) == {"a", "b", "d", "service"}
+    assert parts["a"].startswith("One_Pkg==2") and "--hash=sha256:abc" in parts["a"]
+    assert parts["b"] == "Other==3\n"
+    assert parts["d"] == ""
     assert parts["service"] == "Git @ git+https://example.org/test.git@deadbeef\n"
     assert seen == ["a", "b", "b,a,c"]
     seen.clear()
@@ -48,7 +48,8 @@ def test_removal_falls_back_to_remainder_and_inactive_markers_do_not_claim_packa
     old = uv_layers.partition(base, "x", {"old": "x"}, exports.__getitem__)
     new = uv_layers.partition(base, "x", {"new": "x"}, exports.__getitem__)
     removed = uv_layers.partition(base, "x", {}, exports.__getitem__)
-    assert old["old"] == new["new"] == removed["service"] == "shared==2\n./a_pkg-1.0-py3-none-any.whl\n"
+    assert old == new
+    assert old["x"] == new["x"] == removed["service"] == "shared==2\n./a_pkg-1.0-py3-none-any.whl\n"
 
 
 def test_sync_add_rename_remove_and_frozen_standalone_check(tmp_path: Path) -> None:
@@ -58,13 +59,14 @@ def test_sync_add_rename_remove_and_frozen_standalone_check(tmp_path: Path) -> N
     script = tmp_path / "ci_esta_uv_layers.py"
     for mapping, names in [('text="a"\nvideo="b"', ["text", "video"]), ('speech="a"', ["speech"]), ("", [])]:
         config.write_text(
-            f'[layers]\n{mapping}\n[templates]\nbuild="FROM base AS @layer@"\nlink="COPY --from=@layer@ /out /out"\n'
+            f'[layers]\n{mapping}\n[templates]\nbuild="FROM base AS @layer@\\nRUN install @group@"\nlink="COPY --from=@layer@ /out /out"\n'
         )
         args = ["uv-layers", str(config), str(recipe)]
         cli.main([*args, "--freeze"])
         cli.main([*args, "--freeze", "--check"])
         contents = recipe.read_text()
         assert contents.count("FROM base AS") == contents.count("COPY --from") == len(names) + 1
+        assert contents.count("RUN install a\n") == int(bool(names))
         for name in [*names, "service"]:
             assert f"FROM base AS {name}\n" in contents and f"COPY --from={name} " in contents
         command = [sys.executable, "-I", "-S", str(script), str(config), str(recipe), "--check"]
@@ -84,7 +86,9 @@ def test_invalid_configuration_cannot_rewrite_build_graph(tmp_path: Path, mappin
 
 def test_misnested_markers_cannot_consume_unmanaged_instructions(tmp_path: Path) -> None:
     config = tmp_path / "layers.toml"
-    config.write_text('[layers]\n[templates]\nbuild="FROM base AS @layer@"\nlink="COPY --from=@layer@ /out /out"\n')
+    config.write_text(
+        '[layers]\n[templates]\nbuild="FROM base AS @layer@\\nRUN install @group@"\nlink="COPY --from=@layer@ /out /out"\n'
+    )
     misplaced = DOCKERFILE.replace("# ci-esta:end build\n", "") + "# ci-esta:end build\n"
     with pytest.raises(ValueError):
         uv_layers.render(config, misplaced)
