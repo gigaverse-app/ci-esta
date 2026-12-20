@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 from collections import Counter
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zipfile import BadZipFile
@@ -12,9 +14,26 @@ from zipfile import BadZipFile
 import httpx
 
 from ci_esta.git import git
-from ci_esta.testing.merged_pr_timings import MergedPRTimingCollector, PromotionPolicy, publish_promotion
+from ci_esta.testing.merged_pr_timings import (
+    MergedPRTimingCollector,
+    PromotionDecision,
+    PromotionPolicy,
+    publish_promotion,
+)
 from ci_esta.testing.timing_artifacts import action_histories, artifact_name, github_client, history_branch
 from ci_esta.testing.timing_store import combine_histories, observation_stamp, tracked_python_files, write_history
+
+
+def _stage_sources(
+    collector: MergedPRTimingCollector, numbers: list[int],
+) -> Iterator[tuple[int, Future[PromotionDecision]]]:
+    # Overlap independent GitHub reads. Limit both requests in flight and
+    # retained measurement payloads, even on a long catch-up after an outage.
+    width = 4
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        for offset in range(0, len(numbers), width):
+            batch = [(number, pool.submit(collector.stage, number)) for number in numbers[offset:offset + width]]
+            yield from batch
 
 
 def main() -> None:
@@ -66,9 +85,11 @@ def main() -> None:
             )]
         collector = MergedPRTimingCollector(client, policy)
         counts: Counter[str] = Counter()
-        for number in numbers:
+        # One writer applies decisions in discovery order, including when a
+        # later PR finishes first or an individual source needs a retry.
+        for number, pending in _stage_sources(collector, numbers):
             try:
-                decision = collector.stage(number)
+                decision = pending.result()
                 if decision.promotion is not None:
                     already = decision.promotion.identity in state.imports
                     state = publish_promotion(state, decision.promotion)
