@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.44.1](https://github.com/gigaverse-app/ci-esta/compare/v1.44.0...v1.44.1) (2026-12-20)
+
+
+### Performance
+
+* **github:** reduce GitHub REST API calls in observability and obsolete-run cancellation ([#358](https://github.com/gigaverse-app/ci-esta/issues/358)) ([e59b6c8](https://github.com/gigaverse-app/ci-esta/commit/e59b6c8bc4b299139255e2a7cfe0abc0a8666b91))
+
 ## [1.44.0](https://github.com/gigaverse-app/ci-esta/compare/v1.43.0...v1.44.0) (2026-12-20)
 
 
