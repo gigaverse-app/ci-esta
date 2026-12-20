@@ -2,6 +2,7 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
 
 import httpx
 import pytest
@@ -87,17 +88,38 @@ def test_explicit_collection_still_requires_gate_names(tmp_path, monkeypatch):
         promote_timings.main()
 
 
+class RecoveryServer(CollectionServer):
+    """The first PR is unavailable while the second has valid observations."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = Barrier(2)
+
+    def handle(self, request):
+        path = request.url.path
+        if path.endswith("/pulls"):
+            recent = {**self.pr, "updated_at": self.pr["merged_at"]}
+            return httpx.Response(200, json=[{**recent, "number": 8}, recent])
+        if path.endswith(("/pulls/8", "/pulls/7")):
+            self.reads.wait(timeout=5)
+            if path.endswith("/pulls/8"):
+                return httpx.Response(503)
+        return super().handle(request)
+
+
 @pytest.mark.parametrize("trusted", [True, False])
-@pytest.mark.parametrize("trigger", ["manual", "push", "completion"])
+@pytest.mark.parametrize("trigger", ["manual", "push", "completion", "recovery"])
 def test_collector_entrypoint_publishes_a_checkpoint_the_real_reader_accepts(tmp_path, monkeypatch, trusted, trigger):
     monkeypatch.chdir(tmp_path)
     subprocess.run(["git", "init", "-q"], check=True)
     write(tmp_path, "test_a.py", "def test_a(): pass\n")
     write(tmp_path, "test_b.py", "def test_b(): pass\n")
     head = commit(tmp_path)
-    server = CollectionServer()
+    server = RecoveryServer() if trigger == "recovery" else CollectionServer()
     server.ready()
     server.pr["merge_commit_sha"] = head
+    if trigger == "recovery":
+        server.pr["merged_at"] = datetime.now(timezone.utc).isoformat()
     event = "push" if trigger == "push" else "workflow_dispatch"
     server.runs[100] = {**server.runs[1], "id": 100, "event": event if trusted else "pull_request",
                         "head_branch": "main", "head_sha": head,
