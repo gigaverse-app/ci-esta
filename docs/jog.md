@@ -78,6 +78,11 @@ run normally does this. New native archives use `jog-compression: zstd`.
 Choose `zstd-fast` or `none` to override it. Existing entries keep their
 original compression. Sharing stays scoped to the branch by default.
 
+For Bun, a native cold restore can appear as `unavailable`. Jog returns the
+same `cache-hit: false`, empty matched key and `cache-source: none` for a miss,
+a disabled cache or a transport failure. Check the restore step log to tell
+them apart.
+
 - **`setup-cached-uv@v1`:**
   - Restores `.venv` **before** calling `astral-sh/setup-uv`, so an exact `.venv` hit skips restoring and uploading `uv`'s separate download cache (`enable-cache: false`) while still running `uv sync --locked`.
   - Limits `setup-uv` download cache uploads to default-branch runs so PRs do not upload branch-scoped archives.
