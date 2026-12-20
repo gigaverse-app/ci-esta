@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.workflow_graph import matrix_combinations, prerequisites
 
 Scalar = str | bool | int | float | None
@@ -59,6 +60,7 @@ class _Strategy(BaseModel):
 
 class _Job(_Step):
     name: str = ""
+    runs_on: Scalar | list[Scalar] | dict[str, Scalar] = Field(default=None, alias="runs-on")
     needs: list[str] | str = Field(default_factory=list)
     condition: Scalar = Field(default=None, alias="if")
     strategy: _Strategy | None = None
@@ -105,6 +107,7 @@ class JobSummary(BaseModel):
     gate_candidate: bool = False
     #: Its steps read prerequisites' results; adding a job to `needs` is what a gap fix needs then.
     judges_results: bool = False
+    runner_providers: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class WorkflowSummary(BaseModel):
@@ -257,8 +260,9 @@ def _matrix_size(matrix: dict[str, object] | str | None) -> int | None:
     return len(combinations) if combinations is not None else None
 
 
-def _summarize(source: str, parsed: _Source, raw: dict) -> WorkflowSummary:
+def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary, list[Suggestion]]:
     jobs = []
+    provider_findings: list[Suggestion] = []
     planners = {job_id for job_id, job in parsed.jobs.items()
                 if any(step.uses.startswith(PACKING_ACTIONS) for step in job.steps)}
     for job_id, job in parsed.jobs.items():
@@ -278,25 +282,33 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> WorkflowSummary:
         matrix = job.strategy.matrix if job.strategy else None
         packed_by = next((need for need in needs if need in planners
                           and re.search(rf"needs\.{re.escape(need)}\.outputs\.", str(matrix))), None)
+        providers = {}
+        for name, plugin in PLUGINS.items():
+            labels, findings = plugin.audit(source, job_id, job)
+            if labels:
+                providers[name] = labels
+            provider_findings.extend(findings)
         jobs.append(JobSummary(
             id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, packed_by=packed_by,
             matrix_size=_matrix_size(matrix), test_commands=sorted(set(commands)), runs_after_failure=after_failure,
             gate_candidate=aggregates or (after_failure and len(needs) >= 2 and not reusable_call and not commands),
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
+            runner_providers=providers,
         ))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=_triggers(raw), jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])
         summary.outside_gate = [job.id for job in jobs if job.id not in reached]
-    return summary
+    return summary, provider_findings
 
 
-def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[tuple[str, str]]]:
+def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[tuple[str, str]], list[Suggestion]]:
     root = root.resolve()
     report = AdoptionReport()
     commands: list[tuple[str, str]] = []
     # Top-level job step names only: the jobs API, which evidence reuse reads, does not expose composite steps.
     job_steps: list[tuple[str, str]] = []
+    provider_findings: list[Suggestion] = []
     visited: set[Path] = set()
 
     def visit(path: Path, workflow: bool) -> None:
@@ -316,7 +328,9 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
             report.limitations.append(f"Could not inspect {source}; review it manually")
             return
         if workflow:
-            report.workflows.append(_summarize(source, parsed, raw))
+            summary, findings = _summarize(source, parsed, raw)
+            report.workflows.append(summary)
+            provider_findings.extend(findings)
         steps = [*parsed.runs.steps]
         for job in parsed.jobs.values():
             steps.extend([job, *job.steps])
@@ -348,7 +362,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
         name for name in ("uv.lock", "tox.ini", "noxfile.py", "pyproject.toml", "package.json", "bun.lock")
         if (root / name).is_file()
     ]
-    return report, commands, job_steps
+    return report, commands, job_steps, provider_findings
 
 
 def _pinning(actions: list[ActionUse], enforcers: list[str]) -> str:
@@ -398,11 +412,13 @@ def _next_steps(report: AdoptionReport) -> list[str]:
     if not flow.gates:
         steps.append(f"{flow.source} has no aggregate job; name the required job with --gate, or add a "
                      "validation gate before optimizing so skipped or failed work cannot pass.")
+    detected = {name for wf in report.workflows for job in wf.jobs for name in job.runner_providers}
+    steps.extend(PLUGINS[name].adoption_tip for name in sorted(detected) if PLUGINS[name].adoption_tip)
     return steps
 
 
 def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
-    report, commands, job_steps = _inventory(root)
+    report, commands, job_steps, provider_findings = _inventory(root)
 
     def uses(*names: str) -> list[ActionUse]:
         return [item for item in report.actions if item.uses.split("@", 1)[0] in names]
@@ -413,6 +429,10 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     def advise(id: str, advice: str, sources: list[str], guide: str = GUIDE) -> None:
         if id not in (ignore or set()):
             report.suggestions.append(Suggestion(id=id, advice=advice, evidence=sorted(set(sources)), guide=guide))
+
+    for finding in provider_findings:
+        if finding.id not in (ignore or set()):
+            report.suggestions.append(finding)
 
     file_selectors = uses("gigaverse-app/pytest-selective", "gigaverse-app/pytest-selective/actions/test-impact",
                           "gigaverse-app/ci-esta/actions/test-impact")
@@ -555,6 +575,8 @@ def render(report: AdoptionReport) -> str:
                 facts.append(f"packed by '{job.packed_by}'")
             if job.test_commands:
                 facts.append("runs " + ", ".join(job.test_commands))
+            for provider, labels in job.runner_providers.items():
+                facts.append(f"{provider}: " + ", ".join(labels))
             if facts:
                 lines.append(f"  {job.id}: {'; '.join(facts)}")
         if flow.outside_gate:

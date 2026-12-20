@@ -78,8 +78,15 @@ inputs:
   runner-namespace:
     description: Namespace containing the single-use runner pods.
     default: arc-runners
+  jog-token:
+    description: >
+      Optional read-only Jog personal access token (advice scope) to fetch
+      per-job CPU, memory, disk, I/O, network, billed cost, and 30-day
+      right-sizing advice from https://usejog.com/api.
+    required: false
+    default: ""
   runner-pricing-plugins:
-    description: Optional comma-separated runner pricing plugins (jog for Jog and Jog Max). Explicit rates win.
+    description: Optional comma-separated runner pricing plugins (jog for exact labels, auto to also require matching runner names). Explicit rates win.
     required: false
     default: ""
   runner-sku-rates-json:
@@ -147,7 +154,19 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Discover caller uv
+      id: caller-uv
+      continue-on-error: true
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Install reporting toolchain
+      if: ${{ steps.caller-uv.outputs.available != 'true' }}
       continue-on-error: true
       uses: astral-sh/setup-uv@v10.0.1
       with:
@@ -179,6 +198,7 @@ runs:
         INPUT_RUNNER_PROMETHEUS_URL: ${{ inputs.runner-prometheus-url }}
         INPUT_RUNNER_CPU_LOG_STEPS: ${{ inputs.runner-cpu-log-steps }}
         INPUT_RUNNER_NAMESPACE: ${{ inputs.runner-namespace }}
+        INPUT_JOG_TOKEN: ${{ inputs.jog-token }}
         INPUT_RUNNER_PRICING_PLUGINS: ${{ inputs.runner-pricing-plugins }}
         INPUT_RUNNER_SKU_RATES_JSON: ${{ inputs.runner-sku-rates-json }}
         INPUT_TEST_SELECTION_ARTIFACT: ${{ inputs.test-selection-artifact }}

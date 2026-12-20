@@ -104,6 +104,7 @@ extra:
   - docs/evidence-discovery.md
   - docs/github-actions-observability.md
   - docs/integrations.md
+  - docs/jog.md
   - docs/learned-test-timings.md
   - docs/merged-pr-evidence.md
   - docs/measured-impact.md
@@ -131,6 +132,7 @@ nav:
   - Critical-path analysis: docs/critical-path.md
   - Report before-and-after impact: docs/measured-impact.md
   - Runner capacity and hang diagnostics: docs/runners-and-diagnostics.md
+  - Using CI-esta with Jog runners: docs/jog.md
 - Optimize safely:
   - Selection and evidence policy: docs/test-selection-policy.md
   - Shorten blocking jobs: docs/critical-path-optimizations.md

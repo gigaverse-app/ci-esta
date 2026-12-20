@@ -20,17 +20,21 @@ ACTION_ENTRY_POINTS = ["ci_esta.ci_observability.action", "ci_esta.ci_observabil
 
 def test_action_contract_is_fail_open_and_future_compatible() -> None:
     action = yaml.safe_load(ACTION_PATH.read_text())
-    report_step = action["runs"]["steps"][1]
+    steps = action["runs"]["steps"]
+    report_step = next(step for step in steps if step.get("id") == "report")
+    setup_uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
 
     assert action["runs"]["using"] == "composite"
     assert action["inputs"]["required-gates-json"]["default"] == "[]"
     assert action["inputs"]["repository-signals-file"]["default"] == ""
     assert action["inputs"]["runner-sku-rates-json"]["default"] == "[]"
+    assert action["inputs"]["runner-pricing-plugins"]["default"] == ""
+    assert action["inputs"]["jog-token"]["default"] == ""
     assert action["inputs"]["post-sticky"]["default"] == "true"
     assert report_step["continue-on-error"] is True
     assert "reporting-runtime.sh" in report_step["run"]
     assert "ci_esta.ci_observability.action" in report_step["run"]
-    assert action["runs"]["steps"][0]["uses"].startswith("astral-sh/setup-uv@")
+    assert setup_uv["continue-on-error"] is True
     assert "sleep" not in ACTION_PATH.read_text()
 
 

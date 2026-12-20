@@ -1,9 +1,11 @@
 """Runner price catalogs, billing rules and caller overrides."""
 
+import math
+from collections.abc import Sequence
 from decimal import Decimal
 
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerSkuRateV1
-from ci_esta.ci_observability.providers import plugin_rate
+from ci_esta.ci_observability.providers import PluginRate, plugin_rate
 
 PRICING_URL = "https://docs.github.com/en/billing/reference/actions-runner-pricing"
 # Verified 2026-10-24 against PRICING_URL. Each SKU's price is defined once.
@@ -75,18 +77,23 @@ def standard_cores(label: str, repository_private: bool | None) -> int | None:
 
 def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
                   repository_private: bool | None, *, pricing_plugins: tuple[str, ...] = ()) -> RunnerSkuRateV1 | None:
-    matches = [rate for rate in rates if rate.runner_label in job.runner_labels]
+    return resolve_rate(job.runner_labels, job.runner_name, rates, repository_private, pricing_plugins)
+
+
+def resolve_rate(labels: Sequence[str], runner_name: str | None, rates: Sequence[RunnerSkuRateV1],
+                 repository_private: bool | None, pricing_plugins: tuple[str, ...]) -> RunnerSkuRateV1 | None:
+    matches = [rate for rate in rates if rate.runner_label in labels]
     if len(matches) > 1:
-        raise ValueError(f"runner labels match multiple configured SKUs: {job.runner_labels}")
+        raise ValueError(f"runner labels match multiple configured SKUs: {labels}")
     if matches and matches[0].usd_per_minute is not None:
         return matches[0]
     if matches:
         label, sku = matches[0].runner_label, matches[0].sku
-    elif len(job.runner_labels) == 1 and job.runner_labels[0] in OFFICIAL_LABEL_SKUS:
-        label = job.runner_labels[0]
+    elif len(labels) == 1 and labels[0] in OFFICIAL_LABEL_SKUS:
+        label = labels[0]
         sku = OFFICIAL_LABEL_SKUS[label]
-    elif len(job.runner_labels) == 1:
-        return plugin_rate(job.runner_labels[0], pricing_plugins, repository_private)
+    elif len(labels) == 1:
+        return plugin_rate(labels[0], pricing_plugins, repository_private, runner_name)
     else:
         # Never infer hardware from an OS label in a self-hosted/custom label set.
         return None
@@ -98,3 +105,19 @@ def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
     prefix = "github_public_" if public_free else "github_20261024_"
     return RunnerSkuRateV1(sku=prefix + sku, runner_label=label,
                            usd_per_minute=Decimal(0 if public_free else GITHUB_SKU_PRICES[sku]))
+
+
+def job_charge(rate: RunnerSkuRateV1, seconds: float) -> Decimal:
+    if isinstance(rate, PluginRate):
+        return rate.charge(Decimal(str(seconds)))
+    assert rate.usd_per_minute is not None
+    return rate.usd_per_minute * math.ceil(seconds / 60)
+
+
+def estimate_job_cost(labels: Sequence[str], wall_seconds: float, *, runner_name: str | None = None,
+                      rates: Sequence[RunnerSkuRateV1] = (), repository_private: bool | None = None,
+                      pricing_plugins: tuple[str, ...] = ("auto",)) -> Decimal | None:
+    if wall_seconds < 0 or not math.isfinite(wall_seconds):
+        return None
+    rate = resolve_rate(labels, runner_name, rates, repository_private, pricing_plugins)
+    return job_charge(rate, wall_seconds) if rate else None

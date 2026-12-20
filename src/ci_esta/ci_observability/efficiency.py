@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import TypeAdapter
 
 from ci_esta.ci_observability import brand, markdown
-from ci_esta.ci_observability.enrichment.primitives import format_seconds
+from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.job_names import job_family
 from ci_esta.measurements import (
@@ -174,6 +174,17 @@ def cache_duration(seconds: float | None) -> str:
     return "&lt;1s" if seconds < 1 else format_seconds(seconds)
 
 
+def _cache_columns(item: CacheMeasurement | CacheOperationMeasurement, detailed: bool) -> str:
+    if not detailed:
+        return ""
+    size = format_bytes(item.cache_size_bytes) if item.cache_size_bytes is not None else "—"
+    return f"{item.cache_source or '—'} | {size} | "
+
+
+def _has_details(items: list[CacheMeasurement] | list[CacheOperationMeasurement]) -> bool:
+    return any(item.cache_source is not None or item.cache_size_bytes is not None for item in items)
+
+
 def render_avoided_work(report: CiObservabilityReportV1) -> str:
     lanes = reused_lanes(report)
     caches = [item for item in report.measurements if isinstance(item, CacheMeasurement)]
@@ -229,23 +240,28 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     if caches or not operations:
         body += ["#### Environment caching", ""]
     if caches:
-        body += ["| Job | Observed outcome after locked sync | Validation / sync |", "|:--|:--|--:|",
-                 *(f"| {markdown.cell(markdown.code(item.job))} | {item.outcome} | {format_seconds(item.sync_seconds)} |"
+        detailed = _has_details(caches)
+        columns = "Cache tier | Size | " if detailed else ""
+        body += [f"| Job | Observed outcome after locked sync | {columns}Validation / sync |",
+                 "|:--|:--|:--|--:|--:|" if detailed else "|:--|:--|--:|",
+                 *(f"| {markdown.cell(markdown.code(item.job))} | {item.outcome} | {_cache_columns(item, detailed)}{format_seconds(item.sync_seconds)} |"
                    for item in caches), "",
                  "Every recorded environment passed locked synchronization. A restored but unusable environment "
                  "is recorded as repaired. Download caches are separate and are not included in these counts.", ""]
     elif not operations:
         body += ["No validated environment cache outcomes were recorded.", ""]
     if operations:
+        detailed = _has_details(operations)
+        columns = "Tier | Size | " if detailed else ""
         body += ["#### Download, build and tool caches", "",
-                 "| Job | Cache | Kind | Restore outcome | Restore | Save | Locked install |",
-                 "|:--|:--|:--|:--|--:|--:|:--|"]
+                 f"| Job | Cache | Kind | Restore outcome | {columns}Restore | Save | Locked install |",
+                 "|:--|:--|:--|:--|:--|--:|--:|--:|:--|" if detailed else "|:--|:--|:--|:--|--:|--:|:--|"]
         for item in operations:
             durations = [cache_duration(value)
                          for value in (item.restore_seconds, item.save_seconds, item.sync_seconds)]
             sync = f"{item.sync_outcome} ({durations[2]})" if item.sync_outcome else "not recorded"
             body.append(f"| {markdown.cell(markdown.code(item.job))} | {markdown.cell(markdown.code(item.scope))} | "
-                        f"{item.cache_kind} | {item.outcome} | {durations[0]} | {durations[1]} | {sync} |")
+                        f"{item.cache_kind} | {item.outcome} | {_cache_columns(item, detailed)}{durations[0]} | {durations[1]} | {sync} |")
         body += ["", "A fallback hit restores an older compatible key. Cache restores do not establish test reuse. "
                  "Restore/save durations are overhead already included in job time; missing or skipped timings stay unavailable. "
                  "GitHub step timings have one-second resolution.", ""]

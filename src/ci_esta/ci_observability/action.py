@@ -35,8 +35,9 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
-from ci_esta.ci_observability.providers import parse_plugins
+from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, parse_plugins
 from ci_esta.ci_observability.report import (
+    _runner_cost,
     build_report,
     build_unavailable_report,
     render_markdown,
@@ -458,11 +459,23 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 measurement_errors.extend(f"worker {child.run.id}: {issue}" for issue in issues)
         report = report.model_copy(update={"measurements": measurements, "measurement_errors": measurement_errors,
                                            "work_selection": _work_selection(client, config, run_metadata),
-                                           "measured_impact": collect_impact(client, config.impact_comparisons)})
+                                           "measured_impact": collect_impact(
+                                               client, config.impact_comparisons, rates=config.runner_sku_rates,
+                                               pricing_plugins=config.pricing_plugins)})
         from ci_esta.ci_observability.allocation import collect
+        private = run_metadata.repository.private if run_metadata.repository else None
+        evidence = collect_evidence(report, run_metadata.path, config.runner_sku_rates, private, config.pricing_plugins)
+        samples = {key: row for data in evidence.values() for key, row in data.jobs.items()}
+        if evidence:
+            extensions = {**report.extensions, EXTENSION: {
+                name: data.model_dump(mode="json") for name, data in evidence.items()
+            }}
+            cost = _runner_cost(report.billing_jobs, config.runner_sku_rates, private,
+                                pricing_plugins=config.pricing_plugins, evidence=samples)
+            report = report.model_copy(update={"extensions": extensions, "runner_cost": cost})
         allocated_jobs = collect(report.billing_jobs, config.runner_sku_rates, os.environ.get("INPUT_RUNNER_PROMETHEUS_URL"),
                                  os.environ.get("INPUT_RUNNER_NAMESPACE") or "arc-runners",
-                                 repository_private=run_metadata.repository.private if run_metadata.repository else None,
+                                 repository_private=private, evidence=samples,
                                  pricing_plugins=config.pricing_plugins,
                                  resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
                                  read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024))

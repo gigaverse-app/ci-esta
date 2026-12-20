@@ -22,6 +22,26 @@ inputs:
   cache-environment:
     description: Restore/save the expanded .venv. Disable when recreating from uv's download cache is faster; locked sync always runs.
     default: 'true'
+  cache-backend:
+    description: >-
+      Cache action for the expanded .venv: 'auto' uses usejog/cache@v1.0.1 on Jog runners
+      for 3-tier NVMe/peer/R2 telemetry and optional PR sharing, and actions/cache@v5 elsewhere.
+      The default is 'actions'. Set 'jog' to force Jog.
+    default: 'actions'
+  jog-share:
+    description: >-
+      Jog cache sharing scope when using usejog/cache/save@v1.0.1: 'branch' (default) saves on the
+      default branch only; 'pr' lets same-repo PRs save and share warm .venv
+      entries across branches.
+    default: 'branch'
+  jog-promote:
+    description: >-
+      Protected-branch promotion mode for usejog/cache@v1.0.1 (requires org/repo policy on usejog.com):
+      'off' (default), 'exact', or 'prefix'.
+    default: 'off'
+  jog-compression:
+    description: "Archive compression for usejog/cache/save@v1.0.1: 'zstd-fast' (default), 'zstd', or 'none'."
+    default: 'zstd-fast'
   uv-cache-path:
     description: >-
       Directory for uv's download cache. Empty keeps setup-uv's default. On self-hosted runners whose
@@ -49,7 +69,13 @@ inputs:
 outputs:
   cache-hit:
     description: Exact cache entry found; locked synchronization still verifies it.
-    value: ${{ steps.restore.outputs.cache-hit }}
+    value: ${{ steps.jog-restore.outputs.cache-hit == 'true' || steps.restore.outputs.cache-hit == 'true' }}
+  cache-source:
+    description: Jog cache tier that served the .venv hit (host, peer, r2, lookup, or none), empty on actions/cache.
+    value: ${{ steps.jog-restore.outputs.cache-source }}
+  cache-size-bytes:
+    description: Compressed size in bytes of the restored Jog .venv entry, empty on actions/cache.
+    value: ${{ steps.jog-restore.outputs.cache-size-bytes }}
 runs:
   using: composite
   steps:
@@ -68,14 +94,6 @@ runs:
     - if: steps.packages.outputs.directory != '' && env.UV_LINK_MODE == ''
       shell: bash
       run: echo "UV_LINK_MODE=clone" >> "$GITHUB_ENV"
-    - uses: astral-sh/setup-uv@v10.0.1
-      with:
-        version: ${{ inputs.uv-version }}
-        # setup-uv prunes every prebuilt wheel before it saves. Jobs share the runner's folder,
-        # so it must stay whole: no restore into it and no prune of it.
-        enable-cache: ${{ steps.packages.outputs.directory == '' }}
-        prune-cache: true
-        cache-local-path: ${{ steps.packages.outputs.directory || inputs.uv-cache-path }}
     - id: identity
       shell: bash
       env:
@@ -96,15 +114,42 @@ runs:
         ENVIRONMENT: venv-${{ steps.identity.outputs.key }}${{ inputs.compile-bytecode == 'true' && '-compiled' || '' }}
         DESTINATION: ${{ inputs.working-directory }}/.venv
       run: python "$PACKAGES_SCRIPT" take "$ENVIRONMENT" "$DESTINATION"
+    # Restore the exact .venv BEFORE setup-uv so an exact hit skips restoring and saving uv's
+    # separate download cache. On Jog runners, usejog/cache/restore@v1.0.1 exposes 3-tier source
+    # (host NVMe / peer / R2), compressed size, and optional PR-to-PR sharing.
+    - id: jog-restore
+      if: >-
+        inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' &&
+        steps.environment.outputs.taken != 'true' &&
+        (inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-')))
+      uses: usejog/cache/restore@v1.0.1
+      continue-on-error: true
+      with:
+        path: ${{ inputs.working-directory }}/.venv
+        key: ci-esta-venv-${{ inputs.cache-salt }}-${{ steps.identity.outputs.key }}
+        cross-branch: ${{ inputs.jog-share == 'pr' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'exact' || 'off' }}
+        promote: ${{ inputs.jog-promote }}
     # With the runner's folder, recreating .venv is a clone of local files, which is faster than
     # downloading and unpacking an archive of it.
     - id: restore
-      if: inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' && steps.environment.outputs.taken != 'true'
+      if: >-
+        inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' &&
+        steps.environment.outputs.taken != 'true' &&
+        !(inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-')))
       uses: actions/cache/restore@v5
       continue-on-error: true
       with:
         path: ${{ inputs.working-directory }}/.venv
         key: ci-esta-venv-${{ inputs.cache-salt }}-${{ steps.identity.outputs.key }}
+    - uses: astral-sh/setup-uv@v10.0.1
+      with:
+        version: ${{ inputs.uv-version }}
+        # Skip restoring/saving uv's separate download cache when the exact .venv already matched
+        # (locked sync still runs below) or when the runner supplies a shared packages folder.
+        enable-cache: ${{ steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' && steps.jog-restore.outputs.cache-hit != 'true' }}
+        save-cache: ${{ contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        prune-cache: true
+        cache-local-path: ${{ steps.packages.outputs.directory || inputs.uv-cache-path }}
     - id: sync
       shell: bash
       env:
@@ -120,7 +165,7 @@ runs:
     # background, so the job does not wait for the copy; the runner ends it with the job.
     # Not after a restored .venv: uv then downloaded nothing, and an almost empty folder would send
     # the next job down the slow path this avoids.
-    - if: steps.packages.outputs.publish == 'true' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.packages.outputs.publish == 'true' && steps.restore.outputs.cache-hit != 'true' && steps.jog-restore.outputs.cache-hit != 'true'
       continue-on-error: true
       shell: bash
       env:
@@ -143,8 +188,11 @@ runs:
         MEASUREMENT_SCRIPT: ${{ github.action_path }}/../../scripts/ci/record_measurement.py
         MEASUREMENT_SCOPE: ${{ inputs.working-directory }}:${{ steps.identity.outputs.key }}
         CACHE_ENABLED: ${{ inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' }}
-        CACHE_RESTORE_OUTCOME: ${{ steps.restore.outcome }}
-        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        CACHE_RESTORE_OUTCOME: ${{ steps.jog-restore.outcome != 'skipped' && steps.jog-restore.outcome || steps.restore.outcome }}
+        CACHE_HIT: ${{ steps.jog-restore.outputs.cache-hit == 'true' || steps.restore.outputs.cache-hit == 'true' }}
+        CACHE_SOURCE: ${{ steps.jog-restore.outputs.cache-source }}
+        CACHE_SIZE_BYTES: ${{ steps.jog-restore.outputs.cache-size-bytes }}
+        CACHE_MATCHED_SCOPE: ${{ steps.jog-restore.outputs.cache-matched-scope }}
         CACHE_USABLE: ${{ steps.sync.outputs.restored-usable }}
         CACHE_SYNC_SECONDS: ${{ steps.sync.outputs.sync-seconds }}
       run: python "$MEASUREMENT_SCRIPT" cache
@@ -156,7 +204,27 @@ runs:
         name: ${{ steps.measurement.outputs.measurement-name }}
         path: ${{ steps.measurement.outputs.measurement-path }}
         retention-days: 7
-    - if: ${{ success() && inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' && steps.restore.outputs.cache-hit != 'true' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    - id: jog-save
+      if: >-
+        success() && inputs.cache-environment == 'true' && steps.jog-restore.outcome == 'success' &&
+        steps.jog-restore.outputs.cache-hit != 'true' &&
+        ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+         (inputs.jog-share == 'pr' &&
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)))
+      uses: usejog/cache/save@v1.0.1
+      continue-on-error: true
+      with:
+        path: ${{ inputs.working-directory }}/.venv
+        key: ci-esta-venv-${{ inputs.cache-salt }}-${{ steps.identity.outputs.key }}
+        share: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && inputs.jog-share || 'branch' }}
+        promote: ${{ inputs.jog-promote != 'off' }}
+        compression: ${{ inputs.jog-compression }}
+    - if: >-
+        success() && inputs.cache-environment == 'true' && steps.restore.outcome == 'success' &&
+        steps.restore.outputs.cache-hit != 'true' &&
+        contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
       uses: actions/cache/save@v5
       continue-on-error: true
       with:

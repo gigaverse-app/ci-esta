@@ -23,12 +23,6 @@
           "title": "Head Sha",
           "type": "string"
         },
-        "schema_version": {
-          "const": "ci-esta/cache/v1",
-          "default": "ci-esta/cache/v1",
-          "title": "Schema Version",
-          "type": "string"
-        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -39,6 +33,57 @@
           "maxLength": 1000,
           "minLength": 1,
           "title": "Scope",
+          "type": "string"
+        },
+        "cache_source": {
+          "anyOf": [
+            {
+              "enum": [
+                "host",
+                "peer",
+                "r2",
+                "lookup",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Source"
+        },
+        "cache_size_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Size Bytes"
+        },
+        "cache_matched_scope": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Matched Scope"
+        },
+        "schema_version": {
+          "const": "ci-esta/cache/v1",
+          "default": "ci-esta/cache/v1",
+          "title": "Schema Version",
           "type": "string"
         },
         "outcome": {
@@ -88,12 +133,6 @@
           "title": "Head Sha",
           "type": "string"
         },
-        "schema_version": {
-          "const": "ci-esta/cache-operation/v1",
-          "default": "ci-esta/cache-operation/v1",
-          "title": "Schema Version",
-          "type": "string"
-        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -104,6 +143,57 @@
           "maxLength": 1000,
           "minLength": 1,
           "title": "Scope",
+          "type": "string"
+        },
+        "cache_source": {
+          "anyOf": [
+            {
+              "enum": [
+                "host",
+                "peer",
+                "r2",
+                "lookup",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Source"
+        },
+        "cache_size_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Size Bytes"
+        },
+        "cache_matched_scope": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Matched Scope"
+        },
+        "schema_version": {
+          "const": "ci-esta/cache-operation/v1",
+          "default": "ci-esta/cache-operation/v1",
+          "title": "Schema Version",
           "type": "string"
         },
         "cache_kind": {
@@ -342,12 +432,6 @@
           "title": "Head Sha",
           "type": "string"
         },
-        "schema_version": {
-          "const": "ci-esta/image/v1",
-          "default": "ci-esta/image/v1",
-          "title": "Schema Version",
-          "type": "string"
-        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -358,6 +442,12 @@
           "maxLength": 1000,
           "minLength": 1,
           "title": "Scope",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": "ci-esta/image/v1",
+          "default": "ci-esta/image/v1",
+          "title": "Schema Version",
           "type": "string"
         },
         "digest": {
@@ -390,7 +480,8 @@
           "enum": [
             "gate",
             "runner",
-            "steps"
+            "steps",
+            "cost"
           ],
           "title": "Metric",
           "type": "string"
@@ -479,6 +570,38 @@
           ],
           "default": null,
           "title": "After Seconds"
+        },
+        "before_usd": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Before Usd"
+        },
+        "after_usd": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After Usd"
         },
         "error": {
           "anyOf": [

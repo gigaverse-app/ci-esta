@@ -150,7 +150,11 @@ def test_setup_uv_never_restores_into_or_prunes_the_runner_folder():
     install = next(s for s in uv if 'astral-sh/setup-uv@' in s.get('uses', ''))
     assert uv.index(find) < uv.index(install)
     assert find['run'].endswith(' find uv') and find['env']['RUNNER_PACKAGES'] == '${{ inputs.runner-packages }}'
-    assert install['with']['enable-cache'] == "${{ steps.packages.outputs.directory == '' }}"
+    assert install['with']['enable-cache'] == (
+        "${{ steps.packages.outputs.directory == '' && "
+        "steps.restore.outputs.cache-hit != 'true' && "
+        "steps.jog-restore.outputs.cache-hit != 'true' }}"
+    )
     assert install['with']['cache-local-path'] == '${{ steps.packages.outputs.directory || inputs.uv-cache-path }}'
 
 
@@ -177,24 +181,28 @@ def test_bun_installs_from_the_runner_folder_without_a_restore_or_a_save():
     assert bun.index(export) < bun.index(identity)
     assert export['if'] == "steps.packages.outputs.directory != ''"
     assert export['run'] == 'echo "BUN_INSTALL_CACHE_DIR=$PACKAGES" >> "$GITHUB_ENV"'
-    for name in ('restore', 'save'):
-        step = next(s for s in bun if s.get('id') == name)
-        assert "steps.packages.outputs.directory == ''" in step['if']
-        assert "inputs.cache-downloads == 'true'" in step['if']
+    assert_archive_policy(bun, "cache-downloads")
+
+
+def assert_archive_policy(action_steps, switch):
+    """Each backend may save only after its own restore ran. A skipped restore disables both transfers."""
+    for backend, prefix in (("actions/cache", ""), ("usejog/cache", "jog-")):
+        restore = next(s for s in action_steps if s.get("id") == prefix + "restore")
+        save = next(s for s in action_steps if s.get("uses", "").startswith(f"{backend}/save@"))
+        assert restore["uses"].startswith(f"{backend}/restore@")
+        assert "steps.packages.outputs.directory == ''" in restore["if"]
+        assert f"inputs.{switch} == 'true'" in restore["if"]
+        assert f"steps.{prefix}restore.outcome == 'success'" in save["if"]
+        assert f"steps.{prefix}restore.outputs.cache-hit != 'true'" in save["if"]
 
 
 def test_the_environment_archive_is_not_restored_or_saved_beside_the_runner_folder():
     """
     Falsifies: a job still downloads an archive of .venv although every package is on the runner.
 
-    Control: both steps keep the caller's cache-environment switch.
+    Control: the restore still honors the caller's cache-environment switch.
     """
-    uv = steps('setup-cached-uv')
-    restore = next(s for s in uv if s.get('id') == 'restore')
-    save = next(s for s in uv if 'actions/cache/save@' in s.get('uses', ''))
-    for step in (restore, save):
-        assert "steps.packages.outputs.directory == ''" in step['if']
-        assert "inputs.cache-environment == 'true'" in step['if']
+    assert_archive_policy(steps('setup-cached-uv'), "cache-environment")
 
 
 def published_environment(tmp_path):
