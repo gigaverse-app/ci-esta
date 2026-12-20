@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
@@ -48,11 +48,10 @@ class JogJobTelemetryV1(JobEvidence):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    size: str = Field(pattern=r"^jog(-max)?(-(2|4|8|16|32)vcpu)?$")
+    size: str
     billed_seconds: float = Field(ge=0)
     outcome: str | None = None
     counted: str | None = None
-    cpu_peak_cores: float | None = Field(default=None, ge=0)
     cpu_load_buckets_usec: list[int] = Field(default_factory=list)
     memory_peak_bytes: int | None = Field(default=None, ge=0)
     memory_anon_peak_bytes: int | None = Field(default=None, ge=0)
@@ -65,6 +64,13 @@ class JogJobTelemetryV1(JobEvidence):
     network_rx_bytes: int | None = Field(default=None, ge=0)
     network_tx_bytes: int | None = Field(default=None, ge=0)
     steps: list[JogStepResourcesV1] = Field(default_factory=list)
+
+    @field_validator("size")
+    @classmethod
+    def known_size(cls, value: str) -> str:
+        if value not in JOG_RATES:
+            raise ValueError("Unknown Jog size")
+        return value
 
 
 class JogJobAdviceV1(BaseModel):
@@ -172,8 +178,8 @@ def parse_job_run_telemetry(
     Keep the measured CPU interval and its integral together.
     """
     size = payload.get("size")
-    if not isinstance(size, str) or size not in JOG_RATES:
-        raise ValueError("Unknown Jog size")
+    if not isinstance(size, str):
+        raise ValueError("Missing Jog size")
     seconds, cost = payload.get("seconds"), payload.get("cost")
     if type(seconds) is not int or type(cost) is not int or seconds < 0 or cost < 0:
         raise ValueError("Expected nonnegative billed seconds and microdollars")
@@ -189,7 +195,6 @@ def parse_job_run_telemetry(
     used_core_seconds: float | None = None
     peak_cores: float | None = cpu_peak_cores
     total_io_stall_usec: int | None = None
-    has_any_io_stall = False
     anon_peak_bytes: int | None = None
     parsed_steps: list[JogStepResourcesV1] = []
 
@@ -197,9 +202,11 @@ def parse_job_run_telemetry(
         anon_peak_bytes = _nonneg_int(resources.get("memoryAtAnonPeakBytes"))
         raw_samples = resources.get("samples")
         if isinstance(raw_samples, list):
+            complete_stalls = bool(raw_samples)
             stall_sum = 0
             for sample in raw_samples:
                 if not isinstance(sample, dict):
+                    complete_stalls = False
                     continue
                 start_ms = _nonneg_float(sample.get("startMs"))
                 end_ms = _nonneg_float(sample.get("endMs"))
@@ -214,10 +221,11 @@ def parse_job_run_telemetry(
                 if sample_mem is not None:
                     anon_peak_bytes = max(anon_peak_bytes, sample_mem) if anon_peak_bytes is not None else sample_mem
                 stall = _nonneg_int(sample.get("ioStallUsec"))
-                if stall is not None:
-                    has_any_io_stall = True
+                if stall is None:
+                    complete_stalls = False
+                else:
                     stall_sum += stall
-            if has_any_io_stall:
+            if complete_stalls:
                 total_io_stall_usec = stall_sum
 
         raw_steps = resources.get("steps")
@@ -251,7 +259,6 @@ def parse_job_run_telemetry(
         billed_cost_usd=billed_cost,
         outcome=str(payload["outcome"]) if payload.get("outcome") is not None else None,
         counted=str(payload["counted"]) if payload.get("counted") is not None else None,
-        cpu_peak_cores=cpu_peak_cores,
         cpu_load_buckets_usec=load_buckets,
         memory_peak_bytes=_nonneg_int(payload.get("memoryPeakBytes")),
         memory_anon_peak_bytes=anon_peak_bytes,
@@ -323,8 +330,6 @@ class JogApiClient:
         sleep: Callable[[float], None] = time.sleep,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._token = token
-        self._api_url = JOG_API_URL
         self._max_retries = max_retries
         self._sleep = sleep
         self._client = httpx.Client(
@@ -347,7 +352,7 @@ class JogApiClient:
         self.close()
 
     def _get(self, path: str, *, route_version: str, params: dict[str, str] | None = None) -> dict[str, Any] | None:
-        url = f"{self._api_url}/{path.lstrip('/')}"
+        url = f"{JOG_API_URL}/{path.lstrip('/')}"
         headers = {"Jog-Route-Version": route_version}
         for attempt in range(self._max_retries + 1):
             response = self._client.get(url, params=params, headers=headers)
@@ -391,10 +396,8 @@ class JogApiClient:
         runs = data.get("runs")
         if not isinstance(runs, list) or not runs:
             return None
-        for entry in runs:
-            if isinstance(entry, dict) and entry.get("jobId") == job_id:
-                return entry
-        return None
+        matches = [row for row in runs if isinstance(row, dict) and row.get("jobId") == job_id]
+        return matches[0] if len(matches) == 1 else None
 
     def get_advice(self, org: str, repo: str, *, goal: str | None = None) -> list[JogJobAdviceV1]:
         params = {"repo": repo}
@@ -407,6 +410,8 @@ class JogApiClient:
         data = self._get(f"orgs/{org}/billing/balance", route_version=JOG_BILLING_ROUTE_VERSION)
         if not data:
             return None
+        if any(type(data.get(key)) is not int for key in ("balance", "running", "held", "available")):
+            raise ValueError("Incomplete Jog balance")
         free = data.get("freeMinutes") if isinstance(data.get("freeMinutes"), dict) else {}
         pocket = free.get("pocket") if isinstance(free.get("pocket"), dict) else {}
         return JogBalanceSummaryV1(
@@ -429,6 +434,8 @@ class JogApiClient:
         )
         if not data or not isinstance(data.get("days"), list):
             return []
+        if any(not isinstance(day, dict) or type(day.get("charged")) is not int for day in data["days"]):
+            raise ValueError("Incomplete Jog daily charges")
         return [
             JogDailySpendV1(
                 day=str(item["day"]),
@@ -478,7 +485,7 @@ def render_jog_section(measured: list[tuple[ObservedJobV1, JogJobTelemetryV1]], 
             "|---|---|--:|--:|--:|--:|--:|--:|",
         ]
         for job, t in sorted(measured, key=lambda pair: (pair[1].memory_kills, pair[1].billed_cost_usd, pair[0].name), reverse=True)[:15]:
-            peak_cpu = f"{t.cpu_peak_cores:.2f}" if t.cpu_peak_cores is not None else "unknown"
+            peak_cpu = f"{t.peak_cores:.2f}" if t.peak_cores is not None else "unknown"
             io_wait = format_seconds(t.io_stall_seconds) if t.io_stall_seconds is not None else "unknown"
             net = (
                 f"{format_bytes(t.network_rx_bytes)} / {format_bytes(t.network_tx_bytes)}"
@@ -574,9 +581,10 @@ def render_jog_prometheus(rows_by_id: dict[int, JogJobTelemetryV1]) -> list[str]
             ("network_tx_bytes", "ci_runner_network_tx_bytes"),
         ):
             values = [getattr(row, field) for row in rows if getattr(row, field) is not None]
-            if values:
+            if len(values) == len(rows):
                 lines.append(f"{metric}{{{pool_label}}} {sum(values):g}")
     return lines
+
 
 class JogEvidence(ProviderEvidence):
     jobs: dict[int, JogJobTelemetryV1] = Field(default_factory=dict)

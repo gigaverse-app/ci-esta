@@ -23,6 +23,51 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "cache_source": {
+          "anyOf": [
+            {
+              "enum": [
+                "host",
+                "peer",
+                "r2",
+                "lookup",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Source"
+        },
+        "cache_size_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Size Bytes"
+        },
+        "cache_matched_scope": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Matched Scope"
+        },
         "schema_version": {
           "const": "ci-esta/cache/v1",
           "default": "ci-esta/cache/v1",
@@ -56,6 +101,37 @@
           "minimum": 0,
           "title": "Sync Seconds",
           "type": "number"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_attempt",
+        "head_sha",
+        "job",
+        "scope",
+        "outcome",
+        "sync_seconds"
+      ],
+      "title": "CacheMeasurement",
+      "type": "object"
+    },
+    "CacheOperationMeasurement": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "minimum": 0,
+          "title": "Run Id",
+          "type": "integer"
+        },
+        "run_attempt": {
+          "minimum": 1,
+          "title": "Run Attempt",
+          "type": "integer"
+        },
+        "head_sha": {
+          "pattern": "^(?:[0-9a-f]{40})?$",
+          "title": "Head Sha",
+          "type": "string"
         },
         "cache_source": {
           "anyOf": [
@@ -101,37 +177,6 @@
           ],
           "default": null,
           "title": "Cache Matched Scope"
-        }
-      },
-      "required": [
-        "run_id",
-        "run_attempt",
-        "head_sha",
-        "job",
-        "scope",
-        "outcome",
-        "sync_seconds"
-      ],
-      "title": "CacheMeasurement",
-      "type": "object"
-    },
-    "CacheOperationMeasurement": {
-      "additionalProperties": false,
-      "properties": {
-        "run_id": {
-          "minimum": 0,
-          "title": "Run Id",
-          "type": "integer"
-        },
-        "run_attempt": {
-          "minimum": 1,
-          "title": "Run Attempt",
-          "type": "integer"
-        },
-        "head_sha": {
-          "pattern": "^(?:[0-9a-f]{40})?$",
-          "title": "Head Sha",
-          "type": "string"
         },
         "schema_version": {
           "const": "ci-esta/cache-operation/v1",
@@ -239,51 +284,6 @@
           ],
           "default": null,
           "title": "Sync Outcome"
-        },
-        "cache_source": {
-          "anyOf": [
-            {
-              "enum": [
-                "host",
-                "peer",
-                "r2",
-                "lookup",
-                "none"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cache Source"
-        },
-        "cache_size_bytes": {
-          "anyOf": [
-            {
-              "minimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cache Size Bytes"
-        },
-        "cache_matched_scope": {
-          "anyOf": [
-            {
-              "maxLength": 500,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cache Matched Scope"
         }
       },
       "required": [

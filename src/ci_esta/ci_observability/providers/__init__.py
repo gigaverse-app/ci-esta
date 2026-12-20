@@ -26,6 +26,7 @@ def plugin_rate(label: str, names: tuple[str, ...], repository_private: bool | N
     matches = [rate for name in enabled if (rate := PLUGINS[name].match(label, repository_private)) is not None]
     return matches[0] if len(matches) == 1 else None
 
+
 EXTENSION = "ci-esta.runner-providers"
 
 
@@ -33,6 +34,8 @@ def collect_evidence(report: CiObservabilityReportV1, workflow: str | None, rate
                      private: bool | None, plugins: tuple[str, ...]) -> dict[str, ProviderEvidence]:
     from ci_esta.ci_observability.pricing import matching_rate
 
+    if not plugins:
+        return {}
     groups: dict[str, list[ObservedJobV1]] = {}
     for job in report.billing_jobs:
         if job.wall_seconds is None or job.status != "completed" or job.conclusion == "skipped":

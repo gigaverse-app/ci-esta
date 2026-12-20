@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ci_esta.ci_observability.action import ActionConfig, run
 from ci_esta.ci_observability.models import ActionsJobGateSelectorV1, CiObservabilityReportV1, GateKind
+from ci_esta.ci_observability.providers import PLUGINS, parse_plugins
 from ci_esta.ci_observability.report import render_markdown, render_prometheus
 from ci_esta.extras import requires_selection
 
@@ -70,8 +71,6 @@ def main(argv: list[str] | None = None) -> int:
     collect.add_argument("--work-selection-artifact", default="", help="Exact artifact name for provider-neutral work decisions")
     collect.add_argument("--lane-selection-artifact", default="", help="Exact artifact name for the pytest-selective lane plan")
     collect.add_argument("--test-selection-artifact", default="", help="Exact artifact name for pytest-selective explanations")
-    from ci_esta.ci_observability.providers import parse_plugins
-
     collect.add_argument("--runner-pricing-plugins", type=parse_plugins, default="auto",
                          help="Comma-separated runner providers, auto for matched runner names, or empty to disable")
     collect.add_argument("--output-dir", type=Path, default=Path("ci-esta-report"))
@@ -87,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print the commands that rerun the pytest, Bun and Lake failures in a log")
     commands.add_parser("queue", add_help=False,
                         help="Measure how long a job waits for a runner, restores caches and works")
-    commands.add_parser("jog", add_help=False,
-                        help="Read Jog right-sizing advice and billing snapshots via https://usejog.com/api")
+    for name, plugin in PLUGINS.items():
+        if plugin.cli_help:
+            commands.add_parser(name, add_help=False, help=plugin.cli_help)
     commands.add_parser("checkpoint", add_help=False, help="Install or dispatch scheduled full-validation workflows")
     if argv is None:
         argv = sys.argv[1:]
@@ -105,10 +105,8 @@ def main(argv: list[str] | None = None) -> int:
 
         queue(argv[1:], lean=False)
         return 0
-    if argv[:1] == ["jog"]:
-        from ci_esta.ci_observability.providers.jog_cli import main as jog_cli
-
-        return jog_cli(argv[1:])
+    if argv and (plugin := PLUGINS.get(argv[0])) and plugin.cli_help:
+        return plugin.cli(argv[1:])
     if argv[:1] == ["lanes"]:
         with requires_selection("ci-esta lanes"):
             from ci_esta.testing.lane_report import main as lanes

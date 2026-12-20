@@ -205,7 +205,27 @@ def test_jog_bills_each_attempt_before_summing_and_keeps_github_minutes():
 
 
 def test_plugins_can_use_different_billing_rules_in_one_report(monkeypatch):
+    from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, read_evidence
+    from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence
+    from ci_esta.cli import main
+
+    class BlockEvidence(ProviderEvidence):
+        @classmethod
+        def collect(cls, repository, workflow, jobs):
+            return cls(jobs={job.job_id: JobEvidence(billed_cost_usd="0.05") for job in jobs})
+
+        def section(self, jobs):
+            return ["Block provider measurements"]
+
     class BlockRate(PluginRate):
+        evidence = BlockEvidence
+        runner_prefix = "block-"
+        cli_help = "Block provider command"
+
+        @staticmethod
+        def cli(argv):
+            return 0 if argv == ["inspect"] else 1
+
         name = "blocks"
         billing_unit = "per 30s block"
         description = "Example block pricing"
@@ -224,6 +244,17 @@ def test_plugins_can_use_different_billing_rules_in_one_report(monkeypatch):
     sample = priced_report(["build-box"], pricing_plugins=plugins)
     assert sample.runner_cost.estimated_cost_usd == Decimal("0.06")
     assert "Example block pricing" in render_markdown(sample)
+    assert main(["blocks", "inspect"]) == 0
+    assert not collect_evidence(sample, None, [], True, ("jog",))
+    data = collect_evidence(sample, None, [], True, plugins)["blocks"]
+    enriched = sample.model_copy(update={
+        "extensions": {EXTENSION: {"blocks": data.model_dump(mode="json")}},
+        "runner_cost": _runner_cost(sample.billing_jobs, [], pricing_plugins=plugins, evidence=data.jobs),
+    })
+    replay = type(sample).model_validate_json(enriched.model_dump_json())
+    assert replay.runner_cost.estimated_cost_usd == Decimal("0.05")
+    assert read_evidence(replay) == [data]
+    assert "Block provider measurements" in render_markdown(replay)
     job = sample.billing_jobs[0]
     jobs = [job.model_copy(update={"runner_labels": [label]}) for label in ["jog-8vcpu", "ubuntu-latest"]]
     cost = _runner_cost([job, *jobs], [], pricing_plugins=plugins)

@@ -260,9 +260,17 @@ def test_jog_api_client_headers_retries_and_telemetry_parsing() -> None:
     assert len(advice) == 1 and advice[0].recommended_size == "jog-4vcpu"
 
 
-def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", [None, "incomplete", "mismatched", "offline"])
+def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path, failure: str | None) -> None:
     def jog_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/advice/runs"):
+            if failure == "offline":
+                raise httpx.ConnectTimeout("unavailable")
+            if failure:
+                sample = {"jobId": 77, "seconds": 60, "size": "jog-8vcpu"}
+                if failure == "mismatched":
+                    sample.update(size="jog-16vcpu", cost=8800)
+                return httpx.Response(200, json={"runs": [sample]})
             return httpx.Response(
                 200,
                 json={
@@ -384,6 +392,11 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path)
     assert "jog_pat_never_leaked" not in prom
 
     data = json.loads(report_text)
+    if failure:
+        assert data["runner_cost"]["estimated_cost_usd"] == "0.004474"
+        assert data["billing_jobs"][0]["cpu_allocation"]["used_core_seconds"] is None
+        assert "ci_jog_billed_cost_usd" not in prom
+        return
     # Authoritative Jog billed charge ($0.004400) wins over 61s catalog estimate ($0.004474).
     assert data["runner_cost"]["estimated_cost_usd"] == "0.004400"
     assert data["billing_jobs"][0]["cpu_allocation"]["used_core_seconds"] == pytest.approx(180.0)
@@ -633,6 +646,7 @@ def test_estimate_job_cost_matches_jog_and_github_rates() -> None:
     assert estimate_job_cost(["ubuntu-24.04"], 61.0, repository_private=False) == Decimal("0")
     assert len(JOG_RATES) == 12
 
+
 @pytest.mark.parametrize("bad", [{"cost": None}, {"cost": -1}, {"cost": 0.5}, {"seconds": None}, {"size": "unknown"}])
 def test_incomplete_billing_evidence_cannot_replace_estimates(bad):
     with pytest.raises(ValueError):
@@ -649,3 +663,17 @@ def test_partial_queue_cost_is_not_a_total():
 
     assert cost_summary([None, 0.002])["total_usd"] is None
     assert cost_summary([0, 0.002])["total_usd"] == 0.002
+
+
+def test_offline_render_uses_the_recorded_rate(monkeypatch):
+    report = _jog_report(["jog-8vcpu"])
+    monkeypatch.setitem(JOG_RATES, "jog-8vcpu", (8, Decimal("0.50")))
+    row = next(line for line in render_markdown(report).splitlines() if "jog-abc123" in line and "61s |" in line)
+    assert "$0.004474" in row
+
+
+def test_partial_io_observations_are_not_total_wait():
+    samples = [{"startMs": 1000, "endMs": 2000, "ioStallUsec": 1000},
+               {"startMs": 2000, "endMs": 3000, "ioStallUsec": None}]
+    data = parse_job_run_telemetry({"size": "jog", "seconds": 2, "cost": 40, "resources": {"samples": samples}})
+    assert data.io_stall_seconds is None

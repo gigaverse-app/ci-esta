@@ -103,15 +103,18 @@ class ReuseMeasurement(MeasurementIdentity):
 CacheSource = Literal["host", "peer", "r2", "lookup", "none"]
 
 
-class CacheMeasurement(MeasurementIdentity):
+class _CacheIdentity(MeasurementIdentity):
+    cache_source: CacheSource | None = None
+    cache_size_bytes: int | None = Field(default=None, ge=0)
+    cache_matched_scope: str | None = Field(default=None, max_length=500)
+
+
+class CacheMeasurement(_CacheIdentity):
     schema_version: Literal["ci-esta/cache/v1"] = "ci-esta/cache/v1"
     job: str = Field(min_length=1, max_length=200)
     scope: str = Field(min_length=1, max_length=1000)
     outcome: Literal["hit", "miss", "repaired", "disabled", "unavailable"]
     sync_seconds: float = Field(ge=0)
-    cache_source: CacheSource | None = None
-    cache_size_bytes: int | None = Field(default=None, ge=0)
-    cache_matched_scope: str | None = Field(default=None, max_length=500)
 
 
 class ImageReuseMeasurement(MeasurementIdentity):
@@ -121,7 +124,7 @@ class ImageReuseMeasurement(MeasurementIdentity):
     digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
 
-class CacheOperationMeasurement(MeasurementIdentity):
+class CacheOperationMeasurement(_CacheIdentity):
     schema_version: Literal["ci-esta/cache-operation/v1"] = "ci-esta/cache-operation/v1"
     job: str = Field(min_length=1, max_length=200)
     scope: str = Field(min_length=1, max_length=1000)
@@ -133,9 +136,6 @@ class CacheOperationMeasurement(MeasurementIdentity):
     save_seconds: float | None = Field(default=None, ge=0)
     sync_seconds: float | None = Field(default=None, ge=0)
     sync_outcome: Literal["success", "failure", "cancelled", "skipped"] | None = None
-    cache_source: CacheSource | None = None
-    cache_size_bytes: int | None = Field(default=None, ge=0)
-    cache_matched_scope: str | None = Field(default=None, max_length=500)
 
 
 ExecutionMeasurement = (

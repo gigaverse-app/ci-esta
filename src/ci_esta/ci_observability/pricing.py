@@ -106,6 +106,7 @@ def resolve_rate(labels: Sequence[str], runner_name: str | None, rates: Sequence
     return RunnerSkuRateV1(sku=prefix + sku, runner_label=label,
                            usd_per_minute=Decimal(0 if public_free else GITHUB_SKU_PRICES[sku]))
 
+
 def job_charge(rate: RunnerSkuRateV1, seconds: float) -> Decimal:
     if isinstance(rate, PluginRate):
         return rate.charge(Decimal(str(seconds)))

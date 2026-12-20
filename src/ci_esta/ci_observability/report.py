@@ -42,7 +42,7 @@ from ci_esta.ci_observability.models import (
     StickySnapshotV1,
     TimingStatus,
 )
-from ci_esta.ci_observability.pricing import PRICING_URL, matching_rate
+from ci_esta.ci_observability.pricing import PRICING_URL, job_charge, matching_rate
 from ci_esta.ci_observability.providers import PLUGINS, PluginRate, read_evidence
 from ci_esta.ci_observability.providers.base import JobEvidence
 from ci_esta.ci_observability.timeline import render_timeline
@@ -207,9 +207,13 @@ def _complete_merge_elapsed(
     return max(values)
 
 
+JOB_ESTIMATES = "ci-esta.estimated-job-usd"
+
+
 def _runner_cost(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1],
                  repository_private: bool | None = None, *, pricing_plugins: tuple[str, ...] = (),
-                 evidence: dict[int, JobEvidence] | None = None) -> RunnerCostV1:
+                 evidence: dict[int, JobEvidence] | None = None,
+                 estimates: dict[str, JsonValue] | None = None) -> RunnerCostV1:
     costed = [job for job in jobs if job.wall_seconds is not None and job.rounded_minutes is not None]
     rates_by_label = {rate.runner_label: rate for rate in rates}
     if len(rates_by_label) != len(rates):
@@ -235,6 +239,14 @@ def _runner_cost(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1],
         rounded_minutes = sum(job.rounded_minutes or 0 for job in sku_jobs)
         sku_waste = 0.0 if isinstance(rate, PluginRate) else sum(job.rounding_waste_seconds or 0.0 for job in sku_jobs)
         waste += sku_waste
+        total = Decimal(0)
+        for job in sku_jobs:
+            assert job.wall_seconds is not None
+            sample = evidence.get(job.job_id) if evidence and isinstance(rate, PluginRate) else None
+            charge = sample.billed_cost_usd if sample else job_charge(rate, job.wall_seconds)
+            if estimates is not None:
+                estimates[str(job.job_id)] = str(charge)
+            total += charge
         by_sku.append(
             RunnerSkuCostV1(
                 sku=sku,
@@ -243,11 +255,7 @@ def _runner_cost(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1],
                 raw_runner_seconds=round(sum(job.wall_seconds or 0.0 for job in sku_jobs), 1),
                 estimated_rounded_runner_minutes=rounded_minutes,
                 rounding_waste_seconds=round(sku_waste, 1),
-                estimated_cost_usd=(
-                    sum((evidence[job.job_id].billed_cost_usd if evidence and job.job_id in evidence
-                         else rate.charge(Decimal(str(job.wall_seconds))) for job in sku_jobs), Decimal(0))
-                    if isinstance(rate, PluginRate) else rate.usd_per_minute * rounded_minutes
-                ),
+                estimated_cost_usd=total,
             )
         )
     priced_total = sum((item.estimated_cost_usd for item in by_sku), start=Decimal(0))
@@ -351,8 +359,11 @@ def build_report(
     if any(job.queue_seconds is None for job in started):
         waited = None
     rates = runner_sku_rates or []
+    estimates: dict[str, JsonValue] = {}
     current_runner_cost = _runner_cost(billing, rates, run.repository.private if run.repository else None,
-                                       pricing_plugins=pricing_plugins)
+                                       pricing_plugins=pricing_plugins, estimates=estimates)
+    if _billing_plugins(current_runner_cost):
+        extensions = {**(extensions or {}), JOB_ESTIMATES: estimates}
     overlapping_runner_cost = _overlapping_runner_cost(
         overlapping_prior_runs or [],
         observed_at,
@@ -842,6 +853,7 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         ]
     if len(cost.billed_attempts) > 1:
         body += [f"_Includes workflow attempts: {', '.join(str(item) for item in cost.billed_attempts)}._", ""]
+    estimates = report.extensions.get(JOB_ESTIMATES)
     samples = {key: row for data in read_evidence(report) for key, row in data.jobs.items()}
     if samples:
         body += ["Provider charges replace estimates only for measured jobs. Other jobs use list or configured rates.", ""]
@@ -865,16 +877,14 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         cells = f"{job.rounded_minutes} | {save} | {job.seconds_until_next_minute or 0.0:.0f}s |"
         if plugins:
             cells = "— | — | unpriced |"
-            if plugin:
-                rate = plugin.match(job.runner_labels[0], None)
-                if sample := samples.get(job.job_id):
-                    cells = f"${_format_usd(sample.billed_cost_usd)} | {plugin.billing_unit} | measured |"
-                elif rate and job.wall_seconds is not None:
-                    cells = f"${_format_usd(rate.charge(Decimal(str(job.wall_seconds))))} | {plugin.billing_unit} | estimate |"
-            else:
-                matches = [row for row in cost.by_sku if row.runner_label in job.runner_labels and row.runner_label not in plugins]
-                if len(matches) == 1:
-                    cells = f"${_format_usd(matches[0].usd_per_minute * job.rounded_minutes)} | rounded min | estimate |"
+            unit = markdown.cell(plugin.billing_unit) if plugin else "rounded min"
+            if sample := samples.get(job.job_id):
+                cells = f"${_format_usd(sample.billed_cost_usd)} | {unit} | measured |"
+            elif isinstance(estimates, dict) and str(job.job_id) in estimates:
+                amount = markdown.cell(str(estimates[str(job.job_id)]))
+                cells = f"${amount} | {unit} | estimate |"
+            elif estimates is None:
+                cells = f"— | {unit} | no breakdown |"
         body.append(
             f"| {name} | {labels} | {runner} | {job.parent_run_attempt or job.run_attempt} | {job.wall_seconds or 0.0:.0f}s | "
             + cells

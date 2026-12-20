@@ -96,7 +96,7 @@ runs:
         path: ${{ steps.identity.outputs.path }}
         key: ${{ steps.identity.outputs.key }}
         restore-keys: ${{ steps.identity.outputs.prefix }}
-        cross-branch: ${{ inputs.jog-share == 'pr' && 'prefix' || 'off' }}
+        cross-branch: ${{ inputs.jog-share == 'pr' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'prefix' || 'off' }}
     - id: restore
       if: >-
         (inputs.cache-downloads == 'true' || (inputs.cache-downloads == 'auto' && !startsWith(runner.name, 'jog-'))) &&
@@ -132,11 +132,8 @@ runs:
       run: nohup python3 "$PACKAGES_SCRIPT" seed bun "$BUN_DOWNLOADS" >"$RUNNER_TEMP/runner-packages-bun.log" 2>&1 &
     - id: jog-save
       if: >-
-        success() &&
-        (inputs.cache-downloads == 'true' || (inputs.cache-downloads == 'auto' && !startsWith(runner.name, 'jog-'))) &&
-        steps.packages.outputs.directory == '' &&
+        success() && steps.jog-restore.outcome == 'success' &&
         steps.jog-restore.outputs.cache-hit != 'true' &&
-        (inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-'))) &&
         (inputs.save-cache-on-pr == 'true' ||
          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
@@ -149,11 +146,8 @@ runs:
         compression: ${{ inputs.jog-compression }}
     - id: save
       if: >-
-        success() &&
-        (inputs.cache-downloads == 'true' || (inputs.cache-downloads == 'auto' && !startsWith(runner.name, 'jog-'))) &&
-        steps.packages.outputs.directory == '' &&
+        success() && steps.restore.outcome == 'success' &&
         steps.restore.outputs.cache-hit != 'true' &&
-        !(inputs.cache-backend == 'jog' || (inputs.cache-backend == 'auto' && startsWith(runner.name, 'jog-'))) &&
         (inputs.save-cache-on-pr == 'true' ||
          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))

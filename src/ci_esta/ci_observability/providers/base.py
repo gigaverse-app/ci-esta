@@ -1,12 +1,16 @@
 """Internal contract for opt-in runner price catalogs."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from decimal import Decimal
-from typing import ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerSkuRateV1
+
+if TYPE_CHECKING:
+    from ci_esta.adoption import Suggestion, _Job
 
 
 class JobEvidence(BaseModel):
@@ -19,10 +23,10 @@ class JobEvidence(BaseModel):
     peak_cores: float | None = Field(default=None, ge=0)
 
 
-class ProviderEvidence(BaseModel):
+class ProviderEvidence(BaseModel, ABC):
     """Optional typed report extension. Replay only renders stored data."""
 
-    jobs: dict[int, JobEvidence] = Field(default_factory=dict)
+    jobs: Mapping[int, JobEvidence] = Field(default_factory=dict)
 
     @classmethod
     @abstractmethod
@@ -36,10 +40,11 @@ class ProviderEvidence(BaseModel):
         return []
 
 
-
 class PluginRate(RunnerSkuRateV1, ABC):
     """A resolved list rate. Plugins own eligibility, billing granularity and price provenance."""
 
+    cli_help: ClassVar[str] = ""
+    adoption_tip: ClassVar[str] = ""
     evidence: ClassVar[type[ProviderEvidence] | None] = None
     dedicated_vm: ClassVar[bool] = False
     runner_prefix: ClassVar[str | None] = None
@@ -47,6 +52,14 @@ class PluginRate(RunnerSkuRateV1, ABC):
     description: ClassVar[str]
     billing_unit: ClassVar[str]
     usd_per_minute: Decimal
+
+    @staticmethod
+    def audit(source: str, job_id: str, job: "_Job") -> tuple[list[str], list["Suggestion"]]:
+        return [], []
+
+    @staticmethod
+    def cli(argv: list[str]) -> int:
+        raise NotImplementedError("Only providers with cli_help expose a command")
 
     @classmethod
     @abstractmethod
