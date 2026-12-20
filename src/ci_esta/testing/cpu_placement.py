@@ -131,10 +131,70 @@ def allowed_cpus() -> list[int]:
         return []
 
 
-def plan_shard_cpus(shards: Sequence[int]) -> dict[int, int]:
-    """Measure the runner once and choose a CPU for every shard. Empty when unsupported."""
+def cpu_quota(root: Path = Path("/sys/fs/cgroup"), membership: Path = Path("/proc/self/cgroup")) -> int | None:
+    """Whole CPUs available under Linux bandwidth limits, independent of the visible CPU IDs."""
+    limits: list[int] = []
+    directories = [root]
+    try:
+        # On a host the process can be several levels below the cgroup v2 mount.
+        for line in membership.read_text().splitlines():
+            if line.startswith("0::/"):
+                group = Path(line[4:])
+                if ".." not in group.parts and not group.is_absolute():
+                    directories.extend(root / parent for parent in (group, *group.parents) if parent.parts)
+    except OSError:
+        pass
+    for directory in directories:
+        try:
+            quota, period = (directory / "cpu.max").read_text().split()
+            if quota != "max" and int(period) > 0:
+                limits.append(int(quota) // int(period))
+        except (OSError, ValueError):
+            continue
+    for controller in ("cpu", "cpu,cpuacct"):
+        try:
+            quota_us = int((root / controller / "cpu.cfs_quota_us").read_text())
+            period_us = int((root / controller / "cpu.cfs_period_us").read_text())
+            if quota_us > 0 and period_us > 0:
+                limits.append(quota_us // period_us)
+        except (OSError, ValueError):
+            continue
+    return min(limits, default=None)
+
+
+def plan_shard_cpus(
+    shards: Sequence[int], *, cpu_budget: int | None = None, weights: Sequence[float] = ()
+) -> dict[int, int | str]:
+    """Place primaries first, then lend one idle CPU to each of the longest eligible shards.
+
+    Weights are global, indexed from shard 1. The budget is local to this pool.
+    The effective budget cannot exceed the affinity mask or cgroup quota.
+    """
     cpus = allowed_cpus()
     if not cpus:
         return {}
     spare = len(cpus) > len(shards)
-    return place_shards(shards, cpus, busy_fractions() if spare else {}, cores=read_cores(cpus) if spare else None)
+    busy = busy_fractions() if spare else {}
+    cores = read_cores(cpus) if spare else {}
+    primary = place_shards(shards, cpus, busy, cores=cores)
+    masks: dict[int, int | str] = dict(primary)
+    if not spare or not weights:
+        return masks
+    budget = min(limit for limit in (len(cpus), cpu_budget, cpu_quota()) if limit is not None)
+    if budget <= len(shards):
+        return masks
+
+    used = set(primary.values())
+    used_cores = {cores[cpu] for cpu in used}
+    idle = [cpu for cpu in cpus if cpu not in used and busy.get(cpu, 1.0) < IDLE_BELOW]
+    # Prefer one thread of each untouched physical core before reusing siblings.
+    idle.sort(key=lambda cpu: (busy[cpu], cpu))
+    fresh: list[int] = []
+    siblings: list[int] = []
+    for cpu in idle:
+        (siblings if cores[cpu] in used_cores else fresh).append(cpu)
+        used_cores.add(cores[cpu])
+    eligible = sorted((i for i in shards if weights[i - 1] > 0), key=lambda i: (-weights[i - 1], i))
+    for shard, cpu in zip(eligible, (fresh + siblings)[: budget - len(shards)], strict=False):
+        masks[shard] = f"{primary[shard]},{cpu}"
+    return masks

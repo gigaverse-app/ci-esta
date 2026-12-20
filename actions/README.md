@@ -350,6 +350,8 @@ before treating these similarly named actions as interchangeable.
 
 `ci-esta-pytest run-local --shards N --first-shard A --last-shard B -- ...` runs the inclusive range A–B from one global exact-file plan. Workers retain global `GV_PYTEST_SHARD_INDEX` and `GV_PYTEST_SHARD_COUNT`; logs and completion reports therefore remain disjoint across machines. Omitted bounds preserve the existing all-shards behavior. Invalid or empty ranges fail before starting a worker.
 
+Adaptive CPU allocation is on by default. Keep `splits/ci-esta-cpu.json` with the shard manifests and apply `CI_ESTA_SHARD_CPU` as a CPU list in the worker. For a wrapper that accepts only a single CPU ID, pass `--no-adaptive-cpus` to `run-local`. See [runner capacity](../docs/runners-and-diagnostics.md).
+
 Pass the same bounds as `PLAN_FIRST_SHARD` and `PLAN_LAST_SHARD` to `verify-pytest-completion`. Each pool proves its entire range. The consumer must require every pool, verify that its ranges partition 1–N, and issue the reusable aggregate receipt only after all pools prove completion. A successful pool alone never authorizes reuse of the global plan.
 
 

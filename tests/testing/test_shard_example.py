@@ -11,7 +11,7 @@ from xml.etree import ElementTree
 import pytest
 import yaml
 
-from ci_esta.testing.gha_expressions import evaluate, evaluate_value
+from ci_esta.testing.gha_expressions import Context, evaluate, evaluate_value
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "examples/pytest-shards/run_shard.py"
@@ -23,7 +23,12 @@ def test_example_preserves_every_test_and_rejects_missing_evidence(tmp_path, sha
     tests = tmp_path / "tests"
     tests.mkdir()
     for index in range(4):
-        (tests / f"test_case_{index}.py").write_text("def test_passes(): assert True\n")
+        (tests / f"test_case_{index}.py").write_text(
+            "import os\n"
+            "def test_passes():\n"
+            "    if cpus := os.environ.get('CI_ESTA_SHARD_CPU'):\n"
+            "        assert os.sched_getaffinity(0) == set(map(int, cpus.split(',')))\n"
+        )
     (tmp_path / ".test_durations").write_text("{}")
     cli = [sys.executable, "-m", "ci_esta.testing.cli"]
     subprocess.run(
@@ -73,7 +78,7 @@ def test_partial_rerun_collects_only_the_pools_of_its_plan():
         return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate_value(match[1], context)), template)
 
     plan = action("plan", "upload-artifact")
-    context = {"github": {"run_attempt": "1"}, "steps": {plan["id"]: {"outputs": {"artifact-id": "123"}}}}
+    context: Context = {"github": {"run_attempt": "1"}, "steps": {plan["id"]: {"outputs": {"artifact-id": "123"}}}}
     attempt = evaluate_value(jobs["plan"]["outputs"]["attempt"], context)
     assert attempt == "1"
     plan_name = render(plan["with"]["name"], context)
