@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
         ("force", [90]),
         ("rate_limit", []),
         ("no_before", [90]),
-        ("stale_unrelated_check", []),
+        ("delayed_guard", [90]),
+        ("busy_branch", [90]),
     ],
 )
 def test_cleanup_requires_live_head_and_older_same_workflow_run(scenario: str, expected: list[int]) -> None:
@@ -46,10 +47,10 @@ const runs=[
   {...base,id:60,status:'completed'},
   {...base,id:50,head_sha:'current'},
 ];
-const checkRuns = scenario==='stale_unrelated_check'
-  ? [{details_url:'https://github.com/org/repo/actions/runs/80',status:'completed',completed_at:'2020-01-01T00:00:00Z'}]
-  : [{details_url:'https://github.com/org/repo/actions/runs/90'}];
-const indexedRuns = scenario==='rate_limit' || scenario==='stale_unrelated_check' ? [] : runs;
+const checkRuns = scenario==='busy_branch' ? [] : [
+  {details_url:'https://github.com/org/repo/actions/runs/90',status:'completed',completed_at:'2020-01-01T00:00:00Z'},
+];
+const indexedRuns = ['rate_limit','delayed_guard'].includes(scenario) ? [] : runs;
 const github=strictGithub({
   repos:{
     getBranch:async()=>{if(scenario==='unavailable')throw Error('API unavailable');return {data:{commit:{sha:liveHead}}};},
@@ -58,7 +59,10 @@ const github=strictGithub({
   checks:{listForRef:async()=>({data:{check_runs:checkRuns}})},
   actions:{
     getWorkflowRun:async({run_id})=>{inspected.push(run_id);if(scenario==='rate_limit'&&run_id===90)throw Object.assign(Error('API rate limit exceeded'),{status:403});return {data:{...runs.find(r=>r.id===run_id),status:cancelled.includes(run_id)&&scenario!=='force'?'completed':'in_progress'}};},
-    listWorkflowRuns:async({per_page,status})=>{listed.push({per_page,status});if(scenario==='advanced')liveHead='new';return {data:{workflow_runs:indexedRuns}};},
+    listWorkflowRuns:async({per_page,status})=>{listed.push({per_page,status});if(scenario==='advanced')liveHead='new';
+      if(scenario==='busy_branch')return {data:{workflow_runs:status ? runs.filter(r=>r.status===status) :
+        Array.from({length:per_page},(_,i)=>({...base,id:1000+i,status:'completed'}))}};
+      return {data:{workflow_runs:indexedRuns}};},
     cancelWorkflowRun:async({run_id})=>{cancelled.push(run_id);},
     forceCancelWorkflowRun:async({run_id})=>{forced.push(run_id);},
   },
@@ -81,10 +85,10 @@ new AsyncFunction('github','context','core','setTimeout',process.env.ACTION_SCRI
     assert observed["forced"] == ([90] if scenario == "force" else [])
     assert bool(observed["warnings"]) is (scenario in {"unavailable", "rate_limit"})
     if scenario not in {"stale", "unavailable"}:
-        assert observed["listed"] == [{"per_page": 30}]
+        assert observed["listed"][0] == {"per_page": 100}
+        assert len(observed["listed"]) == (5 if scenario == "busy_branch" else 1)
 
     if scenario == "rate_limit":
         assert observed["inspected"] == [100, 90]
-    if scenario == "stale_unrelated_check":
-        # Stale completed check runs from unrelated workflows do not spend getWorkflowRun calls.
-        assert observed["inspected"] == [100]
+    if scenario == "current":
+        assert observed["inspected"].count(90) == 1  # post-cancellation verification only

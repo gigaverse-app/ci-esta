@@ -11,7 +11,7 @@ import os
 import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import cached_property
 from time import perf_counter
 from typing import Any, Literal, Self, overload
@@ -119,10 +119,14 @@ class GitHubActionsClient:
         api_url: str = "https://api.github.com",
         transport: httpx.BaseTransport | None = None,
         workflow_source_token: str = "",
+        *,
+        snapshot_artifacts: bool = False,
     ) -> None:
         self._repository = repository
         self._workflow_source_token = workflow_source_token
         self._default_branch: str | None = None
+        # A one-shot report needs a consistent snapshot. Timing collectors poll for late uploads.
+        self._snapshot_artifacts = snapshot_artifacts
         self._run_artifacts: dict[int, list[GitHubArtifactV1]] = {}
         self._client = httpx.Client(
             base_url=api_url.rstrip("/"),
@@ -246,9 +250,6 @@ class GitHubActionsClient:
         if run.workflow_id is None or run.head_branch is None:
             return []
         candidates: list[GitHubRunV1] = []
-        # GitHub returns workflow runs newest-first by created_at; runs created
-        # more than 24h before this run cannot still be active/overlapping it.
-        cutoff = run.created_at - timedelta(hours=24)
         page = 1
         while True:
             response = self._client.get(
@@ -263,7 +264,7 @@ class GitHubActionsClient:
             response.raise_for_status()
             batch = GitHubRunsPageV1.model_validate_json(response.content).workflow_runs
             candidates.extend(batch)
-            if len(batch) < 100 or batch[-1].created_at < cutoff:
+            if len(batch) < 100:
                 break
             page += 1
         return [
@@ -396,8 +397,8 @@ class GitHubActionsClient:
             key=lambda artifact: artifact.created_at,
             reverse=True,
         )
-        if run_id is not None and name is None and recent_pages is None:
-            self._run_artifacts[run_id] = result
+        if self._snapshot_artifacts and run_id is not None and name is None and recent_pages is None:
+            self._run_artifacts[run_id] = list(result)
         return result
 
     def read_single_file_artifact(self, artifact_id: int, *, max_bytes: int = 10_000_000) -> bytes:

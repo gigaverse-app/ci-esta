@@ -334,7 +334,7 @@ def _own_reference(
 def run(config: ActionConfig, observed_at: datetime) -> int:
     started = perf_counter()
     client = GitHubActionsClient(config.repository, config.github_token, config.api_url,
-                                workflow_source_token=config.workflow_source_token)
+                                workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
     errors: list[str] = []
     reference_to_record: FullSuiteReferenceV1 | None = None
     try:

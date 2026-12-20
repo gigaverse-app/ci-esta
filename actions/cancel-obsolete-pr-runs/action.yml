@@ -106,59 +106,45 @@ runs:
               }
             }
 
-            // List recent runs of this workflow once instead of four separate
-            // per-status queries. Active runs on one PR branch fit easily inside
-            // the newest 30 entries and avoid paginating completed branch history.
-            const seenRunIds = new Set([context.runId]);
-            const { data: recentRunsResponse } = await github.rest.actions.listWorkflowRuns({
+            // One page covers short branches. On overflow, search active work
+            // explicitly so a long-running job cannot age out of discovery.
+            const query = {
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: currentRun.workflow_id,
               event: "pull_request",
               branch: headRef,
-              per_page: 30,
-            });
-            for (const run of recentRunsResponse.workflow_runs || []) {
+              per_page: 100,
+            };
+            const seenRunIds = new Set([context.runId]);
+            const inspect = (run) => {
               seenRunIds.add(run.id);
               addIfObsolete(run);
+            };
+            const { data: recent } = await github.rest.actions.listWorkflowRuns(query);
+            recent.workflow_runs.forEach(inspect);
+            if (recent.workflow_runs.length === query.per_page || recent.total_count > recent.workflow_runs.length) {
+              for (const status of activeStatuses) {
+                const active = await github.paginate(github.rest.actions.listWorkflowRuns, { ...query, status });
+                active.forEach(inspect);
+              }
             }
 
-            // Close the lag window where a previous head's check runs exist
-            // before workflow_runs indexes it. Group by run ID and skip runs
-            // already inspected above or whose check runs all completed >90s ago
-            // (unrelated fast workflows like Conventional Commits / dry-lint).
-            const recentCompletedCutoffMs = Date.now() - 90_000;
-            for (const candidateHeadSha of candidateHeadShas) {
-              const { data: checkResponse } = await github.rest.checks.listForRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: candidateHeadSha,
-                per_page: 100,
+            // A completed guard can precede a queued job. Only the run's state
+            // is authoritative, even if the guard completed long ago.
+            for (const ref of candidateHeadShas) {
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner: context.repo.owner, repo: context.repo.repo, ref, per_page: 100,
               });
-              const groupedChecks = new Map();
-              for (const checkRun of checkResponse.check_runs || []) {
-                const match = checkRun.details_url?.match(/\/actions\/runs\/(\d+)/);
+              for (const check of checks) {
+                const match = check.details_url?.match(/\/actions\/runs\/(\d+)/);
                 if (!match) continue;
                 const runId = Number(match[1]);
                 if (seenRunIds.has(runId)) continue;
-                if (!groupedChecks.has(runId)) groupedChecks.set(runId, []);
-                groupedChecks.get(runId).push(checkRun);
-              }
-              for (const [runId, checks] of groupedChecks.entries()) {
                 seenRunIds.add(runId);
-                // A recently completed guard check can belong to a workflow whose
-                // next expensive job is still queuing; stale completed workflows cannot.
-                const possiblyActive = checks.some((checkRun) => {
-                  if (checkRun.status !== "completed") return true;
-                  const completedAtMs = Date.parse(checkRun.completed_at || "");
-                  return Number.isNaN(completedAtMs) || completedAtMs >= recentCompletedCutoffMs;
-                });
-                if (!possiblyActive) continue;
                 try {
                   const { data: run } = await github.rest.actions.getWorkflowRun({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    run_id: runId,
+                    owner: context.repo.owner, repo: context.repo.repo, run_id: runId,
                   });
                   addIfObsolete(run);
                 } catch (error) {
