@@ -43,6 +43,7 @@ from ci_esta.ci_observability.models import (
     TimingStatus,
 )
 from ci_esta.ci_observability.pricing import PRICING_URL, matching_rate
+from ci_esta.ci_observability.providers import PLUGINS, PluginRate
 from ci_esta.ci_observability.timeline import render_timeline
 from ci_esta.timing import elapsed_seconds
 
@@ -206,7 +207,7 @@ def _complete_merge_elapsed(
 
 
 def _runner_cost(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1],
-                 repository_private: bool | None = None) -> RunnerCostV1:
+                 repository_private: bool | None = None, *, pricing_plugins: tuple[str, ...] = ()) -> RunnerCostV1:
     costed = [job for job in jobs if job.wall_seconds is not None and job.rounded_minutes is not None]
     rates_by_label = {rate.runner_label: rate for rate in rates}
     if len(rates_by_label) != len(rates):
@@ -215,27 +216,31 @@ def _runner_cost(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1],
     unpriced_minutes = 0
     unpriced_jobs = 0
     for job in costed:
-        rate = matching_rate(job, rates, repository_private)
+        rate = matching_rate(job, rates, repository_private, pricing_plugins=pricing_plugins)
         if rate is None:
             unpriced_minutes += job.rounded_minutes or 0
             unpriced_jobs += 1
             continue
-        jobs_by_sku.setdefault((rate.sku, rate.runner_label), (rate, []))[1].append(job)
+        # A colon is forbidden in configured SKUs. Namespace plugin costs without changing the strict v1 schema.
+        sku = f"{rate.name}:{rate.sku}" if isinstance(rate, PluginRate) else rate.sku
+        jobs_by_sku.setdefault((sku, rate.runner_label), (rate, []))[1].append(job)
 
     by_sku: list[RunnerSkuCostV1] = []
-    for sku in sorted(jobs_by_sku):
-        rate, sku_jobs = jobs_by_sku[sku]
+    for (sku, _), (rate, sku_jobs) in sorted(jobs_by_sku.items()):
         assert rate.usd_per_minute is not None, "grouped SKU jobs must retain their resolved price"
         rounded_minutes = sum(job.rounded_minutes or 0 for job in sku_jobs)
         by_sku.append(
             RunnerSkuCostV1(
-                sku=rate.sku,
+                sku=sku,
                 runner_label=rate.runner_label,
                 usd_per_minute=rate.usd_per_minute,
                 raw_runner_seconds=round(sum(job.wall_seconds or 0.0 for job in sku_jobs), 1),
                 estimated_rounded_runner_minutes=rounded_minutes,
                 rounding_waste_seconds=round(sum(job.rounding_waste_seconds or 0.0 for job in sku_jobs), 1),
-                estimated_cost_usd=rate.usd_per_minute * rounded_minutes,
+                estimated_cost_usd=(
+                    sum((rate.charge(Decimal(str(job.wall_seconds))) for job in sku_jobs), Decimal(0))
+                    if isinstance(rate, PluginRate) else rate.usd_per_minute * rounded_minutes
+                ),
             )
         )
     priced_total = sum((item.estimated_cost_usd for item in by_sku), start=Decimal(0))
@@ -254,6 +259,7 @@ def _overlapping_runner_cost(
     overlapping_prior_runs: list[GitHubRunJobsV1],
     observed_at: datetime,
     runner_sku_rates: list[RunnerSkuRateV1],
+    pricing_plugins: tuple[str, ...],
 ) -> OverlappingRunnerCostV1:
     run_costs: list[OverlappingRunCostV1] = []
     for item in overlapping_prior_runs:
@@ -266,7 +272,8 @@ def _overlapping_runner_cost(
                 created_at=item.run.created_at,
                 updated_at=item.run.updated_at,
                 runner_cost=_runner_cost(observed_jobs, runner_sku_rates,
-                                         item.run.repository.private if item.run.repository else None),
+                                         item.run.repository.private if item.run.repository else None,
+                                         pricing_plugins=pricing_plugins),
             )
         )
     priced_costs = [item.runner_cost.estimated_cost_usd for item in run_costs]
@@ -310,6 +317,7 @@ def build_report(
     repository_signals: list[RepositorySignalV1] | None = None,
     extensions: dict[str, JsonValue] | None = None,
     runner_sku_rates: list[RunnerSkuRateV1] | None = None,
+    pricing_plugins: tuple[str, ...] = (),
     test_selection: BaseModel | None = None,
     lane_selection: BaseModel | None = None,
     job_dependencies: dict[str, list[str]] | None = None,
@@ -336,11 +344,13 @@ def build_report(
     if any(job.queue_seconds is None for job in started):
         waited = None
     rates = runner_sku_rates or []
-    current_runner_cost = _runner_cost(billing, rates, run.repository.private if run.repository else None)
+    current_runner_cost = _runner_cost(billing, rates, run.repository.private if run.repository else None,
+                                       pricing_plugins=pricing_plugins)
     overlapping_runner_cost = _overlapping_runner_cost(
         overlapping_prior_runs or [],
         observed_at,
         rates,
+        pricing_plugins,
     )
     first_job_started_at = min(
         (job.started_at for job in latest_jobs if job.started_at is not None and job.conclusion != "skipped"),
@@ -497,12 +507,27 @@ def _readiness(report: CiObservabilityReportV1) -> brand.Badge | None:
     return brand.Badge("CI gates", label, brand.RED if label == "blocked" else brand.AMBER)
 
 
+def _billing_plugins(cost: RunnerCostV1) -> dict[str, type[PluginRate]]:
+    return {
+        item.runner_label: PLUGINS[name]
+        for item in cost.by_sku
+        if (name := item.sku.partition(":")[0]) in PLUGINS and ":" in item.sku
+    }
+
+
+def _runner_time(cost: RunnerCostV1) -> str:
+    if _billing_plugins(cost):
+        return f"{cost.raw_runner_seconds:g}s"
+    return f"{cost.estimated_rounded_runner_minutes} min"
+
+
 def _cost_badges(report: CiObservabilityReportV1) -> list[brand.Badge]:
     if report.collection_status == CollectionStatus.UNAVAILABLE:
         return [brand.unavailable("runner"), brand.unavailable("est. cost")]
     cost = report.runner_cost
-    badges = [brand.Badge("runner", f"{cost.estimated_rounded_runner_minutes} min", brand.GREY)]
-    badges.append(brand.Badge("est. cost", f"${cost.estimated_cost_usd:.2f}", brand.GREY)
+    badges = [brand.Badge("runner", _runner_time(cost), brand.GREY)]
+    precision = 6 if _billing_plugins(cost) else 2
+    badges.append(brand.Badge("est. cost", f"${cost.estimated_cost_usd:.{precision}f}", brand.GREY)
                   if cost.estimated_cost_usd is not None else brand.unavailable("est. cost"))
     return badges
 
@@ -670,7 +695,7 @@ def _latency_table(report: CiObservabilityReportV1) -> list[str]:
             if longest is not None and longest_name is not None
             else "",
         ),
-        ("Runner time", "--:", f"{cost.estimated_rounded_runner_minutes} min"),
+        ("Runner time", "--:", _runner_time(cost)),
         ("Cost", "--:", f"${_format_usd(cost.estimated_cost_usd)}" if cost.estimated_cost_usd is not None else "—"),
     ]
     shown = [column for column in columns if column[2]]
@@ -725,6 +750,8 @@ def _overlap(report: CiObservabilityReportV1) -> list[str]:
         f"from **{combined_raw_minutes:.1f} raw min**.",
         "> These are separate run IDs and are not included in this run's runner time.",
     ]
+    if _billing_plugins(cost) or any(_billing_plugins(item.runner_cost) for item in overlap.runs):
+        lines.append("> Rounded minutes are a comparison only. Provider rates use each job’s elapsed time.")
     if cost.estimated_cost_usd is not None and overlap.estimated_cost_usd is not None:
         combined_cost = cost.estimated_cost_usd + overlap.estimated_cost_usd
         lines.append(f"> Combined observed cost from configured rates: **${_format_usd(combined_cost)}**.")
@@ -762,17 +789,29 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         f"({waste_percent:.0f}%)** is per-job rounding.",
         "",
     ]
+    plugins = _billing_plugins(cost)
+    if plugins:
+        body = [
+            f"Observed runner time **{_runner_time(cost)}**. "
+            "Rounded minutes are a comparison with GitHub billing only.",
+            *dict.fromkeys(plugin.description for plugin in plugins.values()),
+            "",
+        ]
     if cost.by_sku:
         configured = not any(item.sku.startswith(("github_20261024_", "github_public_")) for item in cost.by_sku)
         body += [
-            (f"Estimated runner cost at {'configured' if configured else 'recorded'} rates: "
+            (f"Estimated runner cost at {'configured' if configured and not plugins else 'recorded'} rates: "
              f"**${_format_usd(cost.estimated_cost_usd)}**." if cost.estimated_cost_usd is not None else
              "Priced runner usage below is a partial estimate; the total is withheld until every timed job is priced."),
             "",
-            "| runner SKU | rounded min | USD/min | estimated cost |",
+            ("| runner SKU | usage | USD/min | estimated cost |" if plugins else
+             "| runner SKU | rounded min | USD/min | estimated cost |"),
             "|---|--:|--:|--:|",
             *(
-                f"| {markdown.cell(item.sku)} | {item.estimated_rounded_runner_minutes} | "
+                f"| {markdown.cell(item.sku)} | "
+                + (f"{item.raw_runner_seconds:g}s" if item.runner_label in plugins
+                   else f"{item.estimated_rounded_runner_minutes} min" if plugins
+                   else str(item.estimated_rounded_runner_minutes)) + " | "
                 f"${_format_usd(item.usd_per_minute)} | ${_format_usd(item.estimated_cost_usd)} |"
                 for item in cost.by_sku
             ),
@@ -786,7 +825,7 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
     if cost.unpriced_rounded_runner_minutes:
         body += [
             f"_Exact dollar cost withheld: {cost.unpriced_rounded_runner_minutes} rounded runner min "
-            "did not resolve to a known GitHub SKU or an explicit price. "
+            "did not resolve to a known SKU or an explicit price. "
             "Set `runner-sku-rates-json` to map custom labels to catalog SKUs or provide `usd_per_minute`._",
             "",
         ]
@@ -804,13 +843,17 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         runner = " / ".join(markdown.cell(markdown.code(value)) for value in
                             (job.runner_name, job.runner_group_name) if value) or "unavailable"
         name = markdown.cell(job.name)
+        plugin = plugins.get(job.runner_labels[0]) if len(job.runner_labels) == 1 else None
         if job.source_run_id:
             url = f"https://github.com/{report.provenance.repository}/actions/runs/{job.source_run_id}/job/{job.job_id}"
             name = f"[{name}]({url})"
         body.append(
             f"| {name} | {labels} | {runner} | {job.parent_run_attempt or job.run_attempt} | {job.wall_seconds or 0.0:.0f}s | "
-            f"{job.rounded_minutes} | {save} | {job.seconds_until_next_minute or 0.0:.0f}s |"
+            + (f"— | {markdown.cell(plugin.billing_unit)} | — |" if plugin else
+               f"{job.rounded_minutes} | {save} | {job.seconds_until_next_minute or 0.0:.0f}s |")
         )
+    if plugins:
+        return _details("Runner minutes and cost by runner and job", body)
     body += [
         "",
         "_The organization billing ledger is authoritative; this estimate applies "

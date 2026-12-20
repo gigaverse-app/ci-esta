@@ -1,8 +1,9 @@
-"""One dated GitHub SKU price catalog, official labels, and caller overrides."""
+"""Runner price catalogs, billing rules and caller overrides."""
 
 from decimal import Decimal
 
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerSkuRateV1
+from ci_esta.ci_observability.providers import plugin_rate
 
 PRICING_URL = "https://docs.github.com/en/billing/reference/actions-runner-pricing"
 # Verified 2026-10-24 against PRICING_URL. Each SKU's price is defined once.
@@ -73,7 +74,7 @@ def standard_cores(label: str, repository_private: bool | None) -> int | None:
 
 
 def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
-                  repository_private: bool | None) -> RunnerSkuRateV1 | None:
+                  repository_private: bool | None, *, pricing_plugins: tuple[str, ...] = ()) -> RunnerSkuRateV1 | None:
     matches = [rate for rate in rates if rate.runner_label in job.runner_labels]
     if len(matches) > 1:
         raise ValueError(f"runner labels match multiple configured SKUs: {job.runner_labels}")
@@ -84,6 +85,8 @@ def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
     elif len(job.runner_labels) == 1 and job.runner_labels[0] in OFFICIAL_LABEL_SKUS:
         label = job.runner_labels[0]
         sku = OFFICIAL_LABEL_SKUS[label]
+    elif len(job.runner_labels) == 1:
+        return plugin_rate(job.runner_labels[0], pricing_plugins, repository_private)
     else:
         # Never infer hardware from an OS label in a self-hosted/custom label set.
         return None

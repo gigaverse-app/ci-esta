@@ -40,6 +40,10 @@ on:
       runner-namespace:
         type: string
         default: arc-runners
+      runner-pricing-plugins:
+        description: Optional comma-separated runner pricing plugins (jog for Jog and Jog Max).
+        type: string
+        default: ""
       runner-sku-rates-json:
         description: Runner-label to GitHub SKU mappings; omit usd_per_minute for catalog prices or set it to override.
         type: string
@@ -112,6 +116,7 @@ jobs:
           runner-prometheus-url: ${{ inputs.runner-prometheus-url }}
           runner-cpu-log-steps: ${{ inputs.runner-cpu-log-steps }}
           runner-namespace: ${{ inputs.runner-namespace }}
+          runner-pricing-plugins: ${{ inputs.runner-pricing-plugins }}
           runner-sku-rates-json: ${{ inputs.runner-sku-rates-json }}
           job-dependencies-json: ${{ inputs.job-dependencies-json }}
           analyze-critical-path: ${{ inputs.analyze-critical-path }}

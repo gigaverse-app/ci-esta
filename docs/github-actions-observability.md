@@ -156,6 +156,39 @@ summed because they can overlap. Reuse retains its evidence's units (lanes or
 work units), never file counts inferred from skipped jobs. None of these counts
 implies time saved or passing checks.
 
+### Optional runner pricing plugins
+
+`runner-pricing-plugins` accepts packaged plugin names separated by commas or
+newlines. An empty list preserves GitHub and explicit pricing. The reporter
+resolves explicit label mappings first, then official GitHub labels, then
+enabled plugins for single-label jobs. Two plugins claiming one label leave
+it unpriced. The input never loads code from the workflow or repository.
+
+To estimate [Jog and Jog Max](https://usejog.com/docs/pricing/) costs, add
+`runner-pricing-plugins: jog` under `with` on the report workflow or the
+`ci-observability` action. This changes reporting
+only and never selects a runner. CI-esta recognizes one exact label per job,
+`jog` or `jog-max` for two cores, or either name with a `-4vcpu`, `-8vcpu`,
+`-16vcpu` or `-32vcpu` suffix. The catalog also supplies allocated core
+counts. It cannot infer CPU utilization.
+
+Jog uses the same rates for public and private jobs. Each timed attempt costs
+wall seconds times USD/min divided by 60, [rounded up to a microdollar](https://usejog.com/docs/costs/).
+For example, a 61-second `jog-8vcpu` job costs an estimated $0.004474 before
+credits. Explicit label mappings override the catalog and keep per-minute
+billing. Mixed runs sum the individual charges. An unknown timed runner
+still withholds the total. In v1 JSON and metrics the rounded minutes and
+rounding waste remain whole-minute comparisons. Use `estimated_cost_usd`
+for the provider-aware estimate and `raw_runner_seconds` for elapsed usage.
+
+To contribute another provider, implement the internal `PluginRate` contract
+in `src/ci_esta/ci_observability/providers/` and register it in `PLUGINS`.
+Supply a unique name, billing unit, dated source, exact label lookup, optional
+core count and a per-attempt USD calculation. The v1 report identifies the
+provider as `name:sku`. Add tests for billing boundaries and mixed providers.
+
+### Explicit runner rates
+
 The reusable workflow forwards `runner-sku-rates-json` to the same accounting
 code as direct action callers. CI-esta owns the standard and larger-runner price
 catalog, keyed by GitHub billing SKU. Map organization runner names to those SKUs:

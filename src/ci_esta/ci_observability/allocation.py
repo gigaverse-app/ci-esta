@@ -12,7 +12,8 @@ from pydantic import BaseModel
 
 from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
-from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, standard_cores
+from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
+from ci_esta.ci_observability.providers import PluginRate
 
 
 class CounterSeries(BaseModel):
@@ -137,7 +138,8 @@ def measure_log(job: ObservedJobV1, step_names: Set[str], read_job_log: Callable
 
 
 def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | None, namespace: str,
-            *, repository_private: bool | None = None, resource_steps: Set[str] = frozenset(),
+            *, repository_private: bool | None = None, pricing_plugins: tuple[str, ...] = (),
+            resource_steps: Set[str] = frozenset(),
             read_job_log: Callable[[int], str] | None = None) -> list[ObservedJobV1]:
     catalog = {r.runner_label: r for r in rates}
     with httpx.Client(timeout=5, trust_env=False) as client:
@@ -149,6 +151,10 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
             label = next(iter(labels), job.runner_labels[0] if len(job.runner_labels) == 1 else "")
             rate = catalog.get(label)
             cores = rate.allocated_cores if rate else None
+            if rate is None and pricing_plugins:
+                resolved = matching_rate(job, rates, repository_private, pricing_plugins=pricing_plugins)
+                if isinstance(resolved, PluginRate):
+                    cores = resolved.allocated_cores
             standard_hosted = len(job.runner_labels) == 1 and job.runner_group_name in (None, "GitHub Actions")
             if cores is None and standard_hosted and (not rate or rate.sku == STANDARD_LABEL_SKUS.get(label)):
                 cores = standard_cores(label, repository_private)

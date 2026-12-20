@@ -35,6 +35,7 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
+from ci_esta.ci_observability.providers import parse_plugins
 from ci_esta.ci_observability.report import (
     build_report,
     build_unavailable_report,
@@ -77,6 +78,7 @@ class ActionConfig(BaseModel):
     prometheus_output: Path
     post_sticky: bool
     append_summary: bool
+    pricing_plugins: tuple[str, ...] = ()
     runner_sku_rates: list[RunnerSkuRateV1] = Field(default_factory=list)
     #: Each artifact holds one JSON file. Empty disables the section or the reference.
     test_selection_artifact: str = ""
@@ -120,6 +122,7 @@ class ActionConfig(BaseModel):
             prometheus_output=Path(os.environ["INPUT_PROMETHEUS_OUTPUT"]),
             post_sticky=os.environ.get("INPUT_POST_STICKY", "true").lower() == "true",
             append_summary=os.environ.get("INPUT_APPEND_SUMMARY", "true").lower() == "true",
+            pricing_plugins=parse_plugins(os.environ.get("INPUT_RUNNER_PRICING_PLUGINS", "")),
             runner_sku_rates=RUNNER_SKU_RATES_ADAPTER.validate_json(
                 os.environ.get("INPUT_RUNNER_SKU_RATES_JSON", "[]")
             ),
@@ -441,6 +444,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             repository_signals=config.repository_signals,
             extensions=config.extensions,
             runner_sku_rates=config.runner_sku_rates,
+            pricing_plugins=config.pricing_plugins,
             test_selection=test_selection,
             lane_selection=lane_selection,
             job_dependencies=job_dependencies,
@@ -459,6 +463,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         allocated_jobs = collect(report.billing_jobs, config.runner_sku_rates, os.environ.get("INPUT_RUNNER_PROMETHEUS_URL"),
                                  os.environ.get("INPUT_RUNNER_NAMESPACE") or "arc-runners",
                                  repository_private=run_metadata.repository.private if run_metadata.repository else None,
+                                 pricing_plugins=config.pricing_plugins,
                                  resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
                                  read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024))
         report = report.model_copy(update={"billing_jobs": allocated_jobs})
