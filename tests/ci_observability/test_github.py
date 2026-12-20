@@ -282,13 +282,19 @@ def test_client_finds_paginated_same_pr_runs_overlapping_current_creation() -> N
         head_sha=HEAD_SHA,
         pull_requests=[GitHubPullRequestV1(number=PR_NUMBER)],
     )
-    non_overlapping = [current.model_copy(update={"id": index + 1000}) for index in range(PAGE_SIZE)]
+    from datetime import timedelta
+
+    # A long wait for approval can overlap this run even after a full page of older results.
+    old = NOW - timedelta(days=2)
+    non_overlapping = [current.model_copy(update={
+        "id": index + 1000, "status": "completed", "created_at": old, "updated_at": old,
+    }) for index in range(PAGE_SIZE)]
     overlapping = current.model_copy(
         update={
             "id": RUN_ID - 1,
             "status": "completed",
             "conclusion": "cancelled",
-            "created_at": BEFORE_NOW,
+            "created_at": old - timedelta(seconds=1),
             "updated_at": AFTER_NOW,
             # GitHub can omit this association in workflow-run listings. The
             # workflow, event, and exact head branch still identify the run.
@@ -534,3 +540,30 @@ def test_client_rejects_an_artifact_that_is_not_one_file() -> None:
 def test_artifacts_from_fork_pull_requests_are_not_from_the_same_repository(fork: bool, same: bool) -> None:
     assert artifact(1, RUN_ID, fork=fork).from_same_repository is same
     assert GitHubArtifactV1(id=1, name=ARTIFACT_NAME, expired=False, created_at=NOW).from_same_repository is False
+
+
+def test_list_artifacts_caches_full_run_listing_for_subsequent_named_lookups() -> None:
+    requests: list[httpx.Request] = []
+    first = artifact(1, RUN_ID, created_at=NOW).model_copy(update={"name": "one"})
+    second = artifact(2, RUN_ID, created_at=OLDER).model_copy(update={"name": "two"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _page([first, second])
+
+    client = GitHubActionsClient(
+        REPOSITORY, TOKEN, API_URL, transport=httpx.MockTransport(handler), snapshot_artifacts=True,
+    )
+    try:
+        all_items = client.list_artifacts(None, run_id=RUN_ID)
+        named_one = client.list_artifacts("one", run_id=RUN_ID)
+        named_two = client.list_artifacts("two", run_id=RUN_ID)
+        missing = client.list_artifacts("absent", run_id=RUN_ID)
+    finally:
+        client.close()
+
+    assert len(requests) == 1
+    assert [item.id for item in all_items] == [1, 2]
+    assert [item.id for item in named_one] == [1]
+    assert [item.id for item in named_two] == [2]
+    assert missing == []

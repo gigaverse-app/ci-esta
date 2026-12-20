@@ -106,53 +106,51 @@ runs:
               }
             }
 
-            const candidateRunIds = new Set();
-            for (const candidateHeadSha of candidateHeadShas) {
-              const { data: checkResponse } = await github.rest.checks.listForRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: candidateHeadSha,
-                per_page: 100,
-              });
-              const checkRuns = checkResponse.check_runs;
-              for (const checkRun of checkRuns) {
-                const match = checkRun.details_url?.match(/\/actions\/runs\/(\d+)/);
-                // A completed guard check can belong to a workflow whose next
-                // expensive job is only queued. Check state is not run state.
-                if (match && !candidateRunIds.has(Number(match[1]))) {
-                  candidateRunIds.add(Number(match[1]));
-                  const runId = Number(match[1]);
-                  try {
-                    const { data: run } = await github.rest.actions.getWorkflowRun({
-                      owner: context.repo.owner,
-                      repo: context.repo.repo,
-                      run_id: runId,
-                    });
-                    addIfObsolete(run);
-                  } catch (error) {
-                    if ([403, 429].includes(error.status)) throw error;
-                    core.warning(`Could not inspect previous-head run ${runId}: ${error.message}`);
-                  }
-                }
+            // One page covers short branches. On overflow, search active work
+            // explicitly so a long-running job cannot age out of discovery.
+            const query = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: currentRun.workflow_id,
+              event: "pull_request",
+              branch: headRef,
+              per_page: 100,
+            };
+            const seenRunIds = new Set([context.runId]);
+            const inspect = (run) => {
+              seenRunIds.add(run.id);
+              addIfObsolete(run);
+            };
+            const { data: recent } = await github.rest.actions.listWorkflowRuns(query);
+            recent.workflow_runs.forEach(inspect);
+            if (recent.workflow_runs.length === query.per_page || recent.total_count > recent.workflow_runs.length) {
+              for (const status of activeStatuses) {
+                const active = await github.paginate(github.rest.actions.listWorkflowRuns, { ...query, status });
+                active.forEach(inspect);
               }
             }
 
-            // Fallback covers reopened PRs and runs already visible in the
-            // workflow index. The map de-duplicates both discovery paths.
-            // Ask only for active runs. Paginating the entire branch history on
-            // every push spends the shared installation budget on completed work.
-            for (const status of activeStatuses) {
-              const indexedRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: currentRun.workflow_id,
-                event: "pull_request",
-                branch: headRef,
-                status,
-                per_page: 100,
+            // A completed guard can precede a queued job. Only the run's state
+            // is authoritative, even if the guard completed long ago.
+            for (const ref of candidateHeadShas) {
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner: context.repo.owner, repo: context.repo.repo, ref, per_page: 100,
               });
-              for (const run of indexedRuns) {
-                addIfObsolete(run);
+              for (const check of checks) {
+                const match = check.details_url?.match(/\/actions\/runs\/(\d+)/);
+                if (!match) continue;
+                const runId = Number(match[1]);
+                if (seenRunIds.has(runId)) continue;
+                seenRunIds.add(runId);
+                try {
+                  const { data: run } = await github.rest.actions.getWorkflowRun({
+                    owner: context.repo.owner, repo: context.repo.repo, run_id: runId,
+                  });
+                  addIfObsolete(run);
+                } catch (error) {
+                  if ([403, 429].includes(error.status)) throw error;
+                  core.warning(`Could not inspect previous-head run ${runId}: ${error.message}`);
+                }
               }
             }
             core.info(`Found ${obsoleteRuns.size} obsolete active run(s)`);
