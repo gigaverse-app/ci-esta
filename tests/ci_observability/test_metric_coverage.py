@@ -12,7 +12,7 @@ from tests.ci_observability.builders import RECORDED_AT
 from tests.ci_observability.efficiency_builders import pool, report
 
 
-def priced_report(labels, *, rates=(), public=None):
+def priced_report(labels, *, rates=(), public=None, jog_pricing=False):
     run = GitHubRunV1(id=431, run_attempt=2, head_sha="a" * 40, name="CI", status="completed",
                      created_at=RECORDED_AT, run_started_at=RECORDED_AT)
     observed_at = RECORDED_AT + timedelta(seconds=175)
@@ -22,7 +22,7 @@ def priced_report(labels, *, rates=(), public=None):
                       labels=labels, started_at=run.run_started_at, completed_at=observed_at)
     return build_report(repository="org/repo", pull_request_number=1, run=run, latest_jobs=[job],
                         billing_jobs=[job], commit_statuses=[], gate_selectors=[], observed_at=observed_at,
-                        runner_sku_rates=list(rates))
+                        runner_sku_rates=list(rates), jog_pricing=jog_pricing)
 
 
 @pytest.mark.parametrize("labels,rate", [(["ubuntu-latest"], "0.006"), (["ubuntu-24.04"], "0.006"),
@@ -175,3 +175,29 @@ def test_disabled_caches_are_known_outcomes():
     sticky = render_markdown(measured)
     assert "1 disabled</strong> environment caches" in sticky
     assert "unavailable</strong> environment cache hits" not in sticky
+
+
+@pytest.mark.parametrize("suffix,rate", [
+    ("", "0.0012"), ("-4vcpu", "0.0024"), ("-8vcpu", "0.0044"), ("-16vcpu", "0.0088"), ("-32vcpu", "0.0176"),
+])
+@pytest.mark.parametrize("tier,multiplier", [("jog", 1), ("jog-max", 2)])
+def test_jog_catalog_requires_opt_in_and_charges_public_jobs(suffix, rate, tier, multiplier):
+    labels = [tier + suffix]
+    assert priced_report(labels).runner_cost.estimated_cost_usd is None
+    cost = priced_report(labels, jog_pricing=True, public=True).runner_cost
+    assert cost.by_sku[0].usd_per_minute == Decimal(rate) * multiplier
+
+
+def test_jog_bills_each_attempt_before_summing_and_keeps_github_minutes():
+    job = priced_report(["jog-8vcpu"]).billing_jobs[0]
+    first = job.model_copy(update={"wall_seconds": 1, "rounded_minutes": 1, "run_attempt": 1})
+    retry = job.model_copy(update={"wall_seconds": 61, "rounded_minutes": 2})
+    hosted = retry.model_copy(update={"runner_labels": ["ubuntu-latest"]})
+    cost = _runner_cost([first, retry, hosted], [], jog_pricing=True)
+    assert cost.billed_attempts == [1, 2]
+    assert cost.estimated_cost_usd == Decimal("0.000074") + Decimal("0.004474") + Decimal("0.012")
+    override = RunnerSkuRateV1(sku="private", runner_label="jog-8vcpu", usd_per_minute=Decimal("0.02"))
+    assert _runner_cost([retry], [override], jog_pricing=True).estimated_cost_usd == Decimal("0.04")
+    for labels in (["jog-64vcpu"], ["self-hosted", "jog"]):
+        unknown = first.model_copy(update={"runner_labels": labels})
+        assert _runner_cost([retry, unknown], [], jog_pricing=True).estimated_cost_usd is None

@@ -78,6 +78,10 @@ inputs:
   runner-namespace:
     description: Namespace containing the single-use runner pods.
     default: arc-runners
+  jog-pricing:
+    description: Estimate Jog and Jog Max by the second for exact runner labels. Explicit rate mappings win.
+    required: false
+    default: "false"
   runner-sku-rates-json:
     description: >
       Optional JSON array mapping runner_label to a GitHub billing sku.
@@ -175,6 +179,7 @@ runs:
         INPUT_RUNNER_PROMETHEUS_URL: ${{ inputs.runner-prometheus-url }}
         INPUT_RUNNER_CPU_LOG_STEPS: ${{ inputs.runner-cpu-log-steps }}
         INPUT_RUNNER_NAMESPACE: ${{ inputs.runner-namespace }}
+        INPUT_JOG_PRICING: ${{ inputs.jog-pricing }}
         INPUT_RUNNER_SKU_RATES_JSON: ${{ inputs.runner-sku-rates-json }}
         INPUT_TEST_SELECTION_ARTIFACT: ${{ inputs.test-selection-artifact }}
         INPUT_FULL_SUITE_REFERENCE_ARTIFACT: ${{ inputs.full-suite-reference-artifact }}

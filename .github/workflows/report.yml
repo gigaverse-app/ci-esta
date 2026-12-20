@@ -40,6 +40,10 @@ on:
       runner-namespace:
         type: string
         default: arc-runners
+      jog-pricing:
+        description: Estimate Jog and Jog Max at per-second list prices.
+        type: boolean
+        default: false
       runner-sku-rates-json:
         description: Runner-label to GitHub SKU mappings; omit usd_per_minute for catalog prices or set it to override.
         type: string
@@ -112,6 +116,7 @@ jobs:
           runner-prometheus-url: ${{ inputs.runner-prometheus-url }}
           runner-cpu-log-steps: ${{ inputs.runner-cpu-log-steps }}
           runner-namespace: ${{ inputs.runner-namespace }}
+          jog-pricing: ${{ inputs.jog-pricing }}
           runner-sku-rates-json: ${{ inputs.runner-sku-rates-json }}
           job-dependencies-json: ${{ inputs.job-dependencies-json }}
           analyze-critical-path: ${{ inputs.analyze-critical-path }}

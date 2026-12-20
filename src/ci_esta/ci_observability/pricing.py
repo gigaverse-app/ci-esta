@@ -1,6 +1,6 @@
-"""One dated GitHub SKU price catalog, official labels, and caller overrides."""
+"""Runner price catalogs, billing rules and caller overrides."""
 
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerSkuRateV1
 
@@ -72,8 +72,35 @@ def standard_cores(label: str, repository_private: bool | None) -> int | None:
     return None
 
 
+class JogRate(RunnerSkuRateV1):
+    """A catalog rate billed by the second. User-supplied rate mappings keep their minute semantics."""
+
+    usd_per_minute: Decimal
+
+    def charge(self, jobs: list[ObservedJobV1]) -> Decimal:
+        """https://usejog.com/docs/costs/ rounds each job up to one microdollar before summing."""
+        total = Decimal(0)
+        for job in jobs:
+            assert job.wall_seconds is not None
+            amount = Decimal(str(job.wall_seconds)) * self.usd_per_minute / 60
+            total += amount.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+        return total
+
+
+JOG_PRICING_URL = "https://usejog.com/docs/pricing/"
+JOG_PREFIX = "jog_20261220_"
+# Jog Max uses the same sizes at twice the standard list price.
+JOG_RATES = {
+    label: JogRate(sku=JOG_PREFIX + label, runner_label=label, allocated_cores=cores,
+                   usd_per_minute=Decimal(price) * multiplier)
+    for cores, price in ((2, "0.0012"), (4, "0.0024"), (8, "0.0044"), (16, "0.0088"), (32, "0.0176"))
+    for tier, multiplier in (("jog", 1), ("jog-max", 2))
+    for label in [tier if cores == 2 else f"{tier}-{cores}vcpu"]
+}
+
+
 def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
-                  repository_private: bool | None) -> RunnerSkuRateV1 | None:
+                  repository_private: bool | None, *, jog_pricing: bool = False) -> RunnerSkuRateV1 | None:
     matches = [rate for rate in rates if rate.runner_label in job.runner_labels]
     if len(matches) > 1:
         raise ValueError(f"runner labels match multiple configured SKUs: {job.runner_labels}")
@@ -81,6 +108,8 @@ def matching_rate(job: ObservedJobV1, rates: list[RunnerSkuRateV1],
         return matches[0]
     if matches:
         label, sku = matches[0].runner_label, matches[0].sku
+    elif jog_pricing and len(job.runner_labels) == 1 and job.runner_labels[0] in JOG_RATES:
+        return JOG_RATES[job.runner_labels[0]]
     elif len(job.runner_labels) == 1 and job.runner_labels[0] in OFFICIAL_LABEL_SKUS:
         label = job.runner_labels[0]
         sku = OFFICIAL_LABEL_SKUS[label]
