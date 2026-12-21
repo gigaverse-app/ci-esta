@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 RELEASE_VERSION_MODULE = (
@@ -31,19 +31,10 @@ RELEASE_VERSION_MODULE = (
 )
 
 
-def _load_release_version_helpers() -> tuple[
-    Callable[[object], str], Callable[[list[tuple[str, object]]], dict[str, object]]
-]:
-    """Reuse canonical PEP 503 normalization and strict JSON helpers from release_version.py."""
-    spec = importlib.util.spec_from_file_location("_ci_esta_release_version", RELEASE_VERSION_MODULE)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load release_version helper from {RELEASE_VERSION_MODULE}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.normalized_name, module._reject_duplicate_keys
-
-
-_normalize_package_name, _reject_duplicate_keys = _load_release_version_helpers()
+# Load the sibling action by exact path without importing from the caller's checkout.
+_release = runpy.run_path(str(RELEASE_VERSION_MODULE))
+_normalize_package_name = _release["normalized_name"]
+_reject_duplicate_keys = _release["_reject_duplicate_keys"]
 
 
 def _validate_python_version(python_version: str) -> str:
