@@ -1,0 +1,914 @@
+"""Comprehensive invariant, counterexample, stability, replay, and CLI tests for historical runner sizing."""
+
+from __future__ import annotations
+
+import json
+import random
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from ci_esta.ci_observability.models import CiObservabilityReportV1, RunnerSkuRateV1
+from ci_esta.ci_observability.sizing import (
+    BillingUnit,
+    DecisionConfidence,
+    EvidenceTier,
+    GuardCode,
+    GuardSeverity,
+    SizingAction,
+    SizingDecisionV1,
+    SizingPlanV1,
+    SizingPolicyV1,
+    WorkloadScope,
+    analyze_reports,
+    analyze_sizing,
+    charge_runner_spec,
+    deduplicate_samples,
+    resolve_runner_spec,
+)
+from tests.ci_observability.sizing_builders import (
+    GIB,
+    make_jog_observability_report,
+    make_sizing_cohort,
+    make_sizing_sample,
+    make_step_samples,
+)
+from tests.test_cli import run_without_selection
+
+BENCHMARKS_DIR = Path(__file__).resolve().parents[2] / "docs" / "benchmarks"
+
+
+def _saved_benchmark_reports() -> list[CiObservabilityReportV1]:
+    reports: list[CiObservabilityReportV1] = []
+    for path in sorted(BENCHMARKS_DIR.rglob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("schema_version") == "ci-observability/v1":
+            reports.append(CiObservabilityReportV1.model_validate(data))
+    return reports
+
+
+class TestRealBenchmarkReplay:
+    """Replay saved public CiObservabilityReportV1 reports from docs/benchmarks/."""
+
+    def test_saved_public_reports_replay_conservatively_with_zero_unsafe_downsizing(self) -> None:
+        """INVARIANT I1: Saved reports lacking CPU/memory telemetry never trigger automatic downsizing."""
+        reports = _saved_benchmark_reports()
+        assert len(reports) >= 15
+
+        plan = analyze_reports(reports)
+        assert plan.summary.jobs_evaluated > 0
+        assert plan.summary.deduplicated_samples <= plan.summary.input_samples
+        assert plan.summary.proven_opportunities == 0
+        assert plan.summary.proven_window_savings_usd == Decimal("0")
+        assert all(d.action != SizingAction.DOWNSIZE for d in plan.decisions)
+        assert all(d.evidence_tier == EvidenceTier.INSUFFICIENT for d in plan.decisions)
+        assert all(d.action == SizingAction.HOLD for d in plan.decisions)
+        # Verify retries were faithfully observed on the multi-attempt fixture (obligation-warm-before.json).
+        assert any(d.current.retried_runs > 0 for d in plan.decisions)
+        # Verify critical-path signals were extracted where present.
+        assert any(d.current.critical_path_samples > 0 for d in plan.decisions)
+
+    def test_replay_is_permutation_and_duplicate_invariant(self) -> None:
+        """INVARIANT: Report order and duplicated report files produce identical SizingPlanV1 JSON."""
+        reports = _saved_benchmark_reports()
+        baseline = analyze_reports(reports)
+        reversed_plan = analyze_reports(list(reversed(reports)))
+        duplicated_plan = analyze_reports([*reports, *reports[:5]])
+
+        assert baseline.model_dump_json() == reversed_plan.model_dump_json()
+        assert baseline.summary.deduplicated_samples == duplicated_plan.summary.deduplicated_samples
+        assert [d.model_dump(mode="json") for d in baseline.decisions] == [
+            d.model_dump(mode="json") for d in duplicated_plan.decisions
+        ]
+        assert duplicated_plan.summary.input_samples > baseline.summary.input_samples
+
+
+class TestEndToEndReportPipelineAndCli:
+    """Exercise CiObservabilityReportV1 -> extraction -> sizing engine -> offline CLI."""
+
+    def test_jog_reports_extract_authoritative_telemetry_and_produce_vetted_candidate(self) -> None:
+        reports = [
+            make_jog_observability_report(
+                run_id=2000 + i,
+                job_id=9000 + i,
+                job_name="pytest-unit",
+                size="jog-8vcpu",
+                wall_seconds=180.0,
+                avg_cores=1.5,
+                peak_cores=2.2,
+                memory_anon_peak_bytes=4 * GIB,
+                offset_hours=i,
+                on_critical_path=False,
+                peer_job_wall_seconds=300.0,
+                include_shard_pool=True,
+                selected_work=(500, 500),
+            )
+            for i in range(6)
+        ]
+        plan = analyze_reports(reports)
+        decision = next(d for d in plan.decisions if d.job_name == "pytest-unit")
+        assert decision.action == SizingAction.DOWNSIZE
+        assert decision.evidence_tier == EvidenceTier.CANDIDATE
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label == "jog-4vcpu"
+        assert decision.current.authoritative_cost_attempts == 6
+        assert decision.current.workload_scope == WorkloadScope.FULL
+        assert decision.current.critical_path_samples == 6
+        assert decision.current.occupancy_samples == 6
+        assert decision.recommended.conservative_savings_per_pass_usd is not None
+        assert decision.recommended.conservative_savings_per_pass_usd > 0
+        # Candidate savings stay strictly separated from proven savings.
+        assert plan.summary.proven_opportunities == 0
+        assert plan.summary.proven_window_savings_usd == Decimal("0")
+        assert plan.summary.candidate_opportunities >= 1
+        assert plan.summary.candidate_conservative_window_savings_usd > 0
+
+    def test_cli_sizing_outputs_valid_json_and_works_on_base_install(self, tmp_path: Path) -> None:
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir()
+        for i in range(5):
+            report = make_jog_observability_report(
+                run_id=3000 + i,
+                job_id=7000 + i,
+                job_name="lint-check",
+                size="jog-8vcpu",
+                wall_seconds=120.0,
+                avg_cores=0.9,
+                peak_cores=1.5,
+                memory_anon_peak_bytes=2 * GIB,
+                offset_hours=i,
+            )
+            (report_dir / f"run-{i}.json").write_text(report.model_dump_json(), encoding="utf-8")
+
+        out_path = tmp_path / "plan.json"
+        result = subprocess.run(
+            [sys.executable, "-m", "ci_esta.cli", "sizing", str(report_dir), "--output", str(out_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        parsed = SizingPlanV1.model_validate_json(out_path.read_text(encoding="utf-8"))
+        lint_decision = next(d for d in parsed.decisions if d.job_name == "lint-check")
+        assert lint_decision.action == SizingAction.DOWNSIZE
+        assert lint_decision.recommended is not None
+        assert lint_decision.recommended.target.runner_label == "jog"
+
+        # Verify base install (without pytest-selective) runs ci-esta sizing cleanly.
+        base_result = run_without_selection("ci_esta.cli", "sizing", str(report_dir))
+        assert base_result.returncode == 0, base_result.stderr
+        assert SizingPlanV1.model_validate_json(base_result.stdout).summary == parsed.summary
+
+
+class TestProvenVsCandidateDistinction:
+    """Verify strict epistemic separation between proven A/B savings and modelled candidates."""
+
+    def test_comparative_history_on_both_runners_produces_proven_savings(self) -> None:
+        """INVARIANT I2 & I3: Comparable runs on both runners yield PROVEN and populate proven_window_savings_usd."""
+        # Earlier runs on jog-4vcpu (cheaper, fast, clean) + newer runs on jog-8vcpu (current baseline).
+        alt_4 = make_sizing_cohort(
+            6,
+            start_run_id=100,
+            start_job_id=1000,
+            start_hour=0,
+            job_name="api-tests",
+            runner_label="jog-4vcpu",
+            wall_seconds=126.0,
+            avg_cores=2.0,
+            peak_cores=3.1,
+            memory_anon_peak_bytes=5 * GIB,
+        )
+        cur_8 = make_sizing_cohort(
+            6,
+            start_run_id=200,
+            start_job_id=2000,
+            start_hour=10,
+            job_name="api-tests",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=2.1,
+            peak_cores=3.2,
+            memory_anon_peak_bytes=5 * GIB,
+        )
+        plan = analyze_sizing([*alt_4, *cur_8])
+        assert len(plan.opportunities) == 1
+        decision = plan.opportunities[0]
+        assert decision.action == SizingAction.DOWNSIZE
+        assert decision.evidence_tier == EvidenceTier.PROVEN
+        assert decision.confidence == DecisionConfidence.HIGH
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label == "jog-4vcpu"
+        assert decision.recommended.comparative_samples == 6
+        assert plan.summary.proven_opportunities == 1
+        assert plan.summary.candidate_opportunities == 0
+        assert plan.summary.proven_window_savings_usd > 0
+        assert plan.summary.candidate_expected_window_savings_usd == Decimal("0")
+        assert plan.summary.candidate_conservative_window_savings_usd == Decimal("0")
+
+    def test_sparse_comparative_target_cannot_claim_proven(self) -> None:
+        """Only 2 observed runs on target runner cannot upgrade a modelled candidate to PROVEN."""
+        alt_4 = make_sizing_cohort(
+            2,
+            start_run_id=100,
+            start_job_id=1000,
+            start_hour=0,
+            job_name="api-tests",
+            runner_label="jog-4vcpu",
+            wall_seconds=125.0,
+            avg_cores=1.5,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        cur_8 = make_sizing_cohort(
+            6,
+            start_run_id=200,
+            start_job_id=2000,
+            start_hour=10,
+            job_name="api-tests",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.5,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        plan = analyze_sizing([*alt_4, *cur_8])
+        decision = plan.opportunities[0]
+        assert decision.evidence_tier == EvidenceTier.CANDIDATE
+        assert plan.summary.proven_opportunities == 0
+        assert plan.summary.proven_window_savings_usd == Decimal("0")
+        target_eval = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+        assert any(g.code == GuardCode.TARGET_OBSERVATIONS_SPARSE for g in target_eval.guards)
+
+    def test_comparative_target_with_failure_regression_is_blocked(self) -> None:
+        alt_4_pass = make_sizing_cohort(
+            5,
+            start_run_id=100,
+            start_job_id=1000,
+            start_hour=0,
+            job_name="flaky-on-small",
+            runner_label="jog-4vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.5,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        alt_4_fail = make_sizing_cohort(
+            3,
+            start_run_id=150,
+            start_job_id=1500,
+            start_hour=5,
+            job_name="flaky-on-small",
+            runner_label="jog-4vcpu",
+            wall_seconds=120.0,
+            conclusion="failure",
+            avg_cores=1.5,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        cur_8 = make_sizing_cohort(
+            6,
+            start_run_id=200,
+            start_job_id=2000,
+            start_hour=10,
+            job_name="flaky-on-small",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.5,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        plan = analyze_sizing([*alt_4_pass, *alt_4_fail, *cur_8])
+        decision = plan.decisions[0]
+        eval_4 = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+        assert not eval_4.eligible
+        assert any(g.code == GuardCode.FAILURE_RATE_REGRESSION for g in eval_4.guards)
+
+    def test_comparative_queue_regression_on_critical_path_blocks_proven_switch(self) -> None:
+        alt_4 = make_sizing_cohort(
+            6,
+            start_run_id=100,
+            start_job_id=1000,
+            start_hour=0,
+            job_name="merge-blocker",
+            runner_label="jog-4vcpu",
+            wall_seconds=120.0,
+            queue_seconds=95.0,
+            avg_cores=1.5,
+            peak_cores=2.2,
+            memory_anon_peak_bytes=4 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+        )
+        cur_8 = make_sizing_cohort(
+            6,
+            start_run_id=200,
+            start_job_id=2000,
+            start_hour=10,
+            job_name="merge-blocker",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            queue_seconds=3.0,
+            avg_cores=1.5,
+            peak_cores=2.2,
+            memory_anon_peak_bytes=4 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+        )
+        plan = analyze_sizing([*alt_4, *cur_8])
+        decision = plan.decisions[0]
+        eval_4 = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+        assert not eval_4.eligible
+        assert any(g.code == GuardCode.QUEUE_REGRESSION for g in eval_4.guards)
+
+
+class TestSizingGuardsAndCounterexamples:
+    """Explicit counterexamples covering every required guard."""
+
+    @pytest.mark.parametrize(
+        ("label", "overrides", "expected_guard"),
+        [
+            ("sparse_3_runs", {"count": 3}, GuardCode.SPARSE_SAMPLES),
+            ("low_cpu_coverage", {"cpu_coverage": 0.30}, GuardCode.LOW_CPU_COVERAGE),
+            ("missing_cpu", {"cpu_coverage": None, "avg_cores": None, "peak_cores": None}, GuardCode.MISSING_CPU_TELEMETRY),
+            ("missing_peak_cpu", {"peak_cores": None}, GuardCode.MISSING_PEAK_CPU),
+            ("missing_memory", {"memory_anon_peak_bytes": None, "memory_peak_bytes": None}, GuardCode.MISSING_MEMORY_TELEMETRY),
+            (
+                "occupancy_without_cpu",
+                {"cpu_coverage": None, "avg_cores": None, "peak_cores": None, "slot_occupancy": 0.25, "configured_shards": 4},
+                GuardCode.OCCUPANCY_NOT_CPU,
+            ),
+            ("selective_only", {"workload_scope": WorkloadScope.SELECTED}, GuardCode.SELECTIVE_ONLY_COHORT),
+        ],
+    )
+    def test_weak_or_incomplete_evidence_blocks_downsizing(
+        self,
+        label: str,
+        overrides: dict[str, object],
+        expected_guard: GuardCode,
+    ) -> None:
+        count = int(overrides.pop("count", 6))  # type: ignore[arg-type]
+        samples = make_sizing_cohort(count, job_name=label, runner_label="jog-8vcpu", **overrides)
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.HOLD
+        assert decision.evidence_tier == EvidenceTier.INSUFFICIENT
+        assert any(g.code == expected_guard and g.severity == GuardSeverity.BLOCKER for g in decision.guards)
+
+    def test_high_slot_occupancy_with_low_measured_cpu_remains_eligible_candidate(self) -> None:
+        """I/O-bound shards can show 92% slot occupancy while using only 1.2 CPU cores."""
+        samples = make_sizing_cohort(
+            6,
+            job_name="io-shards",
+            runner_label="jog-8vcpu",
+            wall_seconds=180.0,
+            avg_cores=1.1,
+            peak_cores=1.8,
+            memory_anon_peak_bytes=4 * GIB,
+            slot_occupancy=0.92,
+            configured_shards=4,
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.DOWNSIZE
+        assert decision.evidence_tier == EvidenceTier.CANDIDATE
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label in {"jog", "jog-4vcpu"}
+
+    def test_low_average_cpu_hiding_high_burst_peak_guards_downsizing(self) -> None:
+        """60s job averaging 1.8 cores with a 7.5-core burst slows down sharply on 2 cores."""
+        samples = make_sizing_cohort(
+            6,
+            job_name="bursty-build",
+            runner_label="jog-8vcpu",
+            wall_seconds=60.0,
+            avg_cores=1.8,
+            peak_cores=7.5,
+            memory_anon_peak_bytes=3 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        eval_2 = next(c for c in decision.candidates if c.target.runner_label == "jog")
+        assert not eval_2.eligible
+        assert eval_2.worst_case_wall_delta_seconds is not None and eval_2.worst_case_wall_delta_seconds > 30.0
+        assert any(g.code == GuardCode.CRITICAL_PATH_REGRESSION for g in eval_2.guards)
+
+    def test_brief_setup_cpu_peak_is_isolated_while_setup_dominated_job_is_blocked(self) -> None:
+        brief_setup = make_step_samples(setup_seconds=6.0, setup_cores=7.0, work_seconds=194.0, work_cores=1.4)
+        long_job = make_sizing_cohort(
+            6,
+            start_run_id=100,
+            start_job_id=1000,
+            job_name="long-with-brief-setup",
+            runner_label="jog-8vcpu",
+            wall_seconds=200.0,
+            avg_cores=1.57,
+            peak_cores=7.2,
+            memory_anon_peak_bytes=4 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+            steps=brief_setup,
+        )
+        heavy_setup = make_step_samples(setup_seconds=30.0, setup_cores=6.8, work_seconds=10.0, work_cores=1.0)
+        short_setup_job = make_sizing_cohort(
+            6,
+            start_run_id=200,
+            start_job_id=2000,
+            job_name="setup-dominated-short",
+            runner_label="jog-8vcpu",
+            wall_seconds=40.0,
+            avg_cores=5.35,
+            peak_cores=7.0,
+            memory_anon_peak_bytes=4 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+            steps=heavy_setup,
+        )
+        plan = analyze_sizing([*long_job, *short_setup_job])
+        by_name = {d.job_name: d for d in plan.decisions}
+
+        d_long = by_name["long-with-brief-setup"]
+        assert d_long.current.setup_peak_isolated is True
+        assert d_long.action == SizingAction.DOWNSIZE
+        assert d_long.recommended is not None
+        assert d_long.recommended.target.runner_label == "jog-4vcpu"
+        assert any(g.code == GuardCode.SETUP_PEAK_ISOLATED for g in d_long.guards)
+
+        d_short = by_name["setup-dominated-short"]
+        assert d_short.action == SizingAction.KEEP
+        eval_2 = next(c for c in d_short.candidates if c.target.runner_label == "jog")
+        assert not eval_2.eligible
+        assert any(g.code == GuardCode.SETUP_DOMINATED for g in eval_2.guards)
+
+    def test_transient_setup_memory_spike_still_blocks_downsizing(self) -> None:
+        """Memory peaks are NEVER discounted as brief setup — a 14.5 GiB spike OOMs a 16 GiB runner."""
+        steps = make_step_samples(
+            setup_seconds=8.0,
+            setup_cores=2.0,
+            work_seconds=192.0,
+            work_cores=1.2,
+            setup_memory_bytes=int(14.5 * GIB),
+            work_memory_bytes=3 * GIB,
+        )
+        samples = make_sizing_cohort(
+            6,
+            job_name="link-ram-spike",
+            runner_label="jog-8vcpu",
+            wall_seconds=200.0,
+            avg_cores=1.2,
+            peak_cores=2.1,
+            memory_anon_peak_bytes=int(14.5 * GIB),
+            steps=steps,
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.KEEP
+        for label in ("jog", "jog-4vcpu"):
+            ev = next(c for c in decision.candidates if c.target.runner_label == label)
+            assert not ev.eligible
+            assert any(g.code == GuardCode.MEMORY_HEADROOM_INSUFFICIENT for g in ev.guards)
+
+    def test_oom_kill_on_failed_attempt_blocks_downsize_and_prioritizes_upsize(self) -> None:
+        passes = make_sizing_cohort(
+            5,
+            start_run_id=100,
+            start_job_id=1000,
+            job_name="oom-prone-job",
+            runner_label="jog-4vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.2,
+            peak_cores=1.8,
+            memory_anon_peak_bytes=13 * GIB,
+        )
+        oom_attempt = make_sizing_sample(
+            run_id=105,
+            job_id=1005,
+            job_name="oom-prone-job",
+            runner_label="jog-4vcpu",
+            wall_seconds=70.0,
+            conclusion="failure",
+            avg_cores=1.5,
+            peak_cores=2.0,
+            memory_anon_peak_bytes=16 * GIB,
+            memory_kills=1,
+            offset_hours=6,
+        )
+        cheap_savings = make_sizing_cohort(
+            8,
+            start_run_id=200,
+            start_job_id=2000,
+            job_name="easy-downsize",
+            runner_label="jog-16vcpu",
+            wall_seconds=300.0,
+            avg_cores=1.0,
+            peak_cores=1.5,
+            memory_anon_peak_bytes=2 * GIB,
+        )
+        plan = analyze_sizing([*passes, oom_attempt, *cheap_savings])
+        assert len(plan.opportunities) == 2
+        assert plan.opportunities[0].job_name == "oom-prone-job"
+        assert plan.opportunities[0].rank == 1
+        assert plan.opportunities[0].action == SizingAction.UPSIZE
+        assert plan.opportunities[0].recommended is not None
+        assert plan.opportunities[0].recommended.target.runner_label == "jog-8vcpu"
+        assert plan.summary.oom_upsize_opportunities == 1
+        assert plan.opportunities[1].job_name == "easy-downsize"
+        assert plan.opportunities[1].rank == 2
+
+    def test_minute_rounding_price_break_eliminates_github_downsize_savings(self) -> None:
+        """54s on linux_4_core ($0.012/min = 1m = $0.012) slowing to 66s on linux_2_core ($0.006/min = 2m = $0.012)."""
+        rates = [
+            RunnerSkuRateV1(sku="linux_4_core", runner_label="4vcpu-runner", allocated_cores=4),
+            RunnerSkuRateV1(sku="linux_2_core_advanced", runner_label="2vcpu-runner", allocated_cores=2),
+        ]
+        samples = make_sizing_cohort(
+            6,
+            job_name="near-minute-boundary",
+            runner_label="4vcpu-runner",
+            runner_name="GitHub Actions 1",
+            wall_seconds=54.0,
+            avg_cores=1.5,
+            peak_cores=3.5,
+            memory_anon_peak_bytes=3 * GIB,
+            slack_seconds=120.0,
+            rates=rates,
+            pricing_plugins=(),
+        )
+        plan = analyze_sizing(samples, rates=rates, pricing_plugins=())
+        decision = plan.decisions[0]
+        eval_2 = next(c for c in decision.candidates if c.target.runner_label == "2vcpu-runner")
+        assert eval_2.rounding_cliff_share == 1.0
+        assert not eval_2.eligible
+        assert any(g.code == GuardCode.MINUTE_ROUNDING_CLIFF for g in eval_2.guards)
+        assert any(g.code == GuardCode.PRICE_BREAK_ELIMINATES_SAVINGS for g in eval_2.guards)
+
+    def test_sublinear_jog_per_core_pricing_break_rejects_cost_increasing_downsize(self) -> None:
+        """jog-8vcpu ($0.0044/min) vs jog-4vcpu ($0.0024/min) has a 1.833x break-even multiplier."""
+        # 100s at 7.5 avg/peak cores on 8vcpu -> on 4vcpu takes 187.5s (1.875x > 1.833x), costing MORE!
+        policy = SizingPolicyV1(
+            max_critical_path_regression_seconds=200.0,
+            max_critical_path_regression_ratio=2.0,
+            max_wall_regression_ratio=2.0,
+        )
+        samples = make_sizing_cohort(
+            6,
+            job_name="heavy-cpu-job",
+            runner_label="jog-8vcpu",
+            wall_seconds=100.0,
+            avg_cores=7.5,
+            peak_cores=7.5,
+            memory_anon_peak_bytes=4 * GIB,
+            slack_seconds=300.0,
+        )
+        plan = analyze_sizing(samples, policy=policy)
+        decision = plan.decisions[0]
+        eval_4 = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+        assert eval_4.break_even_slowdown_multiplier == pytest.approx(1.833, abs=0.002)
+        assert eval_4.conservative_savings_per_pass_usd is not None and eval_4.conservative_savings_per_pass_usd < 0
+        assert not eval_4.eligible
+        assert any(g.code == GuardCode.PRICE_BREAK_ELIMINATES_SAVINGS for g in eval_4.guards)
+
+    def test_public_free_github_runner_never_claims_dollar_savings(self) -> None:
+        samples = make_sizing_cohort(
+            6,
+            job_name="public-oss-job",
+            runner_label="ubuntu-latest",
+            runner_name="GitHub Actions 2",
+            repository_private=False,
+            wall_seconds=90.0,
+            avg_cores=0.5,
+            peak_cores=0.8,
+            memory_anon_peak_bytes=1 * GIB,
+            pricing_plugins=(),
+        )
+        plan = analyze_sizing(samples, pricing_plugins=())
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.KEEP
+        assert decision.current.total_observed_cost_usd == Decimal("0")
+        slim = next(c for c in decision.candidates if c.target.runner_label == "ubuntu-slim")
+        assert not slim.eligible
+        assert any(g.code == GuardCode.ZERO_COST_BASELINE for g in slim.guards)
+
+    def test_critical_path_vs_off_path_slack_and_unknown_critical_path(self) -> None:
+        """Identical +18s slowdown is blocked on critical path & unknown-CP, but allowed with 120s slack."""
+        common = dict(
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=2.5,
+            peak_cores=6.0,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        on_cp = make_sizing_cohort(6, start_run_id=100, start_job_id=1000, job_name="on-cp", on_execution_path=True, slack_seconds=0.0, **common)
+        off_cp = make_sizing_cohort(6, start_run_id=200, start_job_id=2000, job_name="off-cp", on_execution_path=False, slack_seconds=120.0, **common)
+        unknown_cp = make_sizing_cohort(6, start_run_id=300, start_job_id=3000, job_name="unknown-cp", critical_path_complete=False, **common)
+
+        plan = analyze_sizing([*on_cp, *off_cp, *unknown_cp])
+        by_name = {d.job_name: d for d in plan.decisions}
+
+        eval_on = next(c for c in by_name["on-cp"].candidates if c.target.runner_label == "jog-4vcpu")
+        eval_off = next(c for c in by_name["off-cp"].candidates if c.target.runner_label == "jog-4vcpu")
+        eval_unk = next(c for c in by_name["unknown-cp"].candidates if c.target.runner_label == "jog-4vcpu")
+
+        assert not eval_on.eligible and any(g.code == GuardCode.CRITICAL_PATH_REGRESSION for g in eval_on.guards)
+        assert not eval_unk.eligible and any(g.code == GuardCode.CRITICAL_PATH_UNKNOWN for g in eval_unk.guards)
+        assert eval_off.eligible
+        assert eval_off.projected_critical_path_delta_seconds == 0.0
+        assert by_name["off-cp"].action == SizingAction.DOWNSIZE
+
+    def test_high_retry_rate_blocks_downsizing_and_includes_retry_burn_in_cost(self) -> None:
+        samples = make_sizing_cohort(
+            6,
+            start_run_id=100,
+            start_job_id=1000,
+            job_name="retry-heavy",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.0,
+            peak_cores=1.5,
+            memory_anon_peak_bytes=2 * GIB,
+        )
+        # Add failed attempt #1 for two of the six runs -> 33% retry rate.
+        retries = [
+            make_sizing_sample(
+                run_id=100 + i,
+                job_id=9000 + i,
+                run_attempt=2,
+                job_name="retry-heavy",
+                runner_label="jog-8vcpu",
+                wall_seconds=120.0,
+                conclusion="failure",
+                avg_cores=1.0,
+                peak_cores=1.5,
+                memory_anon_peak_bytes=2 * GIB,
+                offset_hours=i,
+            )
+            for i in range(2)
+        ]
+        plan = analyze_sizing([*samples, *retries])
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.KEEP
+        assert decision.current.retried_runs == 2
+        assert decision.current.effective_cost_per_pass_usd is not None
+        assert decision.current.median_pass_cost_usd is not None
+        assert decision.current.effective_cost_per_pass_usd > decision.current.median_pass_cost_usd
+        eval_4 = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+        assert any(g.code == GuardCode.UNSTABLE_JOB_RETRIES for g in eval_4.guards)
+
+    def test_queue_dominant_job_does_not_recommend_cpu_upsize(self) -> None:
+        samples = make_sizing_cohort(
+            6,
+            job_name="queue-bound",
+            runner_label="jog-4vcpu",
+            wall_seconds=25.0,
+            queue_seconds=120.0,
+            avg_cores=3.5,
+            peak_cores=3.8,
+            memory_anon_peak_bytes=4 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action != SizingAction.UPSIZE
+        eval_8 = next(c for c in decision.candidates if c.target.runner_label == "jog-8vcpu")
+        assert any(g.code == GuardCode.QUEUE_TIME_DOMINANT for g in eval_8.guards)
+
+    def test_mixed_selective_and_full_runs_do_not_downsize_from_selective_runs(self) -> None:
+        selective = make_sizing_cohort(
+            8,
+            start_run_id=100,
+            start_job_id=1000,
+            job_name="selective-pytest",
+            runner_label="jog-8vcpu",
+            wall_seconds=20.0,
+            avg_cores=1.0,
+            peak_cores=1.5,
+            memory_anon_peak_bytes=2 * GIB,
+            workload_scope=WorkloadScope.SELECTED,
+        )
+        full = make_sizing_cohort(
+            2,
+            start_run_id=200,
+            start_job_id=2000,
+            job_name="selective-pytest",
+            runner_label="jog-8vcpu",
+            wall_seconds=240.0,
+            avg_cores=6.2,
+            peak_cores=7.4,
+            memory_anon_peak_bytes=20 * GIB,
+            workload_scope=WorkloadScope.FULL,
+        )
+        plan = analyze_sizing([*selective, *full])
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.HOLD
+        assert decision.current.workload_scope == WorkloadScope.FULL
+        assert decision.current.completed_passes == 2
+        codes = {g.code for g in decision.guards}
+        assert GuardCode.MIXED_WORKLOAD_SCOPE in codes
+        assert GuardCode.SPARSE_SAMPLES in codes
+
+    def test_cpu_saturated_critical_path_job_recommends_upsize_and_respects_jog_max_opt_in(self) -> None:
+        samples = make_sizing_cohort(
+            6,
+            job_name="heavy-compile",
+            runner_label="jog-4vcpu",
+            wall_seconds=240.0,
+            avg_cores=3.7,
+            peak_cores=3.95,
+            memory_anon_peak_bytes=6 * GIB,
+            on_execution_path=True,
+            slack_seconds=0.0,
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.UPSIZE
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label == "jog-8vcpu"
+        assert all(not c.target.is_premium_tier for c in decision.candidates)
+
+        plan_with_max = analyze_sizing(samples, policy=SizingPolicyV1(allow_jog_max=True))
+        assert any(c.target.runner_label == "jog-max-8vcpu" for c in plan_with_max.decisions[0].candidates)
+
+    def test_oom_with_zero_passing_runs_still_recommends_upsize(self) -> None:
+        """Deterministic OOM failures should trigger upsize immediately without waiting for 5 passes."""
+        samples = [
+            make_sizing_sample(
+                run_id=400 + i,
+                job_id=4000 + i,
+                job_name="always-ooms",
+                runner_label="jog-4vcpu",
+                wall_seconds=55.0,
+                conclusion="failure",
+                avg_cores=1.5,
+                peak_cores=2.0,
+                memory_anon_peak_bytes=16 * GIB,
+                memory_kills=1,
+                offset_hours=i,
+            )
+            for i in range(2)
+        ]
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.UPSIZE
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label == "jog-8vcpu"
+        assert plan.summary.oom_upsize_opportunities == 1
+
+    def test_high_memory_pressure_without_oom_recommends_upsize(self) -> None:
+        samples = make_sizing_cohort(
+            6,
+            job_name="near-oom-ceiling",
+            runner_label="jog-4vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.4,
+            peak_cores=2.0,
+            memory_anon_peak_bytes=int(14.5 * GIB),
+        )
+        plan = analyze_sizing(samples)
+        decision = plan.decisions[0]
+        assert decision.action == SizingAction.UPSIZE
+        assert decision.recommended is not None
+        assert decision.recommended.target.runner_label == "jog-8vcpu"
+        assert any(g.code == GuardCode.MEMORY_PRESSURE_HIGH for g in decision.guards)
+
+    def test_comparative_proof_succeeds_without_cpu_counters_while_single_runner_holds(self) -> None:
+        """Observed A/B runs on both runners prove savings directly; single-runner without CPU must hold."""
+        alt_4 = make_sizing_cohort(
+            5,
+            start_run_id=500,
+            start_job_id=5000,
+            start_hour=0,
+            job_name="ab-no-cpu",
+            runner_label="jog-4vcpu",
+            wall_seconds=125.0,
+            cpu_coverage=None,
+            avg_cores=None,
+            peak_cores=None,
+            memory_anon_peak_bytes=None,
+        )
+        cur_8 = make_sizing_cohort(
+            5,
+            start_run_id=600,
+            start_job_id=6000,
+            start_hour=10,
+            job_name="ab-no-cpu",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            cpu_coverage=None,
+            avg_cores=None,
+            peak_cores=None,
+            memory_anon_peak_bytes=None,
+        )
+        single_only = analyze_sizing(cur_8)
+        assert single_only.decisions[0].action == SizingAction.HOLD
+        assert single_only.decisions[0].evidence_tier == EvidenceTier.INSUFFICIENT
+
+        both = analyze_sizing([*alt_4, *cur_8])
+        assert both.decisions[0].action == SizingAction.DOWNSIZE
+        assert both.decisions[0].evidence_tier == EvidenceTier.PROVEN
+        assert both.decisions[0].recommended is not None
+        assert both.decisions[0].recommended.target.runner_label == "jog-4vcpu"
+
+
+class TestStabilityRankingAndContractInvariants:
+    """Verify ranking order, outlier stability, deduplication, and Pydantic model invariants."""
+
+    def test_single_slow_outlier_does_not_destabilize_decision(self) -> None:
+        normal = make_sizing_cohort(
+            9,
+            start_run_id=100,
+            start_job_id=1000,
+            job_name="stable-job",
+            runner_label="jog-8vcpu",
+            wall_seconds=120.0,
+            avg_cores=1.4,
+            peak_cores=2.0,
+            memory_anon_peak_bytes=4 * GIB,
+        )
+        outlier = make_sizing_sample(
+            run_id=199,
+            job_id=1999,
+            job_name="stable-job",
+            runner_label="jog-8vcpu",
+            wall_seconds=180.0,
+            avg_cores=1.8,
+            peak_cores=2.5,
+            memory_anon_peak_bytes=4 * GIB,
+            offset_hours=20,
+        )
+        base_plan = analyze_sizing(normal)
+        outlier_plan = analyze_sizing([*normal, outlier])
+        assert base_plan.decisions[0].action == outlier_plan.decisions[0].action == SizingAction.DOWNSIZE
+        assert base_plan.decisions[0].recommended is not None and outlier_plan.decisions[0].recommended is not None
+        assert base_plan.decisions[0].recommended.target.runner_label == outlier_plan.decisions[0].recommended.target.runner_label
+
+    def test_ranking_orders_oom_then_proven_then_candidate_by_savings_and_is_order_invariant(self) -> None:
+        oom_job = [
+            *make_sizing_cohort(5, start_run_id=10, start_job_id=100, job_name="job-oom", runner_label="jog-4vcpu", memory_anon_peak_bytes=12 * GIB),
+            make_sizing_sample(run_id=16, job_id=106, job_name="job-oom", runner_label="jog-4vcpu", conclusion="failure", memory_anon_peak_bytes=15 * GIB, memory_kills=1, offset_hours=6),
+        ]
+        proven_job = [
+            *make_sizing_cohort(6, start_run_id=20, start_job_id=200, start_hour=0, job_name="job-proven", runner_label="jog-4vcpu", wall_seconds=125.0, avg_cores=1.8, peak_cores=2.5, memory_anon_peak_bytes=4 * GIB),
+            *make_sizing_cohort(6, start_run_id=30, start_job_id=300, start_hour=10, job_name="job-proven", runner_label="jog-8vcpu", wall_seconds=120.0, avg_cores=1.8, peak_cores=2.5, memory_anon_peak_bytes=4 * GIB),
+        ]
+        big_cand = make_sizing_cohort(10, start_run_id=40, start_job_id=400, job_name="job-cand-big", runner_label="jog-16vcpu", wall_seconds=300.0, avg_cores=1.2, peak_cores=1.8, memory_anon_peak_bytes=3 * GIB)
+        small_cand = make_sizing_cohort(6, start_run_id=60, start_job_id=600, job_name="job-cand-small", runner_label="jog-8vcpu", wall_seconds=90.0, avg_cores=1.0, peak_cores=1.5, memory_anon_peak_bytes=2 * GIB)
+
+        all_samples = [*small_cand, *big_cand, *proven_job, *oom_job]
+        plan_a = analyze_sizing(all_samples)
+        shuffled = list(all_samples)
+        random.Random(42).shuffle(shuffled)
+        plan_b = analyze_sizing(shuffled)
+
+        assert plan_a.model_dump_json() == plan_b.model_dump_json()
+        assert [d.job_name for d in plan_a.opportunities] == ["job-oom", "job-proven", "job-cand-big", "job-cand-small"]
+        assert [d.rank for d in plan_a.opportunities] == [1, 2, 3, 4]
+
+    def test_deduplication_prefers_more_complete_terminal_observation(self) -> None:
+        in_progress = make_sizing_sample(run_id=50, job_id=500, status="in_progress", conclusion=None, wall_seconds=30.0, cpu_coverage=None, avg_cores=None, peak_cores=None)
+        completed = make_sizing_sample(run_id=50, job_id=500, status="completed", conclusion="success", wall_seconds=120.0, cpu_coverage=0.98, avg_cores=1.5, peak_cores=2.2)
+        assert deduplicate_samples([in_progress, completed]) == [completed]
+        assert deduplicate_samples([completed, in_progress]) == [completed]
+
+    def test_model_enforces_epistemic_invariants_directly(self) -> None:
+        sample = make_sizing_sample()
+        plan = analyze_sizing([sample])
+        cohort = plan.decisions[0].current
+        with pytest.raises(ValueError, match="insufficient evidence cannot recommend downsizing"):
+            SizingDecisionV1(
+                repository=sample.repository,
+                workflow_name=sample.workflow_name,
+                job_name=sample.job_name,
+                job_family=sample.job_family,
+                action=SizingAction.DOWNSIZE,
+                evidence_tier=EvidenceTier.INSUFFICIENT,
+                confidence=DecisionConfidence.LOW,
+                current=cohort,
+                recommended=None,
+            )
+        with pytest.raises(ValueError, match="requires a recommended candidate"):
+            SizingDecisionV1(
+                repository=sample.repository,
+                workflow_name=sample.workflow_name,
+                job_name=sample.job_name,
+                job_family=sample.job_family,
+                action=SizingAction.DOWNSIZE,
+                evidence_tier=EvidenceTier.CANDIDATE,
+                confidence=DecisionConfidence.HIGH,
+                current=cohort,
+                recommended=None,
+            )
+
+    def test_runner_spec_pricing_matches_jog_and_github_contracts(self) -> None:
+        jog_spec = resolve_runner_spec(["jog-8vcpu"], runner_name="jog-1")
+        assert jog_spec.billing_unit == BillingUnit.PER_SECOND
+        assert charge_runner_spec(jog_spec, 61.0) == Decimal("0.004474")
+        gh_spec = resolve_runner_spec(["ubuntu-latest"], repository_private=True, pricing_plugins=())
+        assert gh_spec.billing_unit == BillingUnit.PER_MINUTE
+        assert charge_runner_spec(gh_spec, 61.0) == Decimal("0.012")

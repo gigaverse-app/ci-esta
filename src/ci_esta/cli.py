@@ -86,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print the commands that rerun the pytest, Bun and Lake failures in a log")
     commands.add_parser("queue", add_help=False,
                         help="Measure how long a job waits for a runner, restores caches and works")
+    commands.add_parser("sizing", add_help=False,
+                        help="Analyze historical runner sizing, tradeoffs and ranked opportunities as JSON")
     for name, plugin in PLUGINS.items():
         if plugin.cli_help:
             commands.add_parser(name, add_help=False, help=plugin.cli_help)
@@ -105,6 +107,10 @@ def main(argv: list[str] | None = None) -> int:
 
         queue(argv[1:], lean=False)
         return 0
+    if argv[:1] == ["sizing"]:
+        from ci_esta.ci_observability.sizing.cli import main as sizing
+
+        return sizing(argv[1:])
     if argv and (plugin := PLUGINS.get(argv[0])) and plugin.cli_help:
         return plugin.cli(argv[1:])
     if argv[:1] == ["lanes"]:
