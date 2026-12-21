@@ -1,7 +1,7 @@
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 
-const VALID_PROFILES = new Set(['python', 'services']);
+const VALID_PROFILES = new Set(['python', 'python-module', 'simple', 'services']);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const BRANCH_RE = /^[^\s\x00-\x1f\x7f]+$/;
 const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
@@ -234,10 +234,10 @@ function runReleaseClassifier({ actionPath, pythonCommand, cwd, baseSha, mergeSh
     if (parsed?.version_only !== true) {
       return { error: `git diff did not match strict ${profile} release-only rules` };
     }
-    // INVARIANT: Emit the classifier-proven canonical version only for python profile; emit '' for services/false.
-    if (profile === 'python') {
+    // INVARIANT: Emit the classifier-proven canonical version only for a single-version release.
+    if (profile !== 'services') {
       if (typeof parsed.version !== 'string' || !SEMVER_RE.test(parsed.version)) {
-        return { error: 'python release classifier did not return a canonical version', warn: true };
+        return { error: 'release classifier did not return a canonical version', warn: true };
       }
       return { ok: true, version: parsed.version };
     }

@@ -26,7 +26,7 @@ RISK_SECURITY_LABEL = "risk:security"
 
 
 def _make_python_release_repo(
-    root: Path, *, default_branch: str = "main", extra_change: bool = False
+    root: Path, *, default_branch: str = "main", extra_change: bool = False, profile: str = "python"
 ) -> tuple[str, str, str]:
     subprocess.run(["git", "init", "-q", "-b", default_branch, str(root)], check=True)
     project = '[project]\nname = "example-pkg"\nversion = "1.44.1"\n'
@@ -35,11 +35,17 @@ def _make_python_release_repo(
     write(root, "uv.lock", lock)
     write(root, ".release-please-manifest.json", '{".": "1.44.1"}\n')
     write(root, "CHANGELOG.md", "# Changelog\n")
+    module = "src/example_pkg/__init__.py"
+    if profile == "python-module":
+        write(root, module, '__version__ = "1.44.1"\n')
     base = commit(root, "base")
 
     def mutate() -> None:
-        write(root, "pyproject.toml", project.replace("1.44.1", "1.45.0"))
-        write(root, "uv.lock", lock.replace("1.44.1", "1.45.0"))
+        if profile == "python-module":
+            write(root, module, '__version__ = "1.45.0"\n')
+        if profile != "simple":
+            write(root, "pyproject.toml", project.replace("1.44.1", "1.45.0"))
+            write(root, "uv.lock", lock.replace("1.44.1", "1.45.0"))
         write(root, ".release-please-manifest.json", '{".": "1.45.0"}\n')
         write(root, "CHANGELOG.md", "# Changelog\n## 1.45.0\n")
         if extra_change:
@@ -212,11 +218,11 @@ def _valid_fixture(
     return context, live
 
 
-@pytest.mark.parametrize("profile", ["python", "services"])
-def test_release_scope_action_verifies_valid_python_and_services_prs(tmp_path: Path, profile: str) -> None:
-    """INVARIANT: Valid first-attempt same-repo Release Please PRs emit release-only='true' and python version."""
-    if profile == "python":
-        base, pr_head, merge_sha = _make_python_release_repo(tmp_path)
+@pytest.mark.parametrize("profile", ["python", "services", "simple", "python-module"])
+def test_release_scope_action_verifies_each_release_profile(tmp_path: Path, profile: str) -> None:
+    """INVARIANT: Valid first-attempt same-repo Release Please PRs emit release-only='true' and the single version if available."""
+    if profile != "services":
+        base, pr_head, merge_sha = _make_python_release_repo(tmp_path, profile=profile)
     else:
         base, pr_head, merge_sha = _make_services_release_repo(tmp_path)
     context, live = _valid_fixture(base, pr_head, merge_sha)
@@ -229,7 +235,7 @@ def test_release_scope_action_verifies_valid_python_and_services_prs(tmp_path: P
         context=context,
         live=live,
     )
-    expected_version = RELEASE_VERSION if profile == "python" else ""
+    expected_version = RELEASE_VERSION if profile != "services" else ""
     assert outputs == {"release-only": "true", "version": expected_version}
 
 

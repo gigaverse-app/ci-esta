@@ -48,8 +48,9 @@ Each piece is matched to the shape of the shared work:
 | `pytest-failure-canary` | composite action | bounded whole-file retries from prior JUnit failures |
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
-| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python` or `services`) |
+| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `simple` or `services`) |
 | [`verify-release-lock`](verify-release-lock/README.md) | composite action | explicit Python + `uv` provisioning and offline `uv lock --locked --offline` verification without package caching or installs |
+| [`publish-pytest-evidence`](publish-pytest-evidence/README.md) | composite action | publish a run-bound status and distinguish release skips from reusable validation |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
 For stale-rerun safety, first PR attempts use a PR-number concurrency group and
@@ -397,7 +398,7 @@ no heavyweight installs or extra jobs.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # 'python' or 'services'
+    profile: python # or python-module, simple, services
     branch: release-please--branches--main
     # Optional newline-separated extra override labels/prefixes (trimmed, case-insensitive).
     # test:* labels always override regardless of these inputs.
@@ -414,7 +415,7 @@ the PR payload, event label, and live PR state), exact live `base`/`merge`/`head
 SHA agreement against the live default-branch tip and local 2-parent merge
 checkout, and a strict release-metadata diff (`actions/resolve-lane-evidence/release_version.py`).
 `steps.release.outputs.version` emits the verified canonical SemVer string from
-the shared classifier when `profile: python` and `release-only` is `'true'`, and
+the shared classifier for single-version profiles when `release-only` is `'true'`, and
 an empty string for `'false'` or `profile: services`.
 Callers still own base-branch CI proof, freshness checks, packaging/publication
 validation, and any non-label workflow override inputs.
