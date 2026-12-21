@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.48.0](https://github.com/gigaverse-app/ci-esta/compare/v1.47.0...v1.48.0) (2026-12-21)
+
+
+### Features
+
+* **actions:** add publish-pytest-evidence action and workflow helpers ([#377](https://github.com/gigaverse-app/ci-esta/issues/377)) ([d1968a6](https://github.com/gigaverse-app/ci-esta/commit/d1968a6950d65ebe8c4b7e6d5ff9e41f1e2ae272))
+* **actions:** add verify-release-base action for release-base validation proof ([#381](https://github.com/gigaverse-app/ci-esta/issues/381)) ([b6e2be6](https://github.com/gigaverse-app/ci-esta/commit/b6e2be60772ed861176301ec9c668dde079f2fa2))
+* **actions:** add verify-release-lock offline lock verification action ([#379](https://github.com/gigaverse-app/ci-esta/issues/379)) ([64749f2](https://github.com/gigaverse-app/ci-esta/commit/64749f266b2018468a82307e1061690a82b2e22b))
+* **policy:** guard release-scope wiring and skipped-ancestor implicit success ([#374](https://github.com/gigaverse-app/ci-esta/issues/374)) ([7d7c04f](https://github.com/gigaverse-app/ci-esta/commit/7d7c04fd9b2e5dca2268a183d878ba66dd8b83fa))
+* **release-scope:** add override label inputs and python version output ([#375](https://github.com/gigaverse-app/ci-esta/issues/375)) ([9740f5b](https://github.com/gigaverse-app/ci-esta/commit/9740f5bfe80a4c7a51675be135cdfe01aa39eee4))
+* **release-version:** add simple and python-module classifier profiles ([#378](https://github.com/gigaverse-app/ci-esta/issues/378)) ([83ee625](https://github.com/gigaverse-app/ci-esta/commit/83ee625adedbffa0b363318395e27b569e5a9071))
+* **validation-gate:** add native release-only waiver, summary, and output ([#376](https://github.com/gigaverse-app/ci-esta/issues/376)) ([344231d](https://github.com/gigaverse-app/ci-esta/commit/344231d36a5cdb1075e43a5eea6f3431c6e9de62))
+
 ## [1.47.0](https://github.com/gigaverse-app/ci-esta/compare/v1.46.0...v1.47.0) (2026-12-21)
 
 
