@@ -19,7 +19,7 @@ from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_
 from ci_esta.ci_observability.models import (
     ObservedJobV1,
 )
-from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence
+from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence, StepResourceEvidence
 from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_memory_bytes
 
 JOG_API_URL = "https://usejog.com/api"
@@ -71,6 +71,20 @@ class JogJobTelemetryV1(JobEvidence):
         if value not in JOG_RATES:
             raise ValueError("Unknown Jog size")
         return value
+
+    def step_resources(self) -> tuple[StepResourceEvidence, ...]:
+        return tuple(
+            StepResourceEvidence(
+                step_number=step.step_number,
+                step_name=step.step_name,
+                measured_seconds=step.measured_seconds,
+                avg_cores=step.avg_cores,
+                memory_peak_bytes=step.memory_peak_bytes,
+                io_stall_seconds=step.io_stall_seconds,
+            )
+            for step in self.steps
+            if step.measured_seconds > 0
+        )
 
 
 class JogJobAdviceV1(BaseModel):

@@ -486,8 +486,20 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                                  repository_private=private, evidence=samples,
                                  pricing_plugins=config.pricing_plugins,
                                  resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
-                                 read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024))
-        report = report.model_copy(update={"billing_jobs": allocated_jobs})
+                                 read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024),
+                                 run_id=report.provenance.run_id)
+        allocated_by_key = {
+            (job.job_id, job.run_attempt): job.cpu_allocation
+            for job in allocated_jobs
+            if job.cpu_allocation is not None and job.source_run_id is None
+        }
+        latest_with_cpu = [
+            job.model_copy(update={"cpu_allocation": alloc})
+            if (alloc := allocated_by_key.get((job.job_id, job.run_attempt))) is not None
+            else job
+            for job in report.latest_attempt_jobs
+        ]
+        report = report.model_copy(update={"billing_jobs": allocated_jobs, "latest_attempt_jobs": latest_with_cpu})
         reference_to_record = _own_reference(report, config, run_metadata, observed_at)
     except Exception as error:
         report = build_unavailable_report(

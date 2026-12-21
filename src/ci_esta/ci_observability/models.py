@@ -20,23 +20,18 @@ from pydantic import (
     model_validator,
 )
 
+from ci_esta.ci_observability.bottlenecks import CpuScope, CpuSource
 from ci_esta.ci_observability.critical_path import CriticalPathResult
 from ci_esta.ci_observability.impact import ImpactResult
 from ci_esta.ci_observability.work_selection import WorkSelectionV1
 from ci_esta.measurements import ExecutionMeasurement
-from ci_esta.timing import elapsed_seconds
+from ci_esta.timing import TimingStatus, elapsed_seconds
 
 
 class CollectionStatus(StrEnum):
     COMPLETE = "complete"
     PARTIAL = "partial"
     UNAVAILABLE = "unavailable"
-
-
-class TimingStatus(StrEnum):
-    COMPLETE = "complete"
-    ACCRUED = "accrued"
-    NOT_TIMED = "not_timed"
 
 
 class GateKind(StrEnum):
@@ -210,6 +205,25 @@ class ObservedStepV1(GitHubStepV1):
     wall_seconds: float | None
 
 
+class StepCpuAllocation(BaseModel):
+    """Measured CPU usage scoped to one observed step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    step_number: int = Field(ge=1)
+    step_name: str | None = None
+    covered_seconds: float = Field(default=0.0, ge=0)
+    used_core_seconds: float | None = Field(default=None, ge=0)
+    peak_sampled_cores: float | None = Field(default=None, ge=0)
+    source: CpuSource = CpuSource.UNKNOWN
+
+    @property
+    def average_cores(self) -> float | None:
+        if self.used_core_seconds is None or self.covered_seconds <= 0:
+            return None
+        return round(self.used_core_seconds / self.covered_seconds, 3)
+
+
 class RunnerCpuAllocation(BaseModel):
     """Whole job reservation; usage is known only for covered counter intervals."""
     pool: str
@@ -218,6 +232,13 @@ class RunnerCpuAllocation(BaseModel):
     covered_seconds: float = 0
     used_core_seconds: float | None = None
     peak_sampled_cores: float | None = None
+    coverage_scope: CpuScope | None = None
+    source: CpuSource | None = None
+    peak_scope: CpuScope | None = None
+    peak_step_number: int | None = Field(default=None, ge=1)
+    peak_step_name: str | None = None
+    peak_source: CpuSource | None = None
+    steps: list[StepCpuAllocation] = Field(default_factory=list)
 
     @computed_field
     @property

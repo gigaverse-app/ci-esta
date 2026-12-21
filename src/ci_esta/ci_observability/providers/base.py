@@ -13,14 +13,35 @@ if TYPE_CHECKING:
     from ci_esta.adoption import Suggestion, _Job
 
 
+class StepResourceEvidence(BaseModel):
+    """Provider-measured resources attributed to one GitHub job step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    step_number: int = Field(ge=1)
+    step_name: str | None = None
+    measured_seconds: float = Field(ge=0)
+    avg_cores: float = Field(ge=0)
+    peak_cores: float | None = Field(default=None, ge=0)
+    memory_peak_bytes: int | None = Field(default=None, ge=0)
+    io_stall_seconds: float | None = Field(default=None, ge=0)
+
+
 class JobEvidence(BaseModel):
     """One provider observation, keyed by GitHub job ID rather than display name."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    job_id: int | None = None
+    run_attempt: int | None = Field(default=None, ge=1)
+    source_run_id: int | None = None
     billed_cost_usd: Decimal = Field(ge=0)
     covered_seconds: float = Field(default=0, ge=0)
     used_core_seconds: float | None = Field(default=None, ge=0)
     peak_cores: float | None = Field(default=None, ge=0)
+
+    def step_resources(self) -> tuple[StepResourceEvidence, ...]:
+        """Per-step native resource summaries for this job, when captured by the provider."""
+        return ()
 
 
 class ProviderEvidence(BaseModel, ABC):

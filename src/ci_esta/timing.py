@@ -1,7 +1,14 @@
 """Timing arithmetic shared by measurements, reporting and drill accounting."""
 from collections.abc import Iterable
 from datetime import datetime
+from enum import StrEnum
 from typing import Literal, overload
+
+
+class TimingStatus(StrEnum):
+    COMPLETE = "complete"
+    ACCRUED = "accrued"
+    NOT_TIMED = "not_timed"
 
 
 @overload
