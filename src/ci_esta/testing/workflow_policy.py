@@ -77,15 +77,41 @@ into a permanent no-op.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Collection, Iterable
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict
 
 from ci_esta.workflow_graph import job_needs
+
+
+class _KeyedFinding(Protocol):
+    @property
+    def key(self) -> str: ...
+
+
+_FindingT = TypeVar("_FindingT", bound=_KeyedFinding)
+
+
+def _filter_allowed(
+    findings: list[_FindingT],
+    allow: Collection[str],
+    stale_label: str,
+) -> list[_FindingT]:
+    """Return unallowed findings, failing loudly when an ``allow`` entry no longer matches anything."""
+    offenders = [item for item in findings if item.key not in allow]
+    if not offenders:
+        stale = sorted(set(allow) - {item.key for item in findings})
+        if stale:
+            raise AssertionError(
+                f"These allow entries no longer match {stale_label} and should be removed: " + ", ".join(stale)
+            )
+    return offenders
 
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
@@ -380,13 +406,8 @@ def assert_no_cancel_immune_jobs(workflow_dir: Path, *, allow: Collection[str] =
     for that job's full duration, so it needs a stated reason at the call site.
     """
     immune = find_cancel_immune_jobs(workflow_dir)
-    offenders = [job for job in immune if job.key not in allow]
+    offenders = _filter_allowed(immune, allow, "a cancel-immune job")
     if not offenders:
-        stale = sorted(set(allow) - {job.key for job in immune})
-        if stale:
-            raise AssertionError(
-                "These allow entries no longer match a cancel-immune job and should be removed: " + ", ".join(stale)
-            )
         return
     detail = "\n".join(f"  {job.key}\n    if: {job.condition}" for job in offenders)
     raise AssertionError(
@@ -443,43 +464,10 @@ def _unwrap_expression(text: str) -> str:
     return stripped
 
 
-def _strip_outer_parens(expr: str) -> str:
-    text = expr.strip()
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        in_quote = False
-        closes_at_end = False
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            if in_quote:
-                if ch == "'":
-                    if i + 1 < len(text) and text[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_quote = False
-            elif ch == "'":
-                in_quote = True
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    closes_at_end = i == len(text) - 1
-                    break
-            i += 1
-        if not closes_at_end:
-            break
-        text = text[1:-1].strip()
-    return text
-
-
-def _top_level_and_clauses(expr: str) -> list[str]:
-    """Return flattened top-level ``&&`` clauses, refusing to split across ``||``."""
-    text = _strip_outer_parens(_unwrap_expression(expr))
+def _iter_unquoted(text: str) -> Iterable[tuple[int, str, int]]:
+    """Yield ``(index, char, paren_depth)`` for characters outside single-quoted GHA strings."""
     depth = 0
     in_quote = False
-    and_positions: list[int] = []
     i = 0
     while i < len(text):
         ch = text[i]
@@ -497,18 +485,70 @@ def _top_level_and_clauses(expr: str) -> list[str]:
             continue
         if ch == "(":
             depth += 1
-        elif ch == ")" and depth > 0:
-            depth -= 1
-        elif depth == 0:
-            two = text[i : i + 2]
-            if two == "||":
-                # `||` has lower precedence than `&&`, so no single conjunct is required.
-                return [text]
-            if two == "&&":
-                and_positions.append(i)
-                i += 2
-                continue
+            yield i, ch, depth
+        elif ch == ")":
+            yield i, ch, depth
+            if depth > 0:
+                depth -= 1
+        else:
+            yield i, ch, depth
         i += 1
+
+
+def _strip_quoted_literals(text: str) -> str:
+    """Replace single-quoted string literals with ``''`` so regexes never match inside string data."""
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+                out.append("'")
+            i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            out.append("'")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        closes_at_end = False
+        for index, ch, depth in _iter_unquoted(text):
+            if ch == ")" and depth == 1:
+                closes_at_end = index == len(text) - 1
+                break
+        if not closes_at_end:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _top_level_and_clauses(expr: str) -> list[str]:
+    """Return flattened top-level ``&&`` clauses, refusing to split across ``||``."""
+    text = _strip_outer_parens(_unwrap_expression(expr))
+    and_positions: list[int] = []
+    skip_until = -1
+    for index, _ch, depth in _iter_unquoted(text):
+        if index < skip_until or depth != 0:
+            continue
+        two = text[index : index + 2]
+        if two == "||":
+            # `||` has lower precedence than `&&`, so no single conjunct is required.
+            return [text]
+        if two == "&&":
+            and_positions.append(index)
+            skip_until = index + 2
     if not and_positions:
         return [text]
     clauses: list[str] = []
@@ -536,13 +576,13 @@ def _job_can_skip(job: dict[object, object]) -> bool:
         return False
     if isinstance(condition, bool):
         return not condition
-    text = _unwrap_expression(str(condition))
+    text = _strip_outer_parens(_unwrap_expression(str(condition)))
     return bool(text) and not _NON_SKIPPING_CONDITION.fullmatch(text)
 
 
 def _job_allows_skipped_ancestor(job: dict[object, object]) -> bool:
     condition = job.get("if")
-    return isinstance(condition, str) and bool(_ALLOWS_SKIPPED_ANCESTOR.search(condition))
+    return isinstance(condition, str) and bool(_ALLOWS_SKIPPED_ANCESTOR.search(_strip_quoted_literals(condition)))
 
 
 def _job_has_implicit_success(job: dict[object, object]) -> bool:
@@ -554,7 +594,7 @@ def _job_has_implicit_success(job: dict[object, object]) -> bool:
         return condition
     if not isinstance(condition, str):
         return False
-    return not _STATUS_FUNCTION.search(condition)
+    return not _STATUS_FUNCTION.search(_strip_quoted_literals(condition))
 
 
 def find_implicit_success_in_workflow(workflow: str, document: WorkflowDocument) -> list[ImplicitSuccessJob]:
@@ -582,10 +622,13 @@ def find_implicit_success_in_workflow(workflow: str, document: WorkflowDocument)
             if not _job_allows_skipped_ancestor(job):
                 continue
             condition = str(job.get("if", ""))
+            direct_needs = needs_by_job[job_id]
+            required_success = {need for need in direct_needs if _requires_need_success(condition, need)}
             before = len(bridge_skipped[job_id])
-            for need in needs_by_job[job_id]:
-                bridge_skipped[job_id].update(bridge_skipped[need])
-                if _job_can_skip(jobs[need]) and not _requires_need_success(condition, need):
+            for need in direct_needs:
+                # Filter out any ancestor that this job directly requires to succeed (diamond graphs).
+                bridge_skipped[job_id].update(bridge_skipped[need] - required_success)
+                if _job_can_skip(jobs[need]) and need not in required_success:
                     bridge_skipped[job_id].add(need)
             if len(bridge_skipped[job_id]) > before:
                 changed = True
@@ -644,14 +687,8 @@ def assert_no_implicit_success_on_skipped_ancestors(
     intentionally skip whenever a transitive ancestor was skipped.
     """
     found = find_implicit_success_on_skipped_ancestors(workflow_dir)
-    offenders = [job for job in found if job.key not in allow]
+    offenders = _filter_allowed(found, allow, "an implicit-success job")
     if not offenders:
-        stale = sorted(set(allow) - {job.key for job in found})
-        if stale:
-            raise AssertionError(
-                "These allow entries no longer match an implicit-success job and should be removed: "
-                + ", ".join(stale)
-            )
         return
     lines: list[str] = []
     for job in offenders:
@@ -715,7 +752,7 @@ def _is_release_scope_step(step: dict[object, object]) -> bool:
     uses = step.get("uses")
     if not isinstance(uses, str):
         return False
-    target = uses.split("@", 1)[0].rstrip("/")
+    target = uses.split("@", 1)[0].rstrip("/").lower()
     return (
         target == _RELEASE_SCOPE_REMOTE
         or target == "./actions/release-scope"
@@ -771,13 +808,13 @@ def _is_root_checkout_step(step: dict[object, object]) -> bool:
         return True
     repo = inputs.get("repository")
     if repo is not None:
-        repo_text = _unwrap_expression(str(repo))
+        repo_text = _unwrap_expression(str(repo)).lower()
         if repo_text and repo_text != "github.repository":
             return False
     checkout_path = inputs.get("path")
     if checkout_path is not None:
-        normalized = str(checkout_path).strip().rstrip("/")
-        if normalized not in {"", "."}:
+        stripped = str(checkout_path).strip()
+        if stripped and posixpath.normpath(stripped) != ".":
             return False
     return True
 
@@ -807,6 +844,57 @@ def _is_direct_head_ref(value: object) -> bool:
     if not isinstance(value, str):
         return False
     return _unwrap_expression(value).lower() in _DIRECT_HEAD_REFS
+
+
+def _check_release_scope_checkout(
+    prior: list[dict[object, object]],
+) -> list[tuple[ReleaseScopeIssueCode, str]]:
+    """Inspect checkout presence, depth, and ref immediately preceding one ``release-scope`` step."""
+    checkout_index = next(
+        (idx for idx in range(len(prior) - 1, -1, -1) if _is_root_checkout_step(prior[idx])),
+        None,
+    )
+    if checkout_index is None:
+        has_custom_setup = any(
+            isinstance(step.get("run"), str)
+            or (isinstance(step.get("uses"), str) and step["uses"].startswith("./"))
+            for step in prior
+        )
+        if not has_custom_setup:
+            return [
+                (
+                    ReleaseScopeIssueCode.MISSING_CHECKOUT,
+                    "no actions/checkout step precedes actions/release-scope",
+                )
+            ]
+        return []
+
+    found: list[tuple[ReleaseScopeIssueCode, str]] = []
+    checkout_inputs = prior[checkout_index].get("with")
+    inputs_map = checkout_inputs if isinstance(checkout_inputs, dict) else {}
+    depth = _literal_fetch_depth(inputs_map.get("fetch-depth"))
+    if depth is not None and depth != 0 and depth < 2:
+        intervening_fetch = any(
+            isinstance(step.get("run"), str) and _GIT_FETCH.search(step["run"])
+            for step in prior[checkout_index + 1 :]
+        )
+        if not intervening_fetch:
+            raw_depth = inputs_map.get("fetch-depth")
+            desc = "omitted fetch-depth (defaults to 1)" if raw_depth is None else f"fetch-depth: {raw_depth!r}"
+            found.append(
+                (
+                    ReleaseScopeIssueCode.SHALLOW_CHECKOUT,
+                    f"actions/checkout uses {desc}; set fetch-depth: 2 (or 0) so both merge parents are present",
+                )
+            )
+    if _is_direct_head_ref(inputs_map.get("ref")):
+        found.append(
+            (
+                ReleaseScopeIssueCode.DIRECT_HEAD_CHECKOUT,
+                f"actions/checkout checks out direct PR head ref {inputs_map['ref']!r} instead of the PR merge commit",
+            )
+        )
+    return found
 
 
 def find_release_scope_issues_in_workflow(workflow: str, document: WorkflowDocument) -> list[ReleaseScopeWiringIssue]:
@@ -853,43 +941,8 @@ def find_release_scope_issues_in_workflow(workflow: str, document: WorkflowDocum
 
         for scope_index in scope_indices:
             prior = [step for step in steps[:scope_index] if isinstance(step, dict)]
-            checkout_index = next(
-                (idx for idx in range(len(prior) - 1, -1, -1) if _is_root_checkout_step(prior[idx])),
-                None,
-            )
-            if checkout_index is None:
-                has_custom_setup = any(
-                    isinstance(step.get("run"), str)
-                    or (isinstance(step.get("uses"), str) and step["uses"].startswith("./"))
-                    for step in prior
-                )
-                if not has_custom_setup:
-                    _record(
-                        ReleaseScopeIssueCode.MISSING_CHECKOUT,
-                        "no actions/checkout step precedes actions/release-scope",
-                    )
-                continue
-
-            checkout_inputs = prior[checkout_index].get("with")
-            inputs_map = checkout_inputs if isinstance(checkout_inputs, dict) else {}
-            depth = _literal_fetch_depth(inputs_map.get("fetch-depth"))
-            if depth is not None and depth != 0 and depth < 2:
-                intervening_fetch = any(
-                    isinstance(step.get("run"), str) and _GIT_FETCH.search(step["run"])
-                    for step in prior[checkout_index + 1 :]
-                )
-                if not intervening_fetch:
-                    raw_depth = inputs_map.get("fetch-depth")
-                    desc = "omitted fetch-depth (defaults to 1)" if raw_depth is None else f"fetch-depth: {raw_depth!r}"
-                    _record(
-                        ReleaseScopeIssueCode.SHALLOW_CHECKOUT,
-                        f"actions/checkout uses {desc}; set fetch-depth: 2 (or 0) so both merge parents are present",
-                    )
-            if _is_direct_head_ref(inputs_map.get("ref")):
-                _record(
-                    ReleaseScopeIssueCode.DIRECT_HEAD_CHECKOUT,
-                    f"actions/checkout checks out direct PR head ref {inputs_map['ref']!r} instead of the PR merge commit",
-                )
+            for code, detail in _check_release_scope_checkout(prior):
+                _record(code, detail)
     return issues
 
 
@@ -910,14 +963,8 @@ def assert_release_scope_wiring(workflow_dir: Path, *, allow: Collection[str] = 
     exceptions (for example, a custom composite checkout wrapper).
     """
     issues = find_release_scope_wiring_issues(workflow_dir)
-    offenders = [issue for issue in issues if issue.key not in allow]
+    offenders = _filter_allowed(issues, allow, "a release-scope wiring issue")
     if not offenders:
-        stale = sorted(set(allow) - {issue.key for issue in issues})
-        if stale:
-            raise AssertionError(
-                "These allow entries no longer match a release-scope wiring issue and should be removed: "
-                + ", ".join(stale)
-            )
         return
     detail = "\n".join(f"  {issue.key}\n    {issue.detail}" for issue in offenders)
     raise AssertionError(

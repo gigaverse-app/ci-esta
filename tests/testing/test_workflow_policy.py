@@ -677,6 +677,9 @@ jobs:
             ("success() && needs.early.outputs.ok == 'true'", None, False),
             ("!cancelled()", "success() && needs.plan.outputs.run == 'true'", False),
             ("!cancelled()", False, False),
+            # Quoted status-function names in string literals do not count as real status calls.
+            ("!cancelled()", "github.event.comment.body == 'always()'", True),
+            ("github.event.comment.body == 'always()'", None, False),
         ],
     )
     def test_status_function_and_conjunction_controls(
@@ -736,12 +739,32 @@ jobs:
     steps: [{run: 'true'}]
   unconditional-bridge:
     needs: [detect]
-    if: ${{ !cancelled() }}
+    if: ${{ (!cancelled()) }}
     runs-on: ubuntu-latest
     steps: [{run: 'true'}]
   after-unconditional:
     needs: [unconditional-bridge]
     if: needs.unconditional-bridge.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  early-optional:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  skip-tolerant:
+    needs: [early-optional]
+    if: >-
+      !cancelled() && needs.early-optional.result != 'failure'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  diamond-requires-early:
+    needs: [early-optional, skip-tolerant]
+    if: >-
+      !cancelled() && needs.early-optional.result == 'success' && needs.skip-tolerant.result == 'success'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  after-diamond:
+    needs: [diamond-requires-early]
     runs-on: ubuntu-latest
     steps: [{run: 'true'}]
 """,
@@ -921,6 +944,17 @@ class TestReleaseScopeWiring:
             ({"fetch-depth": 1}, [{"run": "git fetch --depth=2 origin HEAD"}], []),
             # Explicit merge commit ref is valid.
             ({"fetch-depth": 2, "ref": "${{ github.sha }}"}, [], []),
+            # Explicit root repo/path checkouts are still inspected (case-insensitively).
+            (
+                {"repository": "${{ GITHUB.REPOSITORY }}", "path": "./", "fetch-depth": 1},
+                [],
+                [ReleaseScopeIssueCode.SHALLOW_CHECKOUT],
+            ),
+            (
+                {"repository": "${{ github.repository }}", "path": "./.", "fetch-depth": 2},
+                [],
+                [],
+            ),
             # Broken checkout configurations:
             ({}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
             ({"fetch-depth": 1}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
@@ -1010,8 +1044,8 @@ class TestReleaseScopeWiring:
             _release_scope_workflow(
                 workflow_permissions={"contents": "read"},
                 steps=[
-                    {"uses": "actions/checkout@v7"},
-                    {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1"},
+                    {"uses": "Actions/Checkout@v7"},
+                    {"uses": "Gigaverse-App/CI-Esta/actions/release-scope@v1"},
                 ],
             ),
         )

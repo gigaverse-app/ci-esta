@@ -349,6 +349,26 @@ def test_check_workflow_rejects_broken_release_scope_wiring_and_accepts_fixed(tm
     assert "contracts passed" in check(workflow, None, repo)
 
 
+def test_check_workflow_plain_gate_also_rejects_broken_release_scope_wiring(tmp_path):
+    """INVARIANT: plain-gate check-workflow enforces release-scope wiring too, not only lane-selected workflows."""
+    document = plain_gate_workflow(["tests", "typing"])
+    document["permissions"] = {"contents": "read"}
+    document["jobs"]["tests"]["steps"] = [
+        {"uses": "actions/checkout@v7"},
+        {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1", "with": {"profile": "python", "branch": "rp"}},
+        *document["jobs"]["tests"]["steps"],
+    ]
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="actions/release-scope wiring issues"):
+        check(workflow, None, tmp_path)
+
+    document["permissions"] = {"contents": "read", "pull-requests": "read"}
+    document["jobs"]["tests"]["steps"][0]["with"] = {"fetch-depth": 2}
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    assert "every job reaches the gate (no lanes)" in check(workflow, None, tmp_path)
+
+
 def test_check_workflow_rejects_implicit_success_behind_skip_tolerant_ancestor(tmp_path):
     """INVARIANT: check-workflow catches implicit success() jobs suppressed by a skipped upstream lane."""
     document = {
