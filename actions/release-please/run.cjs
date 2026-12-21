@@ -123,12 +123,15 @@ function warnAboutMissingTags(manifest, core) {
   const backfill = manifest.backfillReleasesFromTags.bind(manifest);
   manifest.backfillReleasesFromTags = async (paths, strategies) => {
     const found = await backfill(paths, strategies);
-    for (const packagePath of paths.filter(candidate => !found[candidate])) {
-      const version = manifest.releasedVersions[packagePath]?.toString();
-      if (!version || version === '0.0.0') continue; // Not released yet, so no tag is expected.
-      core.warning(`${packagePath} is at ${version} in the manifest, but no release or tag matches that version. `
-        + 'Until one does, its changelog can include commits it already released, and every run reads history back to '
-        + 'bootstrap-sha or commit-search-depth. Tag the commit that released it.', { title: 'Release tag missing' });
+    const missing = paths
+      .filter(packagePath => !found[packagePath])
+      .map(packagePath => [packagePath, manifest.releasedVersions[packagePath]?.toString()])
+      .filter(([, version]) => version && version !== '0.0.0') // Not released yet, so no tag is expected.
+      .map(([packagePath, version]) => `${packagePath} (${version})`);
+    if (missing.length > 0) {
+      core.warning(`No release or tag matches the manifest version of: ${missing.join(', ')}. Until one does, a changelog `
+        + 'can include commits it already released, and every run reads history back to bootstrap-sha or '
+        + 'commit-search-depth. Tag the commit that released each version.', { title: 'Release tag missing' });
     }
     return found;
   };

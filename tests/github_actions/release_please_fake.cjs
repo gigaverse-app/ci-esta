@@ -46,7 +46,8 @@ function buildRepository(directory, commits) {
   return git('log', '--first-parent', '--reverse', '--format=%H', 'main').trim().split('\n');
 }
 
-// `pullRequests` hold {number, title, body, labels, headRefName, mergeCommit, state}.
+// `pullRequests` hold {number, title, body, labels, headRefName, mergeCommit, state}, and optionally
+// `commits` for a rebase merge of several, or `files` when the PR listed more than its commit changed.
 function fakeGitHub(directory, { pullRequests = [], releases = [] } = {}) {
   const git = gitIn(directory);
   const requests = [];
@@ -58,7 +59,15 @@ function fakeGitHub(directory, { pullRequests = [], releases = [] } = {}) {
     merge_commit_sha: pull.mergeCommit, html_url: `https://github.com/org/project/pull/${pull.number}`,
   });
 
+  const filesOf = pull => pull.files ?? (pull.commits ?? [pull.mergeCommit]).flatMap(changed);
+
   function graphql({ query, variables: { num, cursor } }) {
+    if (query.includes('pullRequestFiles')) {
+      const numbers = [...query.matchAll(/pullRequest\(number: (\d+)\)/g)].map(match => Number(match[1]));
+      return { repository: Object.fromEntries(numbers.map(number => [`pr${number}`, {
+        files: { nodes: filesOf(pullRequests.find(pull => pull.number === number)).map(path => ({ path })) },
+      }])) };
+    }
     if (query.includes('releases(')) {
       const nodes = releases.map(({ tag, sha }) => ({
         name: tag, tag: { name: tag }, tagCommit: { oid: sha }, url: '', description: '', isDraft: false,
@@ -72,11 +81,12 @@ function fakeGitHub(directory, { pullRequests = [], releases = [] } = {}) {
       message: git('log', '-1', '--format=%B', sha).trim(),
       author: { name: 'Dev', email: 'dev@example.com', user: { login: 'dev' } },
       associatedPullRequests: {
-        nodes: pullRequests.filter(({ mergeCommit }) => mergeCommit === sha).map(pull => {
-          const files = changed(sha);
+        nodes: pullRequests.filter(({ mergeCommit, commits = [mergeCommit] }) => commits.includes(sha)).map(pull => {
+          const files = filesOf(pull);
           return {
             number: pull.number, title: pull.title, body: pull.body, baseRefName: 'main', headRefName: pull.headRefName,
-            labels: { nodes: (pull.labels ?? []).map(name => ({ name })) }, mergeCommit: { oid: sha },
+            labels: { nodes: (pull.labels ?? []).map(name => ({ name })) }, mergeCommit: { oid: pull.mergeCommit },
+            changedFiles: files.length,
             files: { nodes: files.slice(0, 100).map(path => ({ path })), pageInfo: { hasNextPage: files.length > 100 } },
           };
         }),

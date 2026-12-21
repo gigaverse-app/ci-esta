@@ -85,10 +85,13 @@ class History {
         : reject(new Error(`Could not list changed files: ${errors.trim()}`))));
       child.stdin.end(`${shas.join('\n')}\n`);
     });
-    return new Map(output.split('\x01').slice(1).map(record => {
+    const changed = new Map(output.split('\x01').slice(1).map(record => {
       const [sha, ...files] = record.split('\0'); // Git puts a newline before the first name.
       return [sha, files.map((file, index) => (index === 0 ? file.replace(/^\n/, '') : file)).filter(Boolean)];
     }));
+    const missing = shas.find(sha => !changed.has(sha));
+    if (missing) throw new Error(`Git returned no file list for commit ${missing}`);
+    return changed;
   }
 
   // Read when asked, not at startup: publishing a release earlier in the run can create a tag.
@@ -107,8 +110,8 @@ class History {
   }
 }
 
-// Release Please's own query, without its two connections that Git makes unnecessary (PR files and
-// labels). PR text stays: BEGIN_COMMIT_OVERRIDE in a PR body replaces the commit message.
+// Release Please's own query, without its two costly connections (PR files and labels). PR text
+// stays: BEGIN_COMMIT_OVERRIDE in a PR body replaces the commit message.
 const COMMITS_QUERY = `query commitsWithPullRequests($owner: String!, $repo: String!, $head: GitObjectID!, $num: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     object(oid: $head) {
@@ -119,7 +122,7 @@ const COMMITS_QUERY = `query commitsWithPullRequests($owner: String!, $repo: Str
             message
             author { name email user { login } }
             associatedPullRequests(first: 10) {
-              nodes { number title body baseRefName headRefName mergeCommit { oid } }
+              nodes { number title body changedFiles baseRefName headRefName mergeCommit { oid } }
             }
           }
           pageInfo { hasNextPage endCursor }
@@ -129,10 +132,29 @@ const COMMITS_QUERY = `query commitsWithPullRequests($owner: String!, $repo: Str
   }
 }`;
 
-function toCommit({ sha, message, author, associatedPullRequests }, files) {
-  if (!files) throw new Error(`Git returned no file list for commit ${sha}`);
-  const pullRequests = associatedPullRequests.nodes;
-  const pullRequest = pullRequests.find(({ mergeCommit }) => mergeCommit?.oid === sha) ?? pullRequests[0];
+// The pull request whose merge created this commit. A rebase merge of several commits points at the
+// last of them only, so there each commit has to speak for itself.
+function mergedPullRequest({ sha, associatedPullRequests }, page) {
+  const merged = ({ mergeCommit }) => mergeCommit?.oid === sha;
+  const commits = page.filter(node => node.associatedPullRequests.nodes.some(merged)).length;
+  return commits === 1 ? associatedPullRequests.nodes.find(merged) : undefined;
+}
+
+// Release Please credits a merged PR with up to 100 files from the PR, not from its commit. The two
+// differ when main already had one of the changes. An empty commit would even count for every package.
+async function readPullRequestFiles(github, pullRequests) {
+  if (pullRequests.length === 0) return new Map();
+  const fields = pullRequests.map(({ number }) => `pr${number}: pullRequest(number: ${number}) { files(first: 100) { nodes { path } } }`);
+  const { repository } = await github.graphqlRequest({
+    query: `query pullRequestFiles($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields.join(' ')} } }`,
+    owner: github.repository.owner,
+    repo: github.repository.repo,
+  });
+  return new Map(pullRequests.map(({ number }) => [number, repository[`pr${number}`].files.nodes.map(({ path: file }) => file)]));
+}
+
+function toCommit({ sha, message, author, associatedPullRequests }, merged, files) {
+  const pullRequest = merged ?? associatedPullRequests.nodes[0];
   return {
     sha,
     message,
@@ -185,7 +207,13 @@ function readFromGit(github, history, { LocalGitHub }) {
       // A commit cannot be further from the tip than its position in the log. Its parent is one more.
       await history.deepen(seen + nodes.length + 1);
       const files = await history.changedFiles(nodes.map(({ sha }) => sha));
-      for (const node of nodes) yield toCommit(node, files.get(node.sha));
+      const merged = new Map(nodes.map(node => [node.sha, mergedPullRequest(node, nodes)]));
+      const differing = [...merged].filter(([sha, pull]) => pull?.changedFiles <= 100 && pull.changedFiles !== files.get(sha).length);
+      const pullRequestFiles = await readPullRequestFiles(github, differing.map(([, pull]) => pull));
+      for (const node of nodes) {
+        const pullRequest = merged.get(node.sha);
+        yield toCommit(node, pullRequest, pullRequestFiles.get(pullRequest?.number) ?? files.get(node.sha));
+      }
       seen += nodes.length;
       if (!pageInfo.hasNextPage) return;
       cursor = pageInfo.endCursor;
@@ -194,4 +222,4 @@ function readFromGit(github, history, { LocalGitHub }) {
   return github;
 }
 
-module.exports = { History, gitEnvironment, readFromGit, toCommit };
+module.exports = { History, gitEnvironment, readFromGit };
