@@ -87,6 +87,7 @@ from typing import Protocol, TypeVar
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from ci_esta.testing.gha_expressions import unwrap_expression
 from ci_esta.workflow_graph import job_needs
 
 
@@ -453,13 +454,6 @@ class ImplicitSuccessJob(_WorkflowJob):
     skipped_ancestors: tuple[str, ...]
 
 
-def _unwrap_expression(text: str) -> str:
-    stripped = text.strip()
-    if stripped.startswith("${{") and stripped.endswith("}}"):
-        return stripped[3:-2].strip()
-    return stripped
-
-
 def _iter_unquoted(text: str) -> Iterable[tuple[int, str, int]]:
     """Yield ``(index, char, paren_depth)`` for characters outside single-quoted GHA strings."""
     depth = 0
@@ -498,7 +492,7 @@ def _strip_outer_parens(expr: str) -> str:
 
 def _top_level_and_clauses(expr: str) -> list[str]:
     """Return flattened top-level ``&&`` clauses, refusing to split across ``||``."""
-    text = _strip_outer_parens(_unwrap_expression(expr))
+    text = _strip_outer_parens(unwrap_expression(expr))
     and_positions: list[int] = []
     skip_until = -1
     for index, _ch, depth in _iter_unquoted(text):
@@ -538,7 +532,7 @@ def _job_can_skip(job: dict[object, object]) -> bool:
         return False
     if isinstance(condition, bool):
         return not condition
-    text = _strip_outer_parens(_unwrap_expression(str(condition)))
+    text = _strip_outer_parens(unwrap_expression(str(condition)))
     return bool(text) and not _NON_SKIPPING_CONDITION.fullmatch(text)
 
 
@@ -556,7 +550,7 @@ def _job_has_implicit_success(job: dict[object, object]) -> bool:
         return condition
     if not isinstance(condition, str):
         return False
-    expr = _strip_outer_parens(_unwrap_expression(condition))
+    expr = _strip_outer_parens(unwrap_expression(condition))
     return expr.lower() != "false" and not _STATUS_FUNCTION.search(_strip_quoted_literals(expr))
 
 
@@ -767,7 +761,7 @@ def _is_root_checkout_step(step: dict[object, object]) -> bool:
         return True
     repo = inputs.get("repository")
     if repo is not None:
-        repo_text = _unwrap_expression(str(repo)).lower()
+        repo_text = unwrap_expression(str(repo)).lower()
         if repo_text and repo_text != "github.repository":
             return False
     checkout_path = inputs.get("path")
@@ -790,7 +784,7 @@ def _literal_fetch_depth(value: object) -> int | None:
     if not text:
         return 1
     if "${{" in text:
-        unwrapped = _unwrap_expression(text).strip("'\"")
+        unwrapped = unwrap_expression(text).strip("'\"")
         if re.fullmatch(r"-?\d+", unwrapped):
             return int(unwrapped)
         return None
@@ -802,7 +796,7 @@ def _literal_fetch_depth(value: object) -> int | None:
 def _is_direct_head_ref(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    return _unwrap_expression(value).lower() in _DIRECT_HEAD_REFS
+    return unwrap_expression(value).lower() in _DIRECT_HEAD_REFS
 
 
 def _check_release_scope_checkout(

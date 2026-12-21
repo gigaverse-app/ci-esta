@@ -244,16 +244,17 @@ class _Parser:
         return val
 
 
-def _strip_wrapper(expr: str) -> str:
+def unwrap_expression(expr: str) -> str:
+    """Remove an optional GitHub expression wrapper and surrounding whitespace."""
     stripped = expr.strip()
     if stripped.startswith("${{") and stripped.endswith("}}"):
-        return stripped[3:-2]
+        return stripped[3:-2].strip()
     return stripped
 
 
 def status_functions(expr: str) -> frozenset[str]:
     """Return the GitHub status-check function names called by ``expr``."""
-    tokens = _tokenize(_strip_wrapper(expr))
+    tokens = _tokenize(unwrap_expression(expr))
     found: set[str] = set()
     for index, (kind, text) in enumerate(tokens[:-1]):
         if kind == "name" and tokens[index + 1] == ("punc", "("):
@@ -278,7 +279,7 @@ def evaluate_value(expr: str, context: Mapping[str, Any]) -> object:
     Accepts the ``${{ … }}`` wrapper those keys are written with; ``if:``
     omits it, so ``evaluate`` sees the bare expression either way.
     """
-    return _Parser(_tokenize(_strip_wrapper(expr))).run(context)
+    return _Parser(_tokenize(unwrap_expression(expr))).run(context)
 
 
 def pull_request_event(
