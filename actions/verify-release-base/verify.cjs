@@ -10,6 +10,8 @@ const BRANCH_RE = /^[^\s\x00-\x1f\x7f]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ISO_TZ_RE = /(?:Z|[+-]\d{2}:\d{2})$/;
 const HOUR_MS = 3600 * 1000;
+// Each commit costs several API reads, so a long unproven stretch runs normal CI instead.
+const MAX_RECHECK_COMMITS = 5;
 const IGNORED_CONCLUSIONS = new Set(['cancelled', 'skipped']);
 const DIRECT_BASE_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch']);
 const HARDENED_GIT_ENV = {
@@ -578,18 +580,30 @@ async function verifyReleaseBase({
     if (!result.candidateParent) return result;
 
     // A caller that tests the PR head must have the same base and tree as the
-    // classified merge. Never search past the immediate parent or mint proof
-    // for the stale squash from its parent's success.
+    // classified merge.
     const lineage = runGit(cwd, ['rev-list', '--parents', '-n', '1', prHeadSha]);
     if (lineage !== `${prHeadSha} ${baseSha}` ||
         runGit(cwd, ['rev-parse', 'HEAD^{tree}']) !== runGit(cwd, ['rev-parse', `${prHeadSha}^{tree}`])) {
       return failClosed(core, 'release head must directly follow its base and match the merge tree for revalidation');
     }
-    const parent = await verifyCommit({ ...inputs, baseSha: result.candidateParent, recheckParent: false });
-    if (!parent.proven) return failClosed(core, `${result.reason}. Parent unverified: ${parent.reason}`);
-    const reason = `${result.reason}. Recheck changes since ${result.candidateParent} (run ${parent.proofRunId})`;
-    core?.info?.(reason);
-    return { proven: false, proofRunId: '', recheckBase: result.candidateParent, reason };
+    // ENFORCEMENT (I6): Walk first parents to the nearest proven commit. Only a squash whose
+    // own PR passed cleanly on an older base has a candidateParent; any other doubt, or the
+    // bound, ends the walk. An ancestor's success never becomes proof for the release base.
+    let { reason, candidateParent } = result;
+    for (let behind = 1; behind <= MAX_RECHECK_COMMITS; behind += 1) {
+      const ancestor = await verifyCommit({
+        ...inputs, baseSha: candidateParent, recheckParent: behind < MAX_RECHECK_COMMITS,
+      });
+      if (ancestor.proven) {
+        reason = `${reason}. Recheck changes since ${candidateParent} (run ${ancestor.proofRunId})`;
+        core?.info?.(reason);
+        return { proven: false, proofRunId: '', recheckBase: candidateParent, reason };
+      }
+      reason = `${reason}. Parent unverified: ${ancestor.reason}`;
+      if (!ancestor.candidateParent) break;
+      candidateParent = ancestor.candidateParent;
+    }
+    return failClosed(core, reason);
   } catch (error) {
     return failClosed(core, `base validation proof unavailable (${error.message})`, true);
   } finally {

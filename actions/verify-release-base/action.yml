@@ -28,7 +28,9 @@ inputs:
       is still excluded as a chained source PR.
     default: ''
   recheck-parent:
-    description: On a stale squash, look up one independently validated parent for selective revalidation. Never waives the gate.
+    description: >-
+      On a stale squash, look up the nearest independently validated first-parent ancestor, at most five
+      commits behind and within the checked-out history, for selective revalidation. Never waives the gate.
     default: 'false'
   max-age-hours:
     description: >-
@@ -45,7 +47,7 @@ outputs:
     description: Numeric workflow run ID of the proving run when proven is 'true'; empty otherwise.
     value: ${{ steps.verify.outputs.proof-run-id }}
   recheck-base:
-    description: Verified first parent of an unproven base. Revalidate the full delta from this SHA. Empty unless requested and proven.
+    description: Nearest verified first-parent ancestor of an unproven base. Revalidate the full delta from this SHA. Empty unless requested and proven.
     value: ${{ steps.verify.outputs.recheck-base }}
   reason:
     description: Single-line explanation of the proving source or fail-closed fallback reason.
