@@ -6,7 +6,6 @@ executed XML from reports retained by an earlier workflow attempt.
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Generator
@@ -23,8 +22,10 @@ except ImportError:
     is_xdist_worker = None
 
 from ci_esta.measurements import (
+    SHARD_EVIDENCE_ENV,
     MeasurementIdentity,
     OperationMarker,
+    ShardPytestProof,
     WorkloadActivity,
     format_operation_marker,
 )
@@ -35,7 +36,6 @@ from ci_esta.testing.persistence import write_atomic_text
 class _TerminalWriter(Protocol):
     def write_line(self, line: str | bytes, **markup: bool) -> None: ...
 
-SHARD_EVIDENCE_ENV = "CI_ESTA_SHARD_EVIDENCE_PATH"
 IDENTITY = pytest.StashKey[MeasurementIdentity]()
 _START_MONO = pytest.StashKey[float]()
 _START_UTC = pytest.StashKey[datetime]()
@@ -75,13 +75,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
     evidence_path = os.environ.get(SHARD_EVIDENCE_ENV)
     if evidence_path and not session.config.option.collectonly and elapsed is not None:
         try:
-            payload = json.dumps({
-                "activity": WorkloadActivity.PYTEST.value,
-                "session_seconds": round(elapsed, 6),
-                "exit_code": int(exitstatus),
-            })
-            # Append JSONL so a shard wrapper running multiple pytest commands retains every session.
-            # local_shards.py removes any stale proof file before spawning each shard.
+            payload = ShardPytestProof(
+                activity=WorkloadActivity.PYTEST, session_seconds=round(elapsed, 6), exit_code=int(exitstatus),
+            ).model_dump_json()
+            # A wrapper may run several pytest sessions for one shard.
             with Path(evidence_path).open("a", encoding="utf-8") as handle:
                 handle.write(payload + "\n")
         except OSError:

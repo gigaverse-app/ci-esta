@@ -12,6 +12,7 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, model_validator
 
 from ci_esta.timing import span_seconds
 
+SHARD_EVIDENCE_ENV = "CI_ESTA_SHARD_EVIDENCE_PATH"
 OPERATION_MARKER_PREFIX = "[ci-esta-op] "
 
 
@@ -62,6 +63,14 @@ class _ExecutionScope(MeasurementIdentity):
         if self.started_at is not None and self.completed_at is not None and self.completed_at < self.started_at:
             raise ValueError("completed_at precedes started_at")
         return self
+
+
+class ShardPytestProof(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    activity: Literal[WorkloadActivity.PYTEST]
+    session_seconds: float = Field(ge=0)
+    exit_code: int
 
 
 class ShardInterval(BaseModel):
@@ -140,13 +149,18 @@ class ReuseMeasurement(MeasurementIdentity):
 CacheSource = Literal["host", "peer", "r2", "lookup", "none"]
 
 
-class _ScopedMeasurement(_ExecutionScope):
+class _OperationScope(_ExecutionScope):
+    job: str | None = Field(default=None, min_length=1, max_length=200)
+    scope: str | None = Field(default=None, min_length=1, max_length=1000)
+    activity: WorkloadActivity | None = None
+    producer: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class _ScopedMeasurement(_OperationScope):
     """Identity emitted by record_measurement.py for each job and scope."""
 
     job: str = Field(min_length=1, max_length=200)
     scope: str = Field(min_length=1, max_length=1000)
-    activity: WorkloadActivity | None = None
-    producer: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class _CacheIdentity(_ScopedMeasurement):
@@ -178,14 +192,12 @@ class CacheOperationMeasurement(_CacheIdentity):
     sync_outcome: Literal["success", "failure", "cancelled", "skipped"] | None = None
 
 
-class OperationMarker(_ExecutionScope):
+class OperationMarker(_OperationScope):
     """Validated single-line marker emitted to job logs by CI-esta producers."""
 
     schema_version: Literal["ci-esta/op/v1"] = "ci-esta/op/v1"
     activity: WorkloadActivity
     producer: str = Field(min_length=1, max_length=100)
-    job: str | None = Field(default=None, min_length=1, max_length=200)
-    scope: str | None = Field(default=None, min_length=1, max_length=1000)
     started_at: datetime
     completed_at: datetime
     duration_seconds: float | None = Field(default=None, ge=0)

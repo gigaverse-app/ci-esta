@@ -28,6 +28,7 @@ from ci_esta.ci_observability.workload import (
     EvidenceSource,
     interpret_workloads,
     parse_operation_markers,
+    with_operation_markers,
 )
 from ci_esta.measurements import (
     CacheMeasurement,
@@ -345,7 +346,7 @@ def test_real_run_local_wrapper_proves_pytest_and_separates_shard_wall_from_pyte
 
 @pytest.mark.parametrize(
     "case",
-    ["arbitrary-script", "word-pytest-in-arg", "collect-only", "mixed-pool"],
+    ["arbitrary-script", "word-pytest-in-arg", "collect-only", "collect-only-env", "mixed-pool"],
 )
 def test_run_local_arbitrary_and_mixed_commands_never_claim_pytest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -362,12 +363,16 @@ def test_run_local_arbitrary_and_mixed_commands_never_claim_pytest(
     monkeypatch.setenv("GITHUB_JOB", "worker")
     monkeypatch.setenv("RUNNER_NAME", "runner-arb")
 
+    monkeypatch.setenv("PYTEST_ADDOPTS", f'--rootdir="{tmp_path}"')
     if case == "arbitrary-script":
         script = tmp_path / "work.py"
         script.write_text("print('doing arbitrary work')\n", encoding="utf-8")
         command = [sys.executable, str(script)]
     elif case == "word-pytest-in-arg":
         command = [sys.executable, "-c", "print('pytest')"]
+    elif case == "collect-only-env":
+        monkeypatch.setenv("PYTEST_ADDOPTS", f'--rootdir="{tmp_path}" --collect-only')
+        command = [sys.executable, "-m", "pytest", "-p", "ci_esta.testing.pytest_provenance", "-q", str(tmp_path / "test_one.py")]
     elif case == "collect-only":
         command = [sys.executable, "-m", "pytest", "-p", "ci_esta.testing.pytest_provenance", "--collect-only", "-q", str(tmp_path / "test_one.py")]
     else:
@@ -483,7 +488,12 @@ def test_standalone_pytest_emits_validated_log_marker_for_real_execution_only(
             )
         ],
     )
-    evidence = interpret_workloads(_report_with([job]), job_logs={301: stamped_log})
+    report = _report_with([job])
+    evidence = interpret_workloads(report, job_logs={301: stamped_log})
+    captured = with_operation_markers(report, {301: parse_operation_markers("unrelated-log-line\n" + stamped_log)})
+    snapshot = captured.model_dump_json()
+    assert "unrelated-log-line" not in snapshot
+    assert interpret_workloads(type(report).model_validate_json(snapshot)) == evidence
     assert len(evidence.jobs[301].steps) == 1
     step_workload = evidence.jobs[301].steps[0]
     assert step_workload.step_name == "Renamed step Gamma"
@@ -842,32 +852,6 @@ def test_action_yaml_wiring_and_runner_python_compatibility() -> None:
     rc_step = next(s for s in report_cache["runs"]["steps"] if s.get("id") == "measurement")
     assert rc_step["env"]["MEASUREMENT_ACTIVITY"] == WorkloadActivity.CACHE_OPERATION.value
     assert rc_step["env"]["MEASUREMENT_PRODUCER"] == "report-cache"
-
-
-@pytest.mark.parametrize(
-    ("command", "expected"),
-    [
-        (["pytest", "-q"], True),
-        ([".venv/bin/pytest", "tests"], True),
-        (["python", "-m", "pytest", "-q"], True),
-        (["python3.14", "-u", "-W", "ignore", "-m", "pytest"], True),
-        (["uv", "run", "--group", "dev", "pytest", "-q"], True),
-        (["uv", "run", "--", "python", "-m", "pytest"], True),
-        (["bash", "scripts/run_pytest_shard.sh"], False),
-        (["sh", "-c", "pytest"], False),
-        (["python", "scripts/pytest_wrapper.py"], False),
-        (["python", "-c", "import pytest"], False),
-        (["uv", "run", "--python", "pytest"], False),
-        (["pytest", "--collect-only"], False),
-        (["python", "-m", "pytest", "--co"], False),
-    ],
-)
-def test_direct_pytest_command_detection_is_strict_and_never_guesses_wrappers(
-    command: list[str], expected: bool
-) -> None:
-    from ci_esta.testing.local_shards import _is_direct_pytest_command
-
-    assert _is_direct_pytest_command(command) is expected
 
 
 def test_overlapping_operations_inside_one_step_use_merged_interval_coverage() -> None:

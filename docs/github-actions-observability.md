@@ -317,31 +317,28 @@ durations remain visible but cannot substitute for process intervals.
 
 #### Workload activity evidence
 
-Existing measurement producers also record optional execution-scope identity
-(`runner_name`, UTC `started_at`/`completed_at`, explicit `activity` and
-`producer`) on their v1 JSON artifacts and emit a single validated
-`[ci-esta-op]` JSON line to stdout. No new GitHub API calls, extra artifact
-uploads or consumer workflow changes are required:
+The existing artifacts can carry a runner name, UTC start and end timestamps,
+activity and producer. Upgrade the reporter before independently pinned producers.
+New readers accept older v1 artifacts. Older strict readers can reject additional fields.
 
-- `setup-cached-uv` and `setup-cached-bun` mark `dependency_setup`;
-  `report-cache` marks `cache_operation`.
-- `ci-esta-pytest run-local` marks `pytest` only when every executed shard
-  produces real `ci_esta.testing.pytest_provenance` proof (recorded per shard
-  as `pytest_seconds`, separate from outer shard wall) or when `argv` directly
-  invokes `pytest`; arbitrary or mixed shard commands stay `shard_processes`.
-- Standalone `pytest` with `ci_esta.testing.pytest_provenance` emits a
-  `[ci-esta-op]` marker on GitHub Actions for real test sessions (passing or
-  failing, never `--collect-only`).
+- `setup-cached-uv` and `setup-cached-bun` record dependency setup.
+  `report-cache` records a cache operation without inventing a time window for earlier steps.
+- `ci-esta-pytest run-local` identifies pytest only when every shard records a
+  session through `ci_esta.testing.pytest_provenance`. The per-shard
+  `pytest_seconds` value excludes wrapper overhead. Mixed, uninstrumented and
+  collection-only pools retain the generic `shard_processes` label.
+- Standalone pytest sessions and timed producers emit `[ci-esta-op]` on GitHub
+  Actions. The reporter reuses logs it already reads for CPU measurements.
+  It retains structured markers only and drops the set if a log exceeds 64 markers.
+  No extra API requests or artifact uploads are needed.
 
 `ci_esta.ci_observability.workload.interpret_workloads(report, job_logs=...)`
-combines a collected `CiObservabilityReportV1` with any already-read job logs
-(keyed by `job_id`) into scoped `RunWorkloadEvidence`. Evidence is bound only
-by exact run/attempt/head identity, log `job_id`, `runner_name` and GitHub's
-1-second step timestamp bounds — never by job- or step-name regexes. Original
-step names are preserved, ambiguous jobs or steps stay at run or job scope,
-mixed steps keep every observed activity without collapsing to one label, shard
-wall is kept separate from tests-only wall, and whole-job CPU is never
-pro-rated to substeps.
+matches observations by run, attempt, commit and runner or log job ID.
+Timestamps must fit a unique GitHub step to identify the operation there.
+Explicit cache step names can also bind uniquely. Ambiguous evidence stays
+with the job or run. The runner table preserves the step name and can add
+a proven activity, for example `Compile (includes pytest)`. CPU measurements
+cover the step. A mixed step keeps its original label.
 
 For a report inside the original workflow instead:
 

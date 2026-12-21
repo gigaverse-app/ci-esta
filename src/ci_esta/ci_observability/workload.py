@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1, ObservedStepV1
@@ -21,6 +21,7 @@ from ci_esta.measurements import (
     OPERATION_MARKER_PREFIX,
     CacheMeasurement,
     CacheOperationMeasurement,
+    MeasurementIdentity,
     OperationMarker,
     ShardPoolMeasurement,
     WorkloadActivity,
@@ -30,6 +31,10 @@ _LOG_MARKER_LINE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T[\d:.]+Z) " + re.escape(OPERATION_MARKER_PREFIX) + r"(\{.*\})\r?$",
     re.MULTILINE,
 )
+
+MARKER_EXTENSION = "ci-esta.operation-markers"
+JobMarkers = dict[int, list[tuple[datetime, OperationMarker]]]
+_MARKER_ADAPTER = TypeAdapter(dict[int, list[tuple[AwareDatetime, OperationMarker]]])
 
 _MarkerKey = tuple[int, int, WorkloadActivity, str, str | None, datetime, datetime]
 _TimedWindow = tuple[float, float]
@@ -123,14 +128,9 @@ class JobWorkload(BaseModel):
     activities: tuple[WorkloadActivity, ...] = ()
 
 
-class RunWorkloadEvidence(BaseModel):
+class RunWorkloadEvidence(MeasurementIdentity):
     """Scoped workload interpretation for a CI observability report."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
-
-    run_id: int = Field(ge=0)
-    run_attempt: int = Field(ge=1)
-    head_sha: str
     jobs: dict[int, JobWorkload] = Field(default_factory=dict)
     #: Valid evidence for this run/attempt that could not be uniquely bound to one job.
     run_scoped_operations: list[WorkloadOperation] = Field(default_factory=list)
@@ -193,7 +193,7 @@ def _match_step_by_exact_name(job: ObservedJobV1, name: str) -> ObservedStepV1 |
     return matches[0] if len(matches) == 1 else None
 
 
-def _match_job_for_artifact(
+def match_job_for_artifact(
     jobs: list[ObservedJobV1],
     report_run_id: int,
     *,
@@ -219,10 +219,9 @@ def _match_job_for_artifact(
     else:
         return None
     if started_at is not None and completed_at is not None and candidates:
-        if any(job.started_at is not None and job.completed_at is not None for job in candidates):
-            candidates = [
-                job for job in candidates if _window_inside(job.started_at, job.completed_at, started_at, completed_at)
-            ]
+        candidates = [
+            job for job in candidates if _window_inside(job.started_at, job.completed_at, started_at, completed_at)
+        ]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -238,7 +237,27 @@ def parse_operation_markers(log: str) -> list[tuple[datetime, OperationMarker]]:
         except (ValueError, ValidationError):
             continue
         parsed.append((logged_at, marker))
+        if len(parsed) > 64:
+            # Do not persist unbounded log output or draw conclusions from a truncated set.
+            return []
     return parsed
+
+
+def with_operation_markers(report: CiObservabilityReportV1, markers: JobMarkers) -> CiObservabilityReportV1:
+    """Persist only structured markers from logs already read for CPU measurements."""
+    if not markers:
+        return report
+    extra = _MARKER_ADAPTER.dump_python(markers, mode="json", exclude_none=True)
+    return report.model_copy(update={"extensions": {**report.extensions, MARKER_EXTENSION: extra}})
+
+
+def _report_markers(report: CiObservabilityReportV1, job_logs: Mapping[int, str] | None) -> JobMarkers:
+    if job_logs is not None:
+        return {job_id: parse_operation_markers(log) for job_id, log in job_logs.items()}
+    try:
+        return _MARKER_ADAPTER.validate_python(report.extensions.get(MARKER_EXTENSION, {}))
+    except ValidationError:
+        return {}
 
 
 def _marker_dedup_key(
@@ -345,6 +364,7 @@ class _ValidatedMarkerIndex:
         scope: str | None,
         started_at: datetime | None,
         completed_at: datetime | None,
+        runner_name: str | None,
     ) -> tuple[ObservedJobV1, ObservedStepV1 | None] | None:
         key = _marker_dedup_key(
             run_id=run_id,
@@ -360,8 +380,10 @@ class _ValidatedMarkerIndex:
         matches = [idx for idx in self._by_key.get(key, ()) if idx not in self._consumed]
         if len(matches) != 1:
             return None
-        self._consumed.add(matches[0])
         job, step, _ = self.entries[matches[0]]
+        if runner_name is not None and job.runner_name != runner_name:
+            return None
+        self._consumed.add(matches[0])
         return job, step
 
     def unconsumed(self) -> list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]]:
@@ -372,17 +394,17 @@ def _validate_log_markers(
     target_jobs: list[ObservedJobV1],
     report_run_id: int,
     head_sha: str,
-    job_logs: Mapping[int, str] | None,
+    job_markers: JobMarkers,
 ) -> _ValidatedMarkerIndex:
     entries: list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]] = []
-    if not job_logs:
+    if not job_markers:
         return _ValidatedMarkerIndex(entries)
     for job in target_jobs:
-        log = job_logs.get(job.job_id)
-        if not log or job.conclusion == "skipped":
+        records = job_markers.get(job.job_id)
+        if not records or job.conclusion == "skipped":
             continue
         expected_run_id = job.source_run_id if job.source_run_id is not None else report_run_id
-        for logged_at, marker in parse_operation_markers(log):
+        for logged_at, marker in records:
             # INVARIANT: log markers must match the exact job's run, attempt, head SHA, runner and time span.
             if (marker.run_id, marker.run_attempt, marker.head_sha) != (expected_run_id, job.run_attempt, head_sha):
                 continue
@@ -413,6 +435,7 @@ def _resolve_artifact_target(
     completed_at: datetime | None,
 ) -> tuple[ObservedJobV1 | None, ObservedStepV1 | None]:
     claimed = markers.claim(
+        runner_name=runner_name,
         run_id=run_id,
         run_attempt=run_attempt,
         activity=activity,
@@ -423,7 +446,7 @@ def _resolve_artifact_target(
     )
     if claimed is not None:
         return claimed
-    job = _match_job_for_artifact(
+    job = match_job_for_artifact(
         target_jobs,
         report_run_id,
         run_id=run_id,
@@ -710,7 +733,7 @@ def interpret_workloads(
     """
     source = report.provenance
     target_jobs = list(report.billing_jobs if include_all_attempts else report.latest_attempt_jobs)
-    markers = _validate_log_markers(target_jobs, source.run_id, source.head_sha, job_logs)
+    markers = _validate_log_markers(target_jobs, source.run_id, source.head_sha, _report_markers(report, job_logs))
     step_buckets: dict[int, dict[int, list[_StepEntry]]] = {}
     job_buckets: dict[int, list[WorkloadOperation]] = {}
     run_ops: list[WorkloadOperation] = []

@@ -15,6 +15,7 @@ from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.job_names import job_family
 from ci_esta.ci_observability.runner_sizing import format_up_to_pct, meets_opportunity_threshold
+from ci_esta.ci_observability.workload import match_job_for_artifact
 from ci_esta.measurements import (
     CacheMeasurement,
     CacheOperationMeasurement,
@@ -319,13 +320,24 @@ class _ShardBalanceSummary:
 
 def _match_pool_job(
     pool: ShardPoolMeasurement,
-    jobs: list[ObservedJobV1],
-    run_attempt: int,
+    report: CiObservabilityReportV1,
 ) -> ObservedJobV1 | None:
+    source = report.provenance
+    if pool.head_sha != source.head_sha:
+        return None
+    jobs = report.latest_attempt_jobs
+    if pool.runner_name or pool.job or pool.started_at or pool.completed_at:
+        return match_job_for_artifact(
+            jobs, source.run_id, run_id=pool.run_id, run_attempt=pool.run_attempt,
+            runner_name=pool.runner_name, job_name=pool.job,
+            started_at=pool.started_at, completed_at=pool.completed_at,
+        )
+    # Older artifacts lack execution scope. Limit name matching to the exact source.
     timed = [
         job
         for job in jobs
-        if (job.parent_run_attempt or job.run_attempt) == run_attempt
+        if (job.source_run_id or source.run_id) == pool.run_id
+        and job.run_attempt == pool.run_attempt
         and job.conclusion != "skipped"
         and job.wall_seconds is not None
         and job.wall_seconds >= pool.wall_seconds
@@ -382,7 +394,7 @@ def _shard_balance_summary(
     opportunities: list[tuple[str, Decimal]] = []
     if failed_count == 0 and complete:
         for pool in pools:
-            matched = _match_pool_job(pool, report.latest_attempt_jobs, report.provenance.run_attempt)
+            matched = _match_pool_job(pool, report)
             if matched is None or matched.conclusion != "success" or _staggered(pool):
                 continue
             gain_pct = _pool_rebalance_net_gain(pool, matched)
