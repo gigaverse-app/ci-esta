@@ -208,19 +208,20 @@ function run(env, core) {
       throw new Error('needs must be a JSON object.');
     }
     const hasRequired = Boolean((env.VALIDATION_REQUIRED || '').trim());
-    const laneJobs = JSON.parse(env.VALIDATION_LANE_JOBS || '{}');
-    if (!isPlainObject(laneJobs)) {
-      throw new Error('Lane and job maps must be JSON objects.');
-    }
-    if (hasRequired && Object.keys(laneJobs).length) {
-      throw new Error('Cannot combine required with lane-jobs.');
-    }
     releaseWaiver = parseReleaseWaiver(
       needs,
       env.VALIDATION_RELEASE_JOB ?? '',
       env.VALIDATION_RELEASE_ONLY ?? 'false',
       env.VALIDATION_RELEASE_WAIVE ?? '[]',
     );
+    // Preserve the established precedence for callers without waiver inputs.
+    const laneJobs = hasRequired && !releaseWaiver.configured ? {} : JSON.parse(env.VALIDATION_LANE_JOBS || '{}');
+    if (!isPlainObject(laneJobs)) {
+      throw new Error('Lane and job maps must be JSON objects.');
+    }
+    if (hasRequired && Object.keys(laneJobs).length) {
+      throw new Error('Cannot combine required with lane-jobs.');
+    }
     required = hasRequired
       ? JSON.parse(env.VALIDATION_REQUIRED)
       : selectedRequirements(
@@ -257,15 +258,12 @@ function run(env, core) {
   }
 
   const succeeded = keys.filter(key => needs[key]?.result === 'success');
-  const waivedRequired = releaseWaiver.eligible
+  const waivedSkipped = releaseWaiver.eligible
     ? releaseWaiver.waive.filter(key => required[key] === true && needs[key]?.result === 'skipped')
     : [];
   // ENFORCEMENT (I4): Emit release-only='true' only when the gate passed with an
   // accepted release waiver that actually waived at least one required skipped job.
-  const waiverAccepted = releaseWaiver.eligible && waivedRequired.length > 0;
-  const waivedSkipped = waiverAccepted
-    ? releaseWaiver.waive.filter(key => needs[key]?.result === 'skipped')
-    : [];
+  const waiverAccepted = waivedSkipped.length > 0;
   core.setOutput?.('release-only', waiverAccepted ? 'true' : 'false');
 
   if (waiverAccepted) {

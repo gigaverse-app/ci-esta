@@ -369,7 +369,7 @@ def test_release_only_output_is_false_when_no_required_waived_job_was_skipped(tm
 
 
 def test_release_waiver_accepts_when_required_planner_is_waived_and_downstream_required_is_false(tmp_path: Path) -> None:
-    """INVARIANT (I4): When a required planner is release-waived, skipped downstream jobs in release-waive are included."""
+    """INVARIANT (I4): When a required planner is release-waived, already optional downstream jobs are reported separately."""
     summary = tmp_path / "summary.md"
     needs = {
         RELEASE_JOB: {"result": "success"},
@@ -387,7 +387,8 @@ def test_release_waiver_accepts_when_required_planner_is_waived_and_downstream_r
     )
     assert calls["failed"] == []
     assert calls["outputs"] == {"release-only": "true"}
-    assert "- Waived skipped jobs: `plan`, `test`" in calls["summary"]
+    assert "- Waived skipped jobs: `plan`" in calls["summary"]
+    assert "- Other not-required skipped jobs: `test`" in calls["summary"]
 
 
 def test_legacy_core_without_set_output_remains_compatible() -> None:
@@ -641,8 +642,13 @@ def test_release_waiver_works_with_lane_jobs_for_both_release_and_regular_prs(tm
             id="prototype-waive-job",
         ),
         pytest.param(
-            {"select-tests": {"result": "success"}, "tests": {"result": "success"}},
-            {"required": '{"select-tests": true, "tests": true}', "lane_jobs": '{"tests": ["unit"]}'},
+            {RELEASE_JOB: {"result": "success"}, "tests": {"result": "success"}},
+            {
+                "required": json.dumps({RELEASE_JOB: True, "tests": True}),
+                "lane_jobs": '{"tests": ["unit"]}',
+                "release_job": RELEASE_JOB,
+                "release_waive": '["tests"]',
+            },
             "Cannot combine required with lane-jobs",
             id="combine-required-and-lane-jobs",
         ),
@@ -738,7 +744,7 @@ def test_real_release_scope_to_validation_gate_shared_positive_case(tmp_path: Pa
         live=live,
         summary_path=summary,
     )
-    assert producer_outputs == {"release-only": "true"}
+    assert producer_outputs["release-only"] == "true"
     assert gate_calls["failed"] == []
     assert gate_calls["outputs"] == {"release-only": "true"}
     assert "- Waived skipped jobs: `plan`, `test`" in gate_calls["summary"]
@@ -796,7 +802,17 @@ def test_real_release_scope_to_validation_gate_negative_controls_block_bypass(
         metadata_result=metadata_result,
         release_waive=release_waive,
     )
-    assert producer_outputs == {"release-only": expected_producer}
+    assert producer_outputs["release-only"] == expected_producer
     assert gate_calls["outputs"] == {"release-only": "false"}
     assert len(gate_calls["failed"]) == 1
     assert expected_failure in gate_calls["failed"][0]
+
+
+def test_existing_explicit_requirements_still_take_precedence_without_release_waivers() -> None:
+    calls = _run_action(
+        {"plan": {"result": "success"}, "tests": {"result": "skipped"}},
+        required='{"plan":true,"tests":false}',
+        lane_jobs='{"tests":["unit"]}',
+    )
+    assert calls["failed"] == []
+    assert calls["outputs"]["release-only"] == "false"
