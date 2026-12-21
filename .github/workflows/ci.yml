@@ -198,6 +198,7 @@ jobs:
         if: >-
           ${{ !inputs.full-checkpoint
               && steps.release-scope.outputs.release-only != 'true'
+              && (fromJSON(steps.summary.outputs.lanes).tests || fromJSON(steps.summary.outputs.lanes).quint)
               && (github.event_name == 'pull_request' || github.event_name == 'push')
               && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         run: |
@@ -208,6 +209,7 @@ jobs:
         if: >-
           ${{ !inputs.full-checkpoint
               && steps.release-scope.outputs.release-only != 'true'
+              && (fromJSON(steps.summary.outputs.lanes).tests || fromJSON(steps.summary.outputs.lanes).quint)
               && (github.event_name == 'pull_request' || github.event_name == 'push')
               && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         with:

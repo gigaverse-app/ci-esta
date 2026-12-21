@@ -495,6 +495,73 @@ class TestPlanSummaryAndGateRouting:
         needs = {k: {"result": "failure" if k == "plan" else "success"} for k in required}
         assert not _gate_passes(needs, required)
 
+    def test_reused_quint_and_test_lanes_skip_cleanly_while_rejecting_failures(self) -> None:
+        outputs = {
+            "lanes": '{"quint":true,"tests":true,"package":true}',
+            "release-only": "false",
+            "reused": '{"tests":true,"compat":true,"contracts":true,"quint":true}',
+        }
+        admitted, required = _evaluate_ci_routing("success", outputs)
+        assert admitted == {"tests": False, "compat": False, "contracts": False, "quint": False, "quality": True}
+        assert required == {
+            "plan": True,
+            "quality": True,
+            "quint": False,
+            "tests": False,
+            "compat": False,
+            "contracts": False,
+        }
+        needs_reused = {
+            "plan": {"result": "success"},
+            "quality": {"result": "success"},
+            "tests": {"result": "skipped"},
+            "compat": {"result": "skipped"},
+            "contracts": {"result": "skipped"},
+            "quint": {"result": "skipped"},
+        }
+        assert _gate_passes(needs_reused, required)
+        # Even when a lane is waived by reuse, a failed execution can never pass the gate.
+        assert not _gate_passes(needs_reused | {"quint": {"result": "failure"}}, required)
+
+    @pytest.mark.parametrize(
+        "plan_result, outputs, expected_package",
+        [
+            ("success", {"release-only": "true", "lanes": '{"quint":false,"tests":false,"package":true}'}, True),
+            ("success", {"release-only": "false", "lanes": '{"quint":false,"tests":false,"package":false}'}, False),
+            ("failure", {"release-only": "false", "lanes": ""}, True),
+        ],
+        ids=["release-only", "docs-only", "planner-failed"],
+    )
+    def test_quality_packaging_and_version_check_admission(
+        self, plan_result: str, outputs: dict[str, str], expected_package: bool
+    ) -> None:
+        ci = _load(CI_WORKFLOW)
+        context = {"needs": {"plan": {"result": plan_result, "outputs": outputs}}}
+        package_steps = [
+            step
+            for step in ci["jobs"]["quality"]["steps"]
+            if step.get("name") in {"Verify release version consistency", "Build distributions", "Verify installed wheel"}
+            or str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        assert len(package_steps) == 4
+        for step in package_steps:
+            assert evaluate(step["if"], context) is expected_package
+
+    def test_docs_only_skips_evidence_api_lookups(self) -> None:
+        ci = _load(CI_WORKFLOW)
+        evidence_if = _step(ci, "plan", "evidence")["if"]
+        base_ctx = {
+            "inputs": {"full-checkpoint": False},
+            "steps": {
+                "release-scope": {"outputs": {"release-only": "false"}},
+                "summary": {"outputs": {"lanes": '{"quint":false,"tests":false,"package":false}'}},
+            },
+            "github": {"event_name": "pull_request", "event": {"pull_request": {"labels": []}}},
+        }
+        assert not evaluate(evidence_if, base_ctx)
+        base_ctx["steps"]["summary"]["outputs"]["lanes"] = '{"quint":true,"tests":false,"package":false}'
+        assert evaluate(evidence_if, base_ctx)
+
     def test_test_full_label_and_manual_or_publish_events_disable_release_scope(self) -> None:
         ci = _load(CI_WORKFLOW)
         cond = _step(ci, "plan", "release-scope")["if"]
@@ -600,3 +667,50 @@ class TestPublishWorkflowAndVersionCheck:
         ref = "refs/tags/v1.44.1" if defect == "wrong-ref" else "refs/tags/v1.45.0"
         with pytest.raises(ValueError, match=match):
             verify_release_version(tmp_path, ref=ref, require_manifest=True)
+
+    def test_validate_tag_cli_and_workflow_command_end_to_end(self, tmp_path: Path) -> None:
+        """Execute the real check_release_version.py CLI matching release.yml validate-tag."""
+        release = _load(RELEASE_WORKFLOW)
+        validate_step = release["jobs"]["validate-tag"]["steps"][1]
+        assert "scripts/ci/check_release_version.py --ref" in validate_step["run"]
+
+        write(tmp_path, "pyproject.toml", '[project]\nname = "ci-esta"\nversion = "1.45.0"\n')
+        write(
+            tmp_path,
+            "uv.lock",
+            'version = 1\n[[package]]\nname = "ci-esta"\nversion = "1.45.0"\nsource = { editable = "." }\n',
+        )
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.45.0"}\n')
+
+        ok = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/ci/check_release_version.py"),
+                "--root",
+                str(tmp_path),
+                "--ref",
+                "refs/tags/v1.45.0",
+                "--require-manifest",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr
+        assert "Verified consistent release version 1.45.0" in ok.stdout
+
+        bad = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/ci/check_release_version.py"),
+                "--root",
+                str(tmp_path),
+                "--ref",
+                "refs/tags/v1.44.1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad.returncode == 1
+        assert "Release version check failed:" in bad.stderr

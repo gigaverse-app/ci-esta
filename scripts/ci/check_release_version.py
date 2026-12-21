@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
 import tomllib
 from pathlib import Path
+from typing import Callable
 
 STABLE_SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-VALID_PACKAGE_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$", re.ASCII | re.IGNORECASE)
 ROOT_SOURCES = ({"editable": "."}, {"virtual": "."})
+RELEASE_VERSION_MODULE = Path(__file__).resolve().parents[2] / "actions" / "resolve-lane-evidence" / "release_version.py"
 
 
-def normalized_name(name: str) -> str:
-    """PEP 503 package name normalization using stdlib only."""
-    if not VALID_PACKAGE_NAME.fullmatch(name):
-        raise ValueError(f"Invalid Python distribution name: {name!r}")
-    return re.sub(r"[-_.]+", "-", name).lower()
+def _load_normalized_name() -> Callable[[str], str]:
+    """Reuse the canonical PEP 503 normalizer owned by release_version.py (stdlib-only)."""
+    spec = importlib.util.spec_from_file_location("_ci_esta_release_version", RELEASE_VERSION_MODULE)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load release_version helper from {RELEASE_VERSION_MODULE}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.normalized_name
+
+
+_normalize_package_name = _load_normalized_name()
 
 
 def verify_release_version(
@@ -45,7 +53,7 @@ def verify_release_version(
     version = project.get("version")
     if not isinstance(name, str) or not isinstance(version, str) or not version.strip():
         raise ValueError("pyproject.toml [project] must define non-empty string name and version")
-    root_name = normalized_name(name)
+    root_name = _normalize_package_name(name)
 
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     packages = lock.get("package")
@@ -56,7 +64,7 @@ def verify_release_version(
         for pkg in packages
         if isinstance(pkg, dict)
         and isinstance(pkg.get("name"), str)
-        and normalized_name(pkg["name"]) == root_name
+        and _normalize_package_name(pkg["name"]) == root_name
     ]
     if len(root_matches) != 1:
         raise ValueError(f"uv.lock must contain exactly one entry for {root_name!r}, found {len(root_matches)}")
