@@ -97,7 +97,8 @@ test('every kind of commit leads to the stock release PRs, with no REST read per
 });
 
 test('an untagged component keeps the stock result, is reported, and stays cheap', async () => {
-  const commits = Array.from({ length: 130 }, (_, index) => ({
+  // The last commit of the first page changes a: read without its parent, it would seem to change b too.
+  const commits = Array.from({ length: 131 }, (_, index) => ({
     message: `fix: change ${index}`, files: { [`${index % 2 ? 'a' : 'b'}/value.txt`]: `${index}\n` },
   }));
   const { directory, shas } = repository(commits);
@@ -142,6 +143,23 @@ test('additional paths release a package without changing which commits it repor
   assert.doesNotMatch(bodies(routed), /lookalike/);
   await assert.rejects(planWith({ a: ['src/*/x.py'] }), /unsupported pattern/);
   await assert.rejects(planWith({ a: 'src' }), /needs a list/);
+});
+
+test('files on another branch are readable: long release notes are stored on their own branch', async () => {
+  const { directory, shas } = repository(['long notes\n', 'on main\n'].map(content => (
+    { message: 'docs: notes', files: { 'release-notes.md': content } })));
+  const branch = 'release-please--branches--main--release-notes';
+  gitIn(directory)('update-ref', `refs/heads/${branch}`, shas[1]);
+  const { fetch } = fakeGitHub(directory);
+  const github = await library.GitHub.create({ owner: 'org', repo: 'project', token: 't', defaultBranch: 'main', fetch });
+  const history = await History.open({ url: pathToFileURL(directory).href });
+  try {
+    readFromGit(github, history, library);
+    assert.equal((await github.getFileContents('release-notes.md')).parsedContent, 'on main\n');
+    assert.equal((await github.getFileContentsOnBranch('release-notes.md', branch)).parsedContent, 'long notes\n');
+  } finally {
+    await history.close();
+  }
 });
 
 test('the clone is private to the run: no credential on disk, nothing left behind', async () => {
