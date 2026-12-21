@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.52.0](https://github.com/gigaverse-app/ci-esta/compare/v1.51.0...v1.52.0) (2026-12-21)
+
+
+### Features
+
+* **release-please:** read release history from Git instead of the REST API ([#394](https://github.com/gigaverse-app/ci-esta/issues/394)) ([6676012](https://github.com/gigaverse-app/ci-esta/commit/66760127654126dedc2ecde59668347705a4a6c4))
+* **runs:** read the jobs and steps of many workflow runs in batches ([#392](https://github.com/gigaverse-app/ci-esta/issues/392)) ([729cb5f](https://github.com/gigaverse-app/ci-esta/commit/729cb5f7ff1edf186f764b978967bd56e575e7e4))
+* **test-recovery:** resume Playwright cases on the same deployed build ([#387](https://github.com/gigaverse-app/ci-esta/issues/387)) ([f80df19](https://github.com/gigaverse-app/ci-esta/commit/f80df197d1044521c26940ca145877362bf813ea))
+
 ## [1.51.0](https://github.com/gigaverse-app/ci-esta/compare/v1.50.1...v1.51.0) (2026-12-21)
 
 
