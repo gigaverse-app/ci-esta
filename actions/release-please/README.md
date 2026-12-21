@@ -79,7 +79,12 @@ Outputs of a package outside the root are prefixed with its path, such as `servi
 ## Design
 
 `history.cjs` replaces read methods of Release Please's exported `GitHub` client, which `Manifest` accepts through its
-`Scm` interface. The library is not forked or patched, and still decides every version, changelog, PR and tag.
+`Scm` interface. The library is not forked, and still decides every version, changelog, PR and tag.
+
+One library function is wrapped. Release Please reads the notes in a release PR as HTML twice without escaping them
+in between. With several packages in one PR, a commit title such as `code=<CODE>` merged the notes of all later
+packages into one release. The action escapes note text before each read. Retire this in `run.cjs` when a new Release
+Please version passes the "look like HTML" test without it.
 
 Release Please also ships a `LocalGitHub` client, used by its command line's `--local` option. This action uses it to
 read files, but not for commits. In 17.13.1 it replaces PR text with the commit message, so commit overrides are

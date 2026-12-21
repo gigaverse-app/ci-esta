@@ -6,6 +6,26 @@ const { History, gitEnvironment, readFromGit } = require('./history.cjs');
 
 const RENAMED_OUTPUTS = { tagName: 'tag_name', uploadUrl: 'upload_url', notes: 'body', url: 'html_url' };
 
+// Release Please keeps each package's notes in a <details> section, reads them as HTML, writes them back
+// unescaped and reads them again. A commit title such as "code=<CODE>" then becomes an element that swallows
+// the packages after it, and all their notes go into one release. So only the section lines stay markup.
+function escapeNotes(body) {
+  let inside = false;
+  return body.split(/\r?\n/).map(line => {
+    if (/^<details><summary>.*<\/summary>$/.test(line)) inside = true;
+    else if (line === '</details>') inside = false;
+    else if (inside) return line.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return line;
+  }).join('\n');
+}
+
+function loadLibrary() {
+  const { PullRequestBody } = require('release-please/build/src/util/pull-request-body');
+  const parse = PullRequestBody.parse.bind(PullRequestBody);
+  PullRequestBody.parse = (body, logger) => parse(escapeNotes(body), logger);
+  return { ...require('release-please'), ...require('release-please/build/src/local-github') };
+}
+
 function parseInputs(core) {
   const flag = name => (core.getInput(name) ? core.getBooleanInput(name) : undefined);
   return {
@@ -179,7 +199,7 @@ async function release(github, library, inputs, core) {
 }
 
 async function run(core) {
-  const library = { ...require('release-please'), ...require('release-please/build/src/local-github') };
+  const library = loadLibrary();
   const inputs = parseInputs(core);
   const [owner, repo] = inputs.repository.split('/');
   const url = `${inputs.serverUrl}/${owner}/${repo}.git`;
@@ -211,4 +231,4 @@ async function main() {
   }
 }
 
-module.exports = { countRequests, main, release, run };
+module.exports = { countRequests, loadLibrary, main, release, run };
