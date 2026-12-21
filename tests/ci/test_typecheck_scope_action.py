@@ -15,11 +15,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import BaseModel
 from pytest_selective.impact_graph import GraphCache
 from pytest_selective.impact_models import ImpactConfig
 from pytest_selective.typecheck_scope import scope as compute_typecheck_scope
 
-from ci_esta.testing.gha_expressions import evaluate, evaluate_value
+from ci_esta.testing.gha_expressions import Context, evaluate, evaluate_value
 from tests.testing.git_repo import commit, write
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,11 +95,21 @@ def test_only_a_newest_successful_checker_run_proves_the_base_clean(runs: list[d
     assert proven(runs, ["basedpyright", "type-check / basedpyright"]) is expected
 
 
-def execute(tmp_path: Path, *, proven_base: str, git_ok: bool, uv: str) -> dict[str, str]:
+def execute(
+    tmp_path: Path,
+    *,
+    proven_base: str,
+    git_ok: bool,
+    uv: str,
+    base: str = BASE,
+    head: str = "HEAD",
+    git_script: str | None = None,
+) -> dict[str, str]:
     """Run scope.sh with git and uv stubbed at the process boundary; return its GitHub outputs."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "git").write_text(f"#!/bin/bash\nexit {0 if git_ok else 1}\n")
+    bin_dir.mkdir(exist_ok=True)
+    git_body = git_script if git_script is not None else f"exit {0 if git_ok else 1}"
+    (bin_dir / "git").write_text(f"#!/bin/bash\n{git_body}\n")
     (bin_dir / "uv").write_text(f"#!/bin/bash\n{uv}\n")
     for tool in bin_dir.iterdir():
         tool.chmod(0o755)
@@ -118,8 +129,8 @@ def execute(tmp_path: Path, *, proven_base: str, git_ok: bool, uv: str) -> dict[
             "GITHUB_OUTPUT": str(output),
             "SCOPE_PROVEN": proven_base,
             "SCOPE_CONFIG": "impact.json",
-            "SCOPE_BASE": BASE,
-            "SCOPE_HEAD": "HEAD",
+            "SCOPE_BASE": base,
+            "SCOPE_HEAD": head,
             "SCOPE_CHECKER_CONFIG": "pyrightconfig.json",
             "SCOPE_GLOBAL_INPUTS": "uv.lock *.pyi",
             "SCOPE_MAX_FRACTION": "0.6",
@@ -181,14 +192,27 @@ def test_check_names_with_spaces_survive_the_input() -> None:
     assert json.loads(result.stdout) == ["basedpyright", "type-check / basedpyright"]
 
 
-def _cold_typecheck_smoke_step() -> tuple[dict, dict, dict]:
+class ColdTypecheckSmokeConfig(BaseModel):
+    jobs: dict[str, dict[str, object]]
+    job: dict[str, object]
+    scope_step: dict[str, object]
+
+
+class ProofStepResult(BaseModel):
+    outputs: dict[str, str]
+    warnings: list[str]
+    queried_refs: list[str]
+
+
+def _cold_typecheck_smoke_config() -> ColdTypecheckSmokeConfig:
     workflow = yaml.safe_load(PUBLIC_ACTIONS_WORKFLOW.read_text(encoding="utf-8"))
-    job = workflow["jobs"]["cold-typecheck-scope"]
+    jobs = workflow["jobs"]
+    job = jobs["cold-typecheck-scope"]
     step = next(item for item in job["steps"] if item.get("uses") == "./actions/typecheck-scope")
-    return workflow, job, step
+    return ColdTypecheckSmokeConfig(jobs=jobs, job=job, scope_step=step)
 
 
-def _resolve_input(raw: str, context: dict) -> str:
+def _resolve_input(raw: str, context: Context) -> str:
     if "${{" in raw:
         value = evaluate_value(raw, context)
         return "" if value is None else str(value)
@@ -201,7 +225,7 @@ def _run_action_proof_step(
     clean_base_checks: str,
     checks_by_ref: dict[str, list[dict[str, str]]],
     api_error: str | None = None,
-) -> dict[str, object]:
+) -> ProofStepResult:
     """Run the actual `actions/typecheck-scope` proof github-script step against the strict REST fake."""
     action = yaml.safe_load((ACTION / "action.yml").read_text(encoding="utf-8"))
     proof_step = next(step for step in action["runs"]["steps"] if step.get("id") == "base")
@@ -213,14 +237,14 @@ const checksByRef = JSON.parse(process.argv[3]);
 const apiError = process.argv[4] || null;
 const outputs = {};
 const warnings = [];
-const queriedRefs = [];
+const queried_refs = [];
 const github = strictGithub({
   checks: {
     listForRef: async ({ owner, repo, ref }) => {
       if (owner !== "gigaverse-app" || repo !== "ci-esta") {
         throw new Error(`unexpected repo ${owner}/${repo}`);
       }
-      queriedRefs.push(ref);
+      queried_refs.push(ref);
       if (apiError) throw new Error(apiError);
       return { data: { check_runs: checksByRef[ref] || [] } };
     },
@@ -234,7 +258,7 @@ const context = { repo: { owner: "gigaverse-app", repo: "ci-esta" } };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 (async () => {
   await new AsyncFunction("github", "context", "core", scriptSource)(github, context, core);
-  fs.writeSync(1, JSON.stringify({ outputs, warnings, queriedRefs }));
+  fs.writeSync(1, JSON.stringify({ outputs, warnings, queried_refs }));
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -260,7 +284,10 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
             "CLEAN_BASE_CHECKS": clean_base_checks,
         },
     )
-    return json.loads(result.stdout)
+    return ProofStepResult.model_validate_json(result.stdout)
+
+
+NONE_SCOPE = 'printf "%s\\n" "$@" > uv-args.txt; printf "mode=none\\nfiles=0\\nreason=no checked file reaches a change\\n" > typecheck-scope.env; : > typecheck-scope.txt'
 
 
 @pytest.mark.parametrize(
@@ -325,16 +352,18 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     ids=["push-in-flight-prev-gate", "pull-request-in-flight-base-gate", "workflow-dispatch-no-gate"],
 )
 def test_cold_typecheck_smoke_proves_current_commit_without_racing_in_flight_gates(
-    context: dict,
+    tmp_path: Path,
+    context: Context,
     expected_sha: str,
     checks_by_ref: dict[str, list[dict[str, str]]],
 ) -> None:
     """INVARIANT: cold-typecheck-scope proves its checked commit using this run's completed prerequisite."""
-    _, _, step = _cold_typecheck_smoke_step()
-    inputs = step["with"]
-    base = _resolve_input(inputs["base"], context)
-    head = _resolve_input(inputs["head"], context)
-    clean_checks = _resolve_input(inputs["clean-base-checks"], context)
+    smoke = _cold_typecheck_smoke_config()
+    inputs = smoke.scope_step["with"]
+    assert isinstance(inputs, dict)
+    base = _resolve_input(str(inputs["base"]), context)
+    head = _resolve_input(str(inputs["head"]), context)
+    clean_checks = _resolve_input(str(inputs["clean-base-checks"]), context)
 
     assert base == expected_sha
     assert head == expected_sha
@@ -344,71 +373,151 @@ def test_cold_typecheck_smoke_proves_current_commit_without_racing_in_flight_gat
         clean_base_checks=clean_checks,
         checks_by_ref=checks_by_ref,
     )
-    assert proof["queriedRefs"] == [expected_sha]
-    assert proof["outputs"] == {"proven": "true"}
-    assert proof["warnings"] == []
+    assert proof.queried_refs == [expected_sha]
+    assert proof.outputs == {"proven": "true"}
+    assert proof.warnings == []
+
+    # Wire the proven output and resolved SHAs into scope.sh to verify end-to-end forwarding to git and impact_cli.
+    outputs = execute(
+        tmp_path,
+        proven_base=proof.outputs["proven"],
+        git_ok=True,
+        git_script='printf "%s\\n" "$@" > git-args.txt',
+        uv=NONE_SCOPE,
+        base=base,
+        head=head,
+    )
+    assert outputs["mode"] == "none"
+    assert outputs["paths"] == ""
+    assert (tmp_path / "git-args.txt").read_text(encoding="utf-8").splitlines() == [
+        "fetch",
+        "--no-tags",
+        "--depth=1",
+        "origin",
+        expected_sha,
+    ]
+    uv_args = (tmp_path / "uv-args.txt").read_text(encoding="utf-8").splitlines()
+    assert uv_args[uv_args.index("--base") + 1] == expected_sha
+    assert uv_args[uv_args.index("--head") + 1] == expected_sha
 
 
 @pytest.mark.parametrize(
-    ("checks_for_sha", "api_error", "expect_warning"),
+    ("context", "checks_by_ref", "api_error", "expect_warning"),
     [
-        ([run("select-tests", "failure")], None, False),
-        ([run("select-tests", "success", status="in_progress")], None, False),
         (
-            [
-                run("select-tests", "success", "2026-12-21T15:20:00Z"),
-                run("select-tests", "failure", "2026-12-21T15:25:00Z"),
-            ],
+            {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}},
+            {PUSH_HEAD_SHA: [run("select-tests", "failure")]},
             None,
             False,
         ),
-        ([run("Validation gate", "success")], None, False),
-        ([], "Internal Server Error", True),
+        (
+            {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}},
+            {PUSH_HEAD_SHA: [run("select-tests", "success", status="in_progress")]},
+            None,
+            False,
+        ),
+        (
+            {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}},
+            {
+                PUSH_HEAD_SHA: [
+                    run("select-tests", "success", "2026-12-21T15:20:00Z"),
+                    run("select-tests", "failure", "2026-12-21T15:25:00Z"),
+                ]
+            },
+            None,
+            False,
+        ),
+        (
+            {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}},
+            {PUSH_HEAD_SHA: [run("Validation gate", "success")]},
+            None,
+            False,
+        ),
+        (
+            {
+                "github": {
+                    "event_name": "pull_request",
+                    "sha": PR_MERGE_SHA,
+                    "event": {
+                        "pull_request": {
+                            "base": {"sha": PR_BASE_SHA},
+                            "head": {"sha": PR_HEAD_SHA},
+                        }
+                    },
+                }
+            },
+            {
+                # Checks on PR base or synthetic merge SHA must never satisfy an unproven PR head commit.
+                PR_BASE_SHA: [run("select-tests", "success"), run("Validation gate", "success")],
+                PR_MERGE_SHA: [run("select-tests", "success")],
+                PR_HEAD_SHA: [run("Validation gate", "success")],
+            },
+            None,
+            False,
+        ),
+        (
+            {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}},
+            {},
+            "Internal Server Error",
+            True,
+        ),
     ],
     ids=[
         "prerequisite-failed",
         "prerequisite-in-progress",
         "prerequisite-revoked",
         "unrelated-check-only",
+        "pr-checks-only-on-base-and-merge-sha",
         "checks-api-error",
     ],
 )
 def test_cold_typecheck_smoke_negative_controls_fall_back_to_full(
     tmp_path: Path,
-    checks_for_sha: list[dict[str, str]],
+    context: Context,
+    checks_by_ref: dict[str, list[dict[str, str]]],
     api_error: str | None,
     expect_warning: bool,
 ) -> None:
     """INVARIANT: missing, failed, running, revoked, or unreadable proof still forces mode=full."""
-    _, _, step = _cold_typecheck_smoke_step()
-    inputs = step["with"]
-    context = {"github": {"event_name": "push", "sha": PUSH_HEAD_SHA, "event": {"before": PREV_MAIN_SHA}}}
-    base = _resolve_input(inputs["base"], context)
-    clean_checks = _resolve_input(inputs["clean-base-checks"], context)
+    smoke = _cold_typecheck_smoke_config()
+    inputs = smoke.scope_step["with"]
+    assert isinstance(inputs, dict)
+    base = _resolve_input(str(inputs["base"]), context)
+    head = _resolve_input(str(inputs["head"]), context)
+    clean_checks = _resolve_input(str(inputs["clean-base-checks"]), context)
 
     proof = _run_action_proof_step(
         clean_base=base,
         clean_base_checks=clean_checks,
-        checks_by_ref={base: checks_for_sha},
+        checks_by_ref=checks_by_ref,
         api_error=api_error,
     )
-    assert proof["outputs"] == {"proven": "false"}
-    assert bool(proof["warnings"]) is expect_warning
+    assert proof.outputs == {"proven": "false"}
+    assert bool(proof.warnings) is expect_warning
 
-    outputs = execute(tmp_path, proven_base=str(proof["outputs"]["proven"]), git_ok=True, uv=SCOPED)
+    outputs = execute(
+        tmp_path,
+        proven_base=proof.outputs["proven"],
+        git_ok=True,
+        uv=SCOPED,
+        base=base,
+        head=head,
+    )
     assert outputs["mode"] == "full"
-    assert "no successful clean-base check run" in outputs["reason"]
+    assert f"base {base} has no successful clean-base check run" in outputs["reason"]
     assert outputs["paths"] == ""
 
 
 def test_cold_typecheck_smoke_workflow_invariants() -> None:
     """INVARIANT: smoke relies on a synchronous unique prerequisite job, no polling, cold runner, and fail-closed fallback."""
-    workflow, job, step = _cold_typecheck_smoke_step()
-    prerequisite = job["needs"]
+    smoke = _cold_typecheck_smoke_config()
+    prerequisite = smoke.job["needs"]
     assert prerequisite == "select-tests"
-    prerequisite_job = workflow["jobs"][prerequisite]
+    prerequisite_job = smoke.jobs[prerequisite]
     prerequisite_check_name = prerequisite_job.get("name", prerequisite)
-    assert step["with"]["clean-base-checks"] == prerequisite_check_name
+    inputs = smoke.scope_step["with"]
+    assert isinstance(inputs, dict)
+    assert inputs["clean-base-checks"] == prerequisite_check_name
 
     # Ensure no other workflow defines a job with the same check-run name, which would create cross-workflow races.
     other_check_names: list[tuple[str, str]] = []
@@ -423,13 +532,14 @@ def test_cold_typecheck_smoke_workflow_invariants() -> None:
     assert not other_check_names, f"cross-workflow check-run name collision: {other_check_names}"
 
     # No polling or artificial sleeps anywhere in the smoke job.
-    steps = job["steps"]
+    steps = smoke.job["steps"]
+    assert isinstance(steps, list)
     for item in steps:
         run_script = item.get("run", "")
         assert not re.search(r"\bsleep\b", run_script), f"polling/delay forbidden in cold-typecheck-scope: {item}"
 
     # Runner must stay cold (no setup-uv before ./actions/typecheck-scope) and require real mode=none computation.
-    scope_index = steps.index(step)
+    scope_index = steps.index(smoke.scope_step)
     assert not any("setup-uv" in item.get("uses", "") for item in steps[:scope_index])
     assert any('test "$MODE" = none' in item.get("run", "") for item in steps[scope_index + 1 :])
 
