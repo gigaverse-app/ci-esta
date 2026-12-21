@@ -458,3 +458,83 @@ def test_completed_workflow_report_edits_keep_bun_and_workflow_dependencies(repo
         assert selection.mode == "full", selection.reason
     result = plan_work(repo, lanes(), base, head, previous_failures=failures)
     assert result.lanes == expected, result.lane_reasons
+
+
+@pytest.mark.parametrize(
+    ("edit", "mode"),
+    [
+        ("ci test", "none"),
+        ("after gate", "none"),
+        ("both", "none"),
+        ("with source", "scoped"),
+        ("with unknown", "full"),
+        ("other python", "full"),
+        ("deleted contract", "full"),
+        ("preload reads ci", "full"),
+        ("before gate", "full"),
+        ("gate inputs", "full"),
+        ("downstream job", "full"),
+        ("worker", "full"),
+        ("test reads ci", "scoped"),
+        ("previous failure", "none"),
+    ],
+)
+def test_bun_ci_only_changes_preserve_real_inputs(repository, edit, mode):
+    repo, _ = repository
+    path = ".github/workflows/check.yml"
+    contract = ".github/tests/test_routing.py"
+    workflow = """on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [{run: bun test}]
+  gate:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+        with: {planner: plan}
+      - run: echo old
+"""
+    if edit == "downstream job":
+        workflow += "  ship:\n    needs: gate\n    runs-on: ubuntu-latest\n    steps: [{run: echo ship}]\n"
+    if edit == "preload reads ci":
+        write(repo, "bunfig.toml", '[test]\npreload = ["./setup.ts"]\n')
+        write(repo, "setup.ts", "import config from './.github/tests/test_routing.py' with { type: 'text' };\n")
+    if edit == "test reads ci":
+        write(repo, "tests/feature/b.test.ts", TEST.format(
+            imports="import config from '../../.github/tests/test_routing.py' with { type: 'text' };"
+        ))
+    write(repo, contract, "def test_passing(): pass\n")
+    write(repo, path, workflow)
+    base = commit(repo)
+    if edit != "after gate":
+        write(repo, contract, "def test_changed(): pass\n")
+    if edit == "with source":
+        write(repo, "src/b.ts", "export const b = 7;\n")
+    if edit == "with unknown":
+        write(repo, ".github/data.yml", "value: 1\n")
+    if edit == "deleted contract":
+        (repo / contract).unlink()
+    if edit == "other python":
+        write(repo, ".github/tests/setup.py", "pass\n")
+    if edit in {"after gate", "both", "downstream job", "previous failure"}:
+        write(repo, path, workflow.replace("echo old", "echo new"))
+    if edit == "worker":
+        write(repo, path, workflow.replace("bun test", "bun test --isolate"))
+    if edit == "gate inputs":
+        write(repo, path, workflow.replace("planner: plan", "planner: other"))
+    if edit == "before gate":
+        write(repo, path, workflow.replace("      - uses:", "      - run: echo first\n      - uses:"))
+    head = commit(repo)
+    selection = plan_affected_tests(SelectionRequest(cwd=repo, base=base))
+    result = plan_work(repo, lanes(), base, head, previous_failures=(
+        ["tests/unit/a.test.ts"] if edit == "previous failure" else []
+    ))
+    assert selection.mode == mode, selection.reason
+    if mode == "scoped":
+        assert selection.selected_files == ["tests/feature/b.test.ts"]
+    assert result.lanes == {
+        "unit": mode == "full" or edit == "previous failure",
+        "feature": mode != "none",
+    }, result.lane_reasons

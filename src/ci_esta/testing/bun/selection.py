@@ -21,7 +21,7 @@ from ci_esta.testing.bun.models import (
 )
 from ci_esta.testing.bun.readers import names_untracked_inputs
 from ci_esta.testing.dependencies import declared_edges
-from ci_esta.workflow_graph import is_workflow, load_workflow, observes_completion
+from ci_esta.workflow_graph import downstream_workflow_edit, is_workflow, load_workflow
 
 
 def safe_path(value: str) -> bool:
@@ -74,12 +74,11 @@ def _declared_plan(request: SelectionRequest, plan: SelectionPlan, changes: list
     if any(graph[preload] & changed for preload in preloads):
         plan.reason = 'Full suite for a changed preload dependency'
         return plan
-    for path in unmodeled_inputs(changed, graph):
-        # Only otherwise-unexplained inputs need their triggers checked. Direct test
+    for path in unmodeled_inputs(changed, graph, files):
+        # Only otherwise-unexplained inputs need their workflow changes checked. Direct test
         # and preload reads still see the complete change set.
-        if is_workflow(path) and all(
-            observes_completion(load_workflow(request.cwd, revision, path))
-            for revision in (plan.base, plan.tested_sha)
+        if is_workflow(path) and downstream_workflow_edit(
+            load_workflow(request.cwd, plan.base, path), load_workflow(request.cwd, plan.tested_sha, path)
         ):
             continue
         plan.reason = f"Full suite for an undeclared non-import input: {path}"

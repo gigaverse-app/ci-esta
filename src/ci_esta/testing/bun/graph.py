@@ -37,13 +37,19 @@ from ci_esta.testing.dependencies import declared_edges
 BUNFIG = re.compile(r"(?:^|/)bunfig[^/]*\.toml$")
 #: Files Bun parses for further imports; other inputs (styles, images, text) are leaves.
 MODULE = re.compile(r"\.(?:[cm]?[jt]sx?|json)$")
+# Python CI test modules have their own runner. Keep helpers, fixtures and
+# arbitrary Python scripts subject to the unknown-input fallback.
+CI_TEST = re.compile(r"\.github/tests/test_[a-zA-Z0-9_]+\.py")
 
 
-def unmodeled_inputs(changed: set[str], graph: dict[str, set[str]]) -> list[str]:
+def unmodeled_inputs(changed: set[str], graph: dict[str, set[str]], files: set[str]) -> list[str]:
     """The same unknown-input fallback for lane admission and individual test selection."""
     modeled = set().union(*graph.values()) if graph else set()
-    return sorted(path for path in changed - modeled
-                  if not MODULE.search(path) and not path.endswith(".md") and not is_declaration(path))
+    return sorted(
+        path for path in changed - modeled
+        if not MODULE.search(path) and not path.endswith(".md") and not is_declaration(path)
+        and not (path in files and CI_TEST.fullmatch(path))
+    )
 
 
 #: Runtime built-ins, never repository files.
@@ -273,7 +279,7 @@ def bun_lane_reasons(
     environment: list[str] | None = BUN_ENVIRONMENT_FILES,
     *,
     admitted: set[str] | None = None,
-    completion_workflows: set[str] | None = None,
+    downstream_workflows: set[str] | None = None,
     selected_files: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """Reasons each lane with Bun tests is selected; lanes without Bun tests are absent.
@@ -336,7 +342,7 @@ def bun_lane_reasons(
         return {name: [reason] for name in (lanes if unclaimed else bun_lanes)}
     # WorkflowGraph already evaluated these downstream workflows. A test or preload
     # can still read their YAML, so keep the complete change set for dependency edges.
-    if unknown := unmodeled_inputs(changed - (completion_workflows or set()), graph):
+    if unknown := unmodeled_inputs(changed - (downstream_workflows or set()), graph, set(files)):
         reason = f"full-suite fallback: undeclared non-import input: {unknown[0]}"
         return {name: [reason] for name in (lanes if unclaimed else bun_lanes)}
     preload_changed = any(graph[path] & changed for path in preloads if present)
