@@ -699,6 +699,7 @@ def test_simple_profile_verifies_pr_head_merge_commit(tmp_path):
         "manifest-duplicate-key",
         "manifest-array",
         "manifest-added",
+        "manifest-deleted",
         "changelog-only",
         "delete-changelog",
         "downgrade",
@@ -744,6 +745,8 @@ def test_simple_profile_rejects_structural_content_and_version_violations(tmp_pa
         write(tmp_path, ".release-please-manifest.json", '{".": "1.0.0", ".": "1.1.0"}\n')
     elif case == "manifest-array":
         write(tmp_path, ".release-please-manifest.json", '["1.1.0"]\n')
+    elif case == "manifest-deleted":
+        (tmp_path / ".release-please-manifest.json").unlink()
     elif case == "changelog-only":
         write(tmp_path, ".release-please-manifest.json", '{".":"1.0.0"}\n')
     elif case == "delete-changelog":
@@ -774,10 +777,12 @@ def test_simple_profile_rejects_structural_content_and_version_violations(tmp_pa
         "manifest-executable",
         "manifest-symlink",
         "manifest-binary",
+        "manifest-invalid-utf8",
         "changelog-executable",
         "changelog-symlink",
         "changelog-binary-modified",
         "changelog-binary-added",
+        "changelog-invalid-utf8",
     ],
 )
 def test_simple_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, case):
@@ -797,10 +802,16 @@ def test_simple_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, c
         head = _commit_tree_with_entry(
             tmp_path, ".release-please-manifest.json", "100644", b'{".":"1.0.0"}\x00\n', base
         )
+    elif case == "manifest-invalid-utf8":
+        head = _commit_tree_with_entry(
+            tmp_path, ".release-please-manifest.json", "100644", b'{".":"1.0.0"}\xff\n', base
+        )
     elif case == "changelog-executable":
         head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100755", b"# Changelog\n## 1.0.0\n", base)
     elif case == "changelog-symlink":
         head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "120000", b"README.md", base)
+    elif case == "changelog-invalid-utf8":
+        head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100644", b"# Changelog\xff\n", base)
     else:
         head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100644", b"# Changelog\x00\n", base)
 
@@ -957,33 +968,39 @@ def test_python_module_profile_rejects_code_mismatch_and_structural_violations(t
         new_version=new_version,
     )
 
-    init_path = tmp_path / f"src/{module_dir}/__init__.py"
+    init_rel = f"src/{module_dir}/__init__.py"
+    init_path = tmp_path / init_rel
     if case == "missing-module-init":
-        write(tmp_path, f"src/{module_dir}/__init__.py", init_content)
+        _write_exact_bytes(tmp_path, init_rel, init_content.encode("utf-8"))
     elif case == "extra-source-file":
         write(tmp_path, "src/example_tool/cli.py", "def main(): pass\n")
     elif case == "deleted-module-init":
         init_path.unlink()
     elif case == "injected-statement-same-line":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Example package."""\n\n__version__ = "1.25.1"; import os\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"; import os\n')
     elif case == "injected-statement-new-line":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Example package."""\n\n__version__ = "1.25.1"\nprint(1)\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"\nprint(1)\n')
     elif case == "unrelated-comment-edit":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Edited package."""\n\n__version__ = "1.25.1"\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Edited package."""\n\n__version__ = "1.25.1"\n')
     elif case == "whitespace-edit":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Example package."""\n\n__version__  = "1.25.1"\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__  = "1.25.1"\n')
     elif case == "line-ending-edit":
-        init_path.write_bytes(b'"""Example package."""\r\n\r\n__version__ = "1.25.1"\r\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\r\n\r\n__version__ = "1.25.1"\r\n')
     elif case == "version-mismatch-head":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Example package."""\n\n__version__ = "1.25.2"\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.2"\n')
     elif case == "version-mismatch-base":
-        write(tmp_path, f"src/{module_dir}/__init__.py", '"""Example package."""\n\n__version__ = "1.25.1"\n')
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"\n')
     elif case == "dependency-edit":
         write(tmp_path, "pyproject.toml", project.replace("1.25.0", "1.25.1") + 'dependencies = ["httpx"]\n')
     elif case == "syntax-error":
-        write(tmp_path, f"src/{module_dir}/__init__.py", 'def (:\n__version__ = "1.25.1"\n')
+        _write_exact_bytes(tmp_path, init_rel, b'def (:\n__version__ = "1.25.1"\n')
 
     head = commit(tmp_path, f"case {case}")
+    if case == "missing-module-init":
+        assert init_rel not in git(tmp_path, "diff", "--name-only", base, head).splitlines()
+    elif case not in {"deleted-module-init", "line-ending-edit"}:
+        blob = subprocess.check_output(["git", "-C", str(tmp_path), "show", f"{head}:{init_rel}"])
+        assert b"\r\n" not in blob
     assert _run_classifier(tmp_path, base, head, "--profile", "python-module") == {"version_only": False}
 
 
