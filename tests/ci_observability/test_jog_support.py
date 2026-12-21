@@ -21,6 +21,7 @@ from ci_esta.ci_observability.action import ActionConfig, run
 from ci_esta.ci_observability.github import GitHubActionsClient
 from ci_esta.ci_observability.impact import ImpactComparison, RunReference, collect_impact, render_impact
 from ci_esta.ci_observability.models import (
+    CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
     GateKind,
     GitHubCommitStatusV1,
@@ -32,8 +33,20 @@ from ci_esta.ci_observability.models import (
 from ci_esta.ci_observability.pricing import (
     estimate_job_cost,
 )
+from ci_esta.ci_observability.providers import (
+    EXTENSION,
+    read_evidence,
+    read_job_evidence,
+    read_job_samples,
+    read_job_step_resources,
+)
+from ci_esta.ci_observability.providers import jog_api as jog_api_module
+from ci_esta.ci_observability.providers.base import ResourceSample, StepResourceEvidence
 from ci_esta.ci_observability.providers.jog_api import (
+    JOG_MAX_CONSECUTIVE_ERRORS,
+    JOG_MAX_DETAIL_REQUESTS,
     JogApiClient,
+    JogEvidence,
     load_jog_token,
     parse_job_run_telemetry,
 )
@@ -49,6 +62,11 @@ from tests.ci_observability.builders import RECORDED_AT
 from tests.ci_observability.efficiency_builders import report as efficiency_report
 
 HEAD_SHA = "a" * 40
+
+
+def _mock_jog_client(handler):
+    """Forward production kwargs (such as max_retries=0 and timeout) while swapping only HTTP transport."""
+    return lambda token, **kw: JogApiClient(token, transport=httpx.MockTransport(handler), **kw)
 
 
 def _jog_report(
@@ -262,7 +280,13 @@ def test_jog_api_client_headers_retries_and_telemetry_parsing() -> None:
 
 @pytest.mark.parametrize("failure", [None, "incomplete", "mismatched", "offline"])
 def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path, failure: str | None) -> None:
+    start = RECORDED_AT
+    end = start + timedelta(seconds=61)
+    start_ms = int(start.timestamp() * 1000)
+    jog_requests: list[str] = []
+
     def jog_handler(request: httpx.Request) -> httpx.Response:
+        jog_requests.append(str(request.url))
         if request.url.path.endswith("/advice/runs"):
             if failure == "offline":
                 raise httpx.ConnectTimeout("unavailable")
@@ -277,6 +301,8 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
                     "runs": [
                         {
                             "jobId": 77,
+                            "job": {"repo": "gigaverse-app/example", "workflowFile": "ci.yml", "name": "Tests"},
+                            "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
                             "size": "jog-8vcpu",
                             "seconds": 60,
                             "cost": 4400,
@@ -291,7 +317,14 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
                             "resources": {
                                 "memoryAtAnonPeakBytes": 7 * 1024**3,
                                 "samples": [
-                                    {"startMs": 0, "endMs": 60000, "cpuMillicpus": 3000, "memoryExcludingCacheBytes": 7 * 1024**3, "ioStallUsec": 1_200_000},
+                                    {
+                                        "startMs": start_ms,
+                                        "endMs": start_ms + 60_000,
+                                        "stepNumber": 1,
+                                        "cpuMillicpus": 3000,
+                                        "memoryExcludingCacheBytes": 7 * 1024**3,
+                                        "ioStallUsec": 1_200_000,
+                                    },
                                 ],
                                 "steps": [
                                     {"number": 1, "measuredMs": 55000, "cpuMillicpus": 3200, "memoryExcludingCacheBytes": 7 * 1024**3, "ioStallUsec": 1_000_000},
@@ -327,8 +360,6 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
             },
         )
 
-    start = RECORDED_AT
-    end = start + timedelta(seconds=61)
     run_meta = GitHubRunV1(
         id=123,
         path=".github/workflows/ci.yml",
@@ -377,10 +408,7 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
         patch.object(GitHubActionsClient, "get_run", return_value=run_meta),
         patch.object(GitHubActionsClient, "list_jobs", return_value=[job]),
         patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[status]),
-        patch(
-            "ci_esta.ci_observability.providers.jog_api.JogApiClient",
-            side_effect=lambda token, **kw: JogApiClient(token, transport=httpx.MockTransport(jog_handler)),
-        ),
+        patch.object(jog_api_module, "JogApiClient", side_effect=_mock_jog_client(jog_handler)),
     ):
         assert run(config, end) == 0
 
@@ -396,12 +424,24 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
         assert data["runner_cost"]["estimated_cost_usd"] == "0.004474"
         assert data["billing_jobs"][0]["cpu_allocation"]["used_core_seconds"] is None
         assert "ci_jog_billed_cost_usd" not in prom
+        if failure == "offline":
+            # Circuit breaker stops after the single failed list request.
+            assert len(jog_requests) == 1
         return
     # Authoritative Jog billed charge ($0.004400) wins over 61s catalog estimate ($0.004474).
     assert data["runner_cost"]["estimated_cost_usd"] == "0.004400"
     assert data["billing_jobs"][0]["cpu_allocation"]["used_core_seconds"] == pytest.approx(180.0)
     advice = data["extensions"]["ci-esta.runner-providers"]["jog"]["advice"]
     assert len(advice) == 1 and advice[0]["job_name"] == "Tests"
+    # Verify generic offline evidence hooks replay native samples and step peak cores.
+    replayed = CiObservabilityReportV1.model_validate_json(report_text)
+    replayed_samples = read_job_samples(replayed, 77)
+    replayed_steps = read_job_step_resources(replayed, 77)
+    assert len(replayed_samples) == 1
+    assert replayed_samples[0].step_name == "Run suite"
+    assert replayed_samples[0].avg_cores == pytest.approx(3.0)
+    assert len(replayed_steps) == 1
+    assert replayed_steps[0].peak_cores == pytest.approx(3.0)
     assert "Jog runner telemetry" in md
     assert "1 OOM kill" in md
     assert "Run suite" in md
@@ -677,3 +717,523 @@ def test_partial_io_observations_are_not_total_wait():
                {"startMs": 2000, "endMs": 3000, "ioStallUsec": None}]
     data = parse_job_run_telemetry({"size": "jog", "seconds": 2, "cost": 40, "resources": {"samples": samples}})
     assert data.io_stall_seconds is None
+
+
+def test_parse_telemetry_clips_windows_deoverlaps_and_preserves_step_peaks() -> None:
+    """INVARIANTS I2/I3: Units convert cleanly, overlaps never double-count, and window clipping holds."""
+    start = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=10)
+    t0 = int(start.timestamp() * 1000)
+    payload = {
+        "size": "jog-8vcpu",
+        "seconds": 10,
+        "cost": 734,
+        "cpuPeakMillicpus": 7901,
+        "resources": {
+            "samples": [
+                # Out of window before job start (excluded)
+                {"startMs": t0 - 3000, "endMs": t0 - 1000, "stepNumber": 1, "cpuMillicpus": 6000, "ioStallUsec": 900_000},
+                # Straddles start: only [t0, t0+2s] overlaps (fraction 0.5)
+                {"startMs": t0 - 2000, "endMs": t0 + 2000, "stepNumber": 2, "cpuMillicpus": 7887, "memoryExcludingCacheBytes": 2_000_000_000, "ioStallUsec": 400_000},
+                # Out of order & overlapping [t0+1s, t0+4s]: only [t0+2s, t0+4s] counts (2s)
+                {"startMs": t0 + 1000, "endMs": t0 + 4000, "stepNumber": 2, "cpuMillicpus": 3000, "memoryExcludingCacheBytes": 1_500_000_000, "ioStallUsec": 600_000},
+                # Exact duplicate nested inside previous interval (ignored)
+                {"startMs": t0 + 2000, "endMs": t0 + 3000, "stepNumber": 2, "cpuMillicpus": 8000, "ioStallUsec": 1_000_000},
+                # Unassigned step boundary interval [t0+5s, t0+7s] (gap at 4..5s stays uncovered)
+                {"startMs": t0 + 5000, "endMs": t0 + 7000, "stepNumber": None, "cpuMillicpus": 1000, "ioStallUsec": 100_000},
+                # Straddles end: only [t0+8s, t0+10s] counts (2s)
+                {"startMs": t0 + 8000, "endMs": t0 + 12000, "stepNumber": 3, "cpuMillicpus": 4000, "ioStallUsec": 200_000},
+                # Non-finite / reversed samples (ignored without crashing)
+                {"startMs": t0 + 5000, "endMs": t0 + 5000, "stepNumber": 3, "cpuMillicpus": 2000},
+                {"startMs": float("nan"), "endMs": t0 + 9000, "stepNumber": 3, "cpuMillicpus": 2000},
+            ],
+            # Pre-aggregated steps include out-of-window time and must be replaced by clipped samples.
+            "steps": [
+                {"number": 2, "measuredMs": 99_000, "cpuMillicpus": 500},
+            ],
+        },
+    }
+    telemetry = parse_job_run_telemetry(
+        payload,
+        step_names={2: "Restore dependencies", 3: "Run tests"},
+        window_start=start,
+        window_end=end,
+    )
+    # Effective non-overlapping intervals: [0,2] @ 7.887c, [2,4] @ 3.0c, [5,7] @ 1.0c, [8,10] @ 4.0c -> 8.0s total.
+    assert telemetry.covered_seconds == pytest.approx(8.0)
+    assert telemetry.covered_seconds <= 10.0
+    assert telemetry.used_core_seconds == pytest.approx(2 * 7.887 + 2 * 3.0 + 2 * 1.0 + 2 * 4.0)
+    assert telemetry.peak_cores == pytest.approx(7.901)
+    samples = telemetry.resource_samples()
+    assert len(samples) == 4
+    assert all(samples[i].end_seconds <= samples[i + 1].start_seconds for i in range(len(samples) - 1))
+    assert samples[0].step_name == "Restore dependencies"
+    assert samples[2].step_number is None and samples[2].step_name is None
+    steps_by_num = {step.step_number: step for step in telemetry.step_resources()}
+    assert set(steps_by_num) == {2, 3}
+    assert steps_by_num[2].measured_seconds == pytest.approx(4.0)
+    assert steps_by_num[2].peak_cores == pytest.approx(7.887)
+    assert steps_by_num[2].avg_cores == pytest.approx((2 * 7.887 + 2 * 3.0) / 4.0, abs=1e-3)
+    assert steps_by_num[3].measured_seconds == pytest.approx(2.0)
+    assert steps_by_num[3].peak_cores == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize(
+    ("bad_start", "bad_end", "bad_cores"),
+    [
+        (10.0, 10.0, 1.0),
+        (10.0, 9.0, 1.0),
+        (float("nan"), 10.0, 1.0),
+        (0.0, float("inf"), 1.0),
+        (0.0, 10.0, -0.1),
+    ],
+)
+def test_resource_sample_rejects_invalid_windows_and_nonfinite_values(
+    bad_start: float, bad_end: float, bad_cores: float
+) -> None:
+    """INVARIANT I2: Generic ResourceSample enforces finite nonnegative values and end > start."""
+    with pytest.raises(ValueError):
+        ResourceSample(start_seconds=bad_start, end_seconds=bad_end, avg_cores=bad_cores)
+
+
+def test_jog_collect_two_stage_bounds_network_prioritizes_large_jobs_and_avoids_404_storms(monkeypatch) -> None:
+    """INVARIANT I6: 1 repo list call + at most JOG_MAX_DETAIL_REQUESTS prioritized by reserved core-s."""
+    monkeypatch.setenv("INPUT_JOG_TOKEN", "jog_pat_secret")
+    start = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    end_long = start + timedelta(seconds=100)
+    end_short = start + timedelta(seconds=20)
+    start_ms = int(start.timestamp() * 1000)
+
+    # 30 Jog jobs (exceeds JOG_MAX_DETAIL_REQUESTS=24): 4 large 8-vCPU jobs, 24 small 2-vCPU jobs, 2 unsettled jobs,
+    # plus 1 duplicate job_id entry to verify deduplication.
+    jobs = []
+    list_rows = []
+    for i in range(4):
+        jid = 1000 + i
+        jobs.append(
+            _observe_job(
+                GitHubJobV1(
+                    id=jid,
+                    name=f"big-{i}",
+                    labels=["jog-8vcpu"],
+                    runner_name=f"jog-b{i}",
+                    status="completed",
+                    conclusion="success",
+                    started_at=start,
+                    completed_at=end_long,
+                    steps=[GitHubStepV1(number=1, name="Setup", status="completed", started_at=start, completed_at=end_long)],
+                ),
+                start,
+                end_long,
+            )
+        )
+        list_rows.append(
+            {
+                "jobId": jid,
+                "job": {"repo": "acme/app", "name": f"big-{i}"},
+                "at": end_long.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "size": "jog-8vcpu",
+                "seconds": 100,
+                "cost": 7334,
+                "cpuPeakMillicpus": 7800,
+                "resources": None,
+            }
+        )
+    for i in range(24):
+        jid = 2000 + i
+        jobs.append(
+            _observe_job(
+                GitHubJobV1(
+                    id=jid,
+                    name=f"small-{i}",
+                    labels=["jog"],
+                    runner_name=f"jog-s{i}",
+                    status="completed",
+                    conclusion="success",
+                    started_at=start,
+                    completed_at=end_short,
+                ),
+                start,
+                end_short,
+            )
+        )
+        list_rows.append(
+            {
+                "jobId": jid,
+                "job": {"repo": "acme/app", "name": f"small-{i}"},
+                "at": end_short.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "size": "jog",
+                "seconds": 20,
+                "cost": 400,
+                "cpuPeakMillicpus": 1200,
+                "resources": None,
+            }
+        )
+    # 2 jobs absent from Jog's complete list page (must NOT trigger doomed ?jobId= 404 requests).
+    for i in range(2):
+        jobs.append(
+            _observe_job(
+                GitHubJobV1(
+                    id=3000 + i,
+                    name=f"unsettled-{i}",
+                    labels=["jog"],
+                    runner_name=f"jog-u{i}",
+                    status="completed",
+                    conclusion="success",
+                    started_at=start,
+                    completed_at=end_short,
+                ),
+                start,
+                end_short,
+            )
+        )
+    # Duplicate job_id entry must be deduplicated.
+    jobs.append(jobs[0])
+
+    list_calls = 0
+    detail_ids: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_calls
+        if request.url.path.endswith("/advice/runs"):
+            if "repo" in request.url.params:
+                list_calls += 1
+                # Simulate clock-skew 400 on first anchored `until` call to verify single fallback.
+                if "until" in request.url.params:
+                    return httpx.Response(400, json={"error": "bad_request"})
+                return httpx.Response(200, json={"runs": list_rows, "next": None})
+            jid = int(request.url.params["jobId"])
+            detail_ids.append(jid)
+            base = next(row for row in list_rows if row["jobId"] == jid)
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [
+                        {
+                            **base,
+                            "resources": {
+                                "samples": [
+                                    {"startMs": start_ms, "endMs": start_ms + 15_000, "stepNumber": 1, "cpuMillicpus": 7900}
+                                ],
+                                "steps": [{"number": 1, "measuredMs": 15_000, "cpuMillicpus": 7900}],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"jobs": []})
+
+    with patch.object(jog_api_module, "JogApiClient", side_effect=_mock_jog_client(handler)):
+        evidence = JogEvidence.collect("acme/app", None, jobs)
+
+    assert evidence is not None
+    # 1 anchored list (400) + 1 unanchored list fallback.
+    assert list_calls == 2
+    # Hard cap on detail fetches; unsettled jobs (3000, 3001) never fetched; duplicate never double-fetched.
+    assert len(detail_ids) == JOG_MAX_DETAIL_REQUESTS
+    assert len(set(detail_ids)) == JOG_MAX_DETAIL_REQUESTS
+    assert 3000 not in detail_ids and 3001 not in detail_ids
+    # All 4 high-reservation 8-vCPU jobs are prioritized and get native samples.
+    for big_id in range(1000, 1004):
+        assert big_id in detail_ids
+        assert len(evidence.job_samples(big_id)) == 1
+        assert evidence.job_step_resources(big_id)[0].peak_cores == pytest.approx(7.9)
+    # Remaining 4 matched small jobs outside the detail cap STILL keep Stage 1 billing and peak CPU.
+    assert len(evidence.jobs) == 28
+    uncapped_small = [jid for jid in range(2000, 2024) if jid not in detail_ids]
+    assert len(uncapped_small) == 4
+    for small_id in uncapped_small:
+        assert evidence.jobs[small_id].billed_cost_usd == Decimal("0.000400")
+        assert evidence.jobs[small_id].peak_cores == pytest.approx(1.2)
+        assert evidence.job_samples(small_id) == ()
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404, 409, 429, 503])
+def test_jog_collect_aborts_immediately_on_list_failure_without_per_job_storm(monkeypatch, status_code: int) -> None:
+    """INVARIANT I6: Auth, 404, rate-limit, or 5xx on Stage 1 never fans out to per-job calls."""
+    monkeypatch.setenv("INPUT_JOG_TOKEN", "jog_pat_secret")
+    start = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    jobs = [
+        _observe_job(
+            GitHubJobV1(
+                id=500 + i,
+                name=f"job-{i}",
+                labels=["jog"],
+                runner_name=f"jog-{i}",
+                status="completed",
+                conclusion="success",
+                started_at=start,
+                completed_at=end,
+            ),
+            start,
+            end,
+        )
+        for i in range(12)
+    ]
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(status_code, json={"error": "failed"})
+
+    with patch.object(jog_api_module, "JogApiClient", side_effect=_mock_jog_client(handler)):
+        assert JogEvidence.collect("acme/app", "ci.yml", jobs) is None
+
+    assert len(seen_urls) == 1
+    assert "jobId=" not in seen_urls[0]
+
+
+def test_jog_collect_circuit_breaker_stops_mid_detail_storm_and_preserves_stage1(monkeypatch) -> None:
+    """INVARIANT I6: Mid-Stage 2 429/503 trips the circuit breaker, skips advice, and retains Stage 1 data."""
+    monkeypatch.setenv("INPUT_JOG_TOKEN", "jog_pat_secret")
+    start = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    jobs = [
+        _observe_job(
+            GitHubJobV1(
+                id=600 + i,
+                name=f"job-{i}",
+                labels=["jog"],
+                runner_name=f"jog-{i}",
+                status="completed",
+                conclusion="success",
+                started_at=start,
+                completed_at=end,
+            ),
+            start,
+            end,
+        )
+        for i in range(15)
+    ]
+    list_rows = [
+        {
+            "jobId": 600 + i,
+            "job": {"repo": "acme/app", "name": f"job-{i}"},
+            "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "size": "jog",
+            "seconds": 30,
+            "cost": 600,
+            "cpuPeakMillicpus": 1100,
+            "resources": None,
+        }
+        for i in range(15)
+    ]
+    detail_calls = 0
+    advice_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_calls, advice_calls
+        if request.url.path.endswith("/advice"):
+            advice_calls += 1
+            return httpx.Response(200, json={"jobs": []})
+        if "repo" in request.url.params:
+            return httpx.Response(200, json={"runs": list_rows, "next": None})
+        detail_calls += 1
+        return httpx.Response(503, json={"error": "overloaded"})
+
+    with (
+        patch.object(jog_api_module, "JOG_MAX_WORKERS", 1),
+        patch.object(jog_api_module, "JogApiClient", side_effect=_mock_jog_client(handler)),
+    ):
+        evidence = JogEvidence.collect("acme/app", "ci.yml", jobs)
+
+    assert evidence is not None
+    assert detail_calls == JOG_MAX_CONSECUTIVE_ERRORS
+    assert advice_calls == 0
+    assert len(evidence.jobs) == 15
+    assert evidence.jobs[600].billed_cost_usd == Decimal("0.000600")
+
+
+def test_jog_collect_verifies_identity_attempts_and_rejects_mismatches(monkeypatch) -> None:
+    """INVARIANT I4: Distinct rerun attempts keep separate telemetry; mismatched repo/name/size/at/duplicate are rejected."""
+    monkeypatch.setenv("INPUT_JOG_TOKEN", "jog_pat_secret")
+    start = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=40)
+    start_ms = int(start.timestamp() * 1000)
+
+    def make_job(jid: int, name: str, attempt: int = 1, label: str = "jog-8vcpu"):
+        return _observe_job(
+            GitHubJobV1(
+                id=jid,
+                name=name,
+                run_attempt=attempt,
+                labels=[label],
+                runner_name=f"jog-{jid}",
+                status="completed",
+                conclusion="success",
+                started_at=start,
+                completed_at=end,
+            ),
+            start,
+            end,
+        )
+
+    attempt1 = make_job(101, "Tests", attempt=1)
+    attempt2 = make_job(102, "Tests", attempt=2)
+    wrong_repo = make_job(103, "WrongRepo")
+    wrong_name = make_job(104, "ExpectedName")
+    wrong_tier = make_job(105, "WrongTier", label="jog-8vcpu")
+    stale_at = make_job(106, "StaleCharge")
+    duplicate = make_job(107, "DuplicateId")
+
+    def base_res(mc: int) -> dict[str, object]:
+        return {"samples": [{"startMs": start_ms, "endMs": start_ms + 20_000, "cpuMillicpus": mc}]}
+    rows = [
+        {"jobId": 101, "job": {"repo": "Acme/App", "name": "Tests"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(2000)},
+        {"jobId": 102, "job": {"repo": "acme/app", "name": "Tests"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(5000)},
+        {"jobId": 103, "job": {"repo": "other/repo", "name": "WrongRepo"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(1000)},
+        {"jobId": 104, "job": {"repo": "acme/app", "name": "DifferentName"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(1000)},
+        {"jobId": 105, "job": {"repo": "acme/app", "name": "WrongTier"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-max-8vcpu", "seconds": 40, "cost": 5867, "resources": base_res(1000)},
+        {"jobId": 106, "job": {"repo": "acme/app", "name": "StaleCharge"}, "at": (start - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(1000)},
+        {"jobId": 107, "job": {"repo": "acme/app", "name": "DuplicateId"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(1000)},
+        {"jobId": 107, "job": {"repo": "acme/app", "name": "DuplicateId"}, "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "size": "jog-8vcpu", "seconds": 40, "cost": 2934, "resources": base_res(3000)},
+    ]
+
+    with patch.object(
+        jog_api_module,
+        "JogApiClient",
+        side_effect=_mock_jog_client(lambda req: httpx.Response(200, json={"runs": rows, "next": None})),
+    ):
+        evidence = JogEvidence.collect("acme/app", None, [attempt1, attempt2, wrong_repo, wrong_name, wrong_tier, stale_at, duplicate])
+
+    assert evidence is not None
+    assert set(evidence.jobs) == {101, 102}
+    assert evidence.jobs[101].used_core_seconds == pytest.approx(40.0)
+    assert evidence.jobs[102].used_core_seconds == pytest.approx(100.0)
+
+
+def test_allocation_prefers_native_samples_avoids_double_counting_and_falls_back_when_empty() -> None:
+    """INVARIANTS I3/I5: Native samples win without reading logs; empty/out-of-window samples fall back cleanly."""
+    start = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=50)
+    epoch_ms = int(start.timestamp() * 1000)
+
+    def jog_job(jid: int, name: str):
+        return _observe_job(
+            GitHubJobV1(
+                id=jid,
+                name=name,
+                labels=["jog-8vcpu"],
+                runner_name=f"jog-{jid}",
+                status="completed",
+                started_at=start,
+                completed_at=end,
+                steps=[
+                    GitHubStepV1(number=1, name="Measure runner CPU", status="completed", started_at=start, completed_at=start + timedelta(seconds=2)),
+                    GitHubStepV1(number=2, name="Post Measure runner CPU", status="completed", started_at=end - timedelta(seconds=1), completed_at=end),
+                ],
+            ),
+            start,
+            end,
+        )
+
+    covered_job = jog_job(1, "covered-by-jog")
+    empty_samples_job = jog_job(2, "empty-samples")
+    out_of_window_job = jog_job(3, "wrong-window")
+    hosted_job = _observe_job(
+        GitHubJobV1(
+            id=4,
+            name="hosted-ubuntu",
+            labels=["ubuntu-24.04"],
+            runner_name="GitHub Actions 1",
+            runner_group_name="GitHub Actions",
+            status="completed",
+            started_at=start,
+            completed_at=end,
+            steps=[
+                GitHubStepV1(number=1, name="Measure runner CPU", status="completed", started_at=start, completed_at=start + timedelta(seconds=2)),
+                GitHubStepV1(number=2, name="Post Measure runner CPU", status="completed", started_at=end - timedelta(seconds=1), completed_at=end),
+            ],
+        ),
+        start,
+        end,
+    )
+
+    ev = {
+        1: parse_job_run_telemetry(
+            {
+                "size": "jog-8vcpu",
+                "seconds": 50,
+                "cost": 3667,
+                "cpuPeakMillicpus": 7901,
+                "resources": {
+                    "samples": [
+                        {"startMs": epoch_ms, "endMs": epoch_ms + 20_000, "stepNumber": 1, "cpuMillicpus": 4000},
+                        {"startMs": epoch_ms + 20_000, "endMs": epoch_ms + 45_000, "stepNumber": 2, "cpuMillicpus": 2000},
+                    ]
+                },
+            }
+        ),
+        2: parse_job_run_telemetry(
+            {"size": "jog-8vcpu", "seconds": 50, "cost": 3667, "cpuPeakMillicpus": 656, "resources": {"samples": [], "steps": []}}
+        ),
+        3: parse_job_run_telemetry(
+            {
+                "size": "jog-8vcpu",
+                "seconds": 50,
+                "cost": 3667,
+                "cpuPeakMillicpus": 7700,
+                "resources": {"samples": [{"startMs": 0, "endMs": 30_000, "cpuMillicpus": 5000}]},
+            }
+        ),
+    }
+    log = f"2026-12-20T10:00:49Z [ci-esta-job-cpu] start_ms={epoch_ms + 500} end_ms={epoch_ms + 49000} used_usec=90000000"
+    read_log = Mock(return_value=log)
+    rows = allocation.collect(
+        [covered_job, empty_samples_job, out_of_window_job, hosted_job],
+        [],
+        None,
+        "",
+        repository_private=True,
+        pricing_plugins=("auto",),
+        evidence=ev,
+        read_job_log=read_log,
+    )
+    by_id = {row.job_id: row.cpu_allocation for row in rows}
+    # Job 1 used Jog native samples (45s, 130 core-s, 7.901 peak) and did NOT read logs (no double counting).
+    assert by_id[1].covered_seconds == pytest.approx(45.0)
+    assert by_id[1].used_core_seconds == pytest.approx(130.0)
+    assert by_id[1].peak_sampled_cores == pytest.approx(7.901)
+    # Job 2 had empty Jog samples: fell back to log counter for totals while preserving Jog's 0.656 peak.
+    assert by_id[2].covered_seconds == pytest.approx(48.5)
+    assert by_id[2].used_core_seconds == pytest.approx(90.0)
+    assert by_id[2].peak_sampled_cores == pytest.approx(0.656)
+    # Job 3 had out-of-window samples: fell back to log counter without polluting peak from wrong-window data.
+    assert by_id[3].covered_seconds == pytest.approx(48.5)
+    assert by_id[3].used_core_seconds == pytest.approx(90.0)
+    assert by_id[3].peak_sampled_cores is None
+    # Job 4 is non-Jog hosted Ubuntu: measured normally via hosted log fallback.
+    assert by_id[4].cores == 2
+    assert by_id[4].used_core_seconds == pytest.approx(90.0)
+    # Log was read for jobs 2, 3, and 4 — never for job 1.
+    assert {call.args[0] for call in read_log.call_args_list} == {2, 3, 4}
+
+
+def test_legacy_saved_jog_report_without_samples_or_step_peaks_replays_offline() -> None:
+    """INVARIANT I7: Reports saved before native samples/step peaks remain readable offline."""
+    report = _jog_report(["jog-8vcpu"])
+    legacy_payload = {
+        "jobs": {
+            "9001": {
+                "billed_cost_usd": "0.004400",
+                "covered_seconds": 55.0,
+                "used_core_seconds": 165.0,
+                "peak_cores": 5.2,
+                "size": "jog-8vcpu",
+                "billed_seconds": 60.0,
+                "steps": [
+                    {"step_number": 1, "step_name": "Build", "measured_seconds": 55.0, "avg_cores": 3.0},
+                ],
+            }
+        },
+        "advice": [],
+    }
+    saved = report.model_copy(update={"extensions": {**report.extensions, EXTENSION: {"jog": legacy_payload}}})
+    replayed = CiObservabilityReportV1.model_validate_json(saved.model_dump_json())
+    assert len(read_evidence(replayed)) == 1
+    assert read_job_evidence(replayed)[9001].billed_cost_usd == Decimal("0.004400")
+    assert read_job_samples(replayed, 9001) == ()
+    steps = read_job_step_resources(replayed, 9001)
+    assert len(steps) == 1 and isinstance(steps[0], StepResourceEvidence) and steps[0].peak_cores is None
+    assert "Jog runner telemetry" in render_markdown(replayed)

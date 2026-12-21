@@ -5,12 +5,50 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, ClassVar, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerSkuRateV1
 
 if TYPE_CHECKING:
     from ci_esta.adoption import Suggestion, _Job
+
+
+class ResourceSample(BaseModel):
+    """One provider-measured resource interval in Unix seconds, optionally bound to a GitHub step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    start_seconds: float = Field(ge=0)
+    end_seconds: float = Field(gt=0)
+    avg_cores: float = Field(ge=0)
+    step_number: int | None = Field(default=None, ge=1)
+    step_name: str | None = None
+    memory_bytes: int | None = Field(default=None, ge=0)
+    io_stall_seconds: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def valid_window(self) -> Self:
+        if self.end_seconds <= self.start_seconds:
+            raise ValueError("Resource sample end_seconds must exceed start_seconds")
+        return self
+
+    @property
+    def duration_seconds(self) -> float:
+        return self.end_seconds - self.start_seconds
+
+
+class StepResourceEvidence(BaseModel):
+    """Provider-measured resources attributed to one GitHub job step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    step_number: int = Field(ge=1)
+    step_name: str | None = None
+    measured_seconds: float = Field(ge=0)
+    avg_cores: float = Field(ge=0)
+    peak_cores: float | None = Field(default=None, ge=0)
+    memory_peak_bytes: int | None = Field(default=None, ge=0)
+    io_stall_seconds: float | None = Field(default=None, ge=0)
 
 
 class JobEvidence(BaseModel):
@@ -22,6 +60,14 @@ class JobEvidence(BaseModel):
     used_core_seconds: float | None = Field(default=None, ge=0)
     peak_cores: float | None = Field(default=None, ge=0)
 
+    def resource_samples(self) -> tuple[ResourceSample, ...]:
+        """Time-ordered native interval samples for this job, when captured by the provider."""
+        return ()
+
+    def step_resources(self) -> tuple[StepResourceEvidence, ...]:
+        """Per-step native resource summaries for this job, when captured by the provider."""
+        return ()
+
 
 class ProviderEvidence(BaseModel, ABC):
     """Optional typed report extension. Replay only renders stored data."""
@@ -32,6 +78,16 @@ class ProviderEvidence(BaseModel, ABC):
     @abstractmethod
     def collect(cls, repository: str, workflow: str | None, jobs: list[ObservedJobV1]) -> Self | None:
         """Fetch optional measurements for jobs matched to this provider."""
+
+    def job_samples(self, job_id: int) -> tuple[ResourceSample, ...]:
+        """Native interval samples for one job, or empty when absent."""
+        job = self.jobs.get(job_id)
+        return job.resource_samples() if job is not None else ()
+
+    def job_step_resources(self, job_id: int) -> tuple[StepResourceEvidence, ...]:
+        """Per-step native resource summaries for one job, or empty when absent."""
+        job = self.jobs.get(job_id)
+        return job.step_resources() if job is not None else ()
 
     def section(self, jobs: list[ObservedJobV1]) -> list[str]:
         return []

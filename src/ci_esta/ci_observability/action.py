@@ -36,7 +36,7 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
-from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, parse_plugins
+from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -473,7 +473,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         from ci_esta.ci_observability.allocation import collect
         private = run_metadata.repository.private if run_metadata.repository else None
         evidence = collect_evidence(report, run_metadata.path, config.runner_sku_rates, private, config.pricing_plugins)
-        samples = {key: row for data in evidence.values() for key, row in data.jobs.items()}
+        samples = evidence_jobs(evidence.values())
         if evidence:
             extensions = {**report.extensions, EXTENSION: {
                 name: data.model_dump(mode="json") for name, data in evidence.items()

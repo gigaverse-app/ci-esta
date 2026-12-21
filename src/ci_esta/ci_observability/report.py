@@ -43,7 +43,7 @@ from ci_esta.ci_observability.models import (
     TimingStatus,
 )
 from ci_esta.ci_observability.pricing import PRICING_URL, job_charge, matching_rate
-from ci_esta.ci_observability.providers import PLUGINS, PluginRate, read_evidence
+from ci_esta.ci_observability.providers import PLUGINS, PluginRate, read_evidence, read_job_evidence
 from ci_esta.ci_observability.providers.base import JobEvidence
 from ci_esta.ci_observability.timeline import render_timeline
 from ci_esta.timing import elapsed_seconds
@@ -854,7 +854,7 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
     if len(cost.billed_attempts) > 1:
         body += [f"_Includes workflow attempts: {', '.join(str(item) for item in cost.billed_attempts)}._", ""]
     estimates = report.extensions.get(JOB_ESTIMATES)
-    samples = {key: row for data in read_evidence(report) for key, row in data.jobs.items()}
+    samples = read_job_evidence(report)
     if samples:
         body += ["Provider charges replace estimates only for measured jobs. Other jobs use list or configured rates.", ""]
     body += [("| job | runner labels | runner / group | attempt | wall | cost | basis | source |" if plugins else
