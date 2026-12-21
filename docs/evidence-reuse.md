@@ -233,7 +233,7 @@ when anything is uncertain.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # or 'services'
+    profile: python # see Profiles below
     branch: release-please--branches--main
     # Optional newline-separated overrides (trimmed, case-insensitive).
     # test:* is always enforced even when these are omitted.
@@ -245,7 +245,7 @@ when anything is uncertain.
 
 ### Inputs and outputs
 
-- **`profile`** (required): `'python'` or `'services'`.
+- **`profile`** (required): `python`, `python-module`, `simple` or `services`.
 - **`branch`** (required): exact expected Release Please PR head ref.
 - **`override-labels`** (optional, default `''`): newline-separated exact PR
   label names that force normal CI (`release-only: 'false'`). Blank lines are
@@ -257,7 +257,7 @@ when anything is uncertain.
 - **`outputs.release-only`**: `'true'` only when every verification check passes;
   otherwise `'false'`.
 - **`outputs.version`**: the verified canonical SemVer (`X.Y.Z`) reported by the
-  shared classifier when `profile` is `'python'` and `release-only` is `'true'`;
+  shared classifier when a single version is verified and `release-only` is `'true'`;
   empty string (`''`) when `release-only` is `'false'` or `profile` is
   `'services'`.
 
@@ -271,6 +271,13 @@ when anything is uncertain.
   editable/virtual root package in `uv.lock`, and `"."` in the manifest. Every
   other byte of `pyproject.toml` and `uv.lock` (including dependencies, comments,
   and formatting) must remain identical.
+- **`python-module`** requires the same changes as `python` plus a matching
+  top-level `__version__` string literal update in `src/<package>/__init__.py`.
+  The package directory uses the normalized project name with underscores.
+  Any other source edit forces normal CI.
+- **`simple`** requires a stable version increase in the sole root manifest
+  entry (`.`). Only the optional creation or update of a regular UTF-8
+  `CHANGELOG.md` may accompany it.
 - **`services`** validates a root `.release-please-manifest.json` whose keys are
   exclusively `.releases/<service>` entries with an unchanged service set (no
   services added or removed) and non-decreasing canonical SemVer values with at

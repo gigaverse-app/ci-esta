@@ -8,7 +8,8 @@ inputs:
     description: >-
       Release format profile to classify: 'python' (root Python package with
       pyproject.toml, uv.lock, .release-please-manifest.json, and CHANGELOG.md)
-      or 'services' (root .release-please-manifest.json and
+      or 'python-module' (also verify the package __version__ literal),
+      'simple' (root manifest and optional changelog), or 'services' (root .release-please-manifest.json and
       .releases/<service>/{version.txt,CHANGELOG.md}).
     required: true
   branch:
@@ -40,8 +41,7 @@ outputs:
     value: ${{ steps.scope.outputs.release-only }}
   version:
     description: >-
-      Verified canonical Python release version from the shared classifier when
-      profile is 'python' and release-only is 'true'; empty string when
+      Verified version for a single-version release. Empty string when
       release-only is 'false' or profile is 'services'.
     value: ${{ steps.scope.outputs.version }}
 runs:

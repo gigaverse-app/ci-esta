@@ -1,7 +1,9 @@
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -10,6 +12,17 @@ from tests.testing.git_repo import commit, git, merge_pr, write
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "actions/resolve-lane-evidence/release_version.py"
 PYTHON = sys.executable
+
+
+def _load_release_version_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("_test_release_version", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+RELEASE_VERSION = _load_release_version_module()
 
 BASE_SERVICES_MANIFEST = {
     ".releases/alpha_service": "1.1.0",
@@ -570,3 +583,522 @@ proofTarget({github,context:{repo:{owner:'o',repo:'r'},runId:99,eventName:event,
     assert result["releaseOnly"] is True
     assert result["sha"] == base
     assert result["pr"]["number"] == 7
+
+
+def _setup_simple_repo(root: Path, *, initial_version: str = "0.15.0", with_changelog: bool = True) -> str:
+    _init_repo(root)
+    write(root, ".release-please-manifest.json", f'{{".":"{initial_version}"}}\n')
+    if with_changelog:
+        write(root, "CHANGELOG.md", f"# Changelog\n\n## {initial_version}\n")
+    write(root, "release-please-config.json", '{"packages": {".": {"release-type": "simple"}}}\n')
+    return commit(root, "base")
+
+
+def _write_exact_bytes(root: Path, path: str, content: bytes) -> None:
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+
+
+def _setup_python_module_repo(
+    root: Path,
+    *,
+    package_name: str = "example-tool",
+    module_dir: str = "example_tool",
+    version: str = "1.25.0",
+    root_source: str = "editable",
+    init_body: str | None = None,
+    with_changelog: bool = True,
+) -> tuple[str, str, str, str]:
+    _init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    project = f'[project]\nname = "{package_name}"\nversion = "{version}"\n'
+    lock_name = RELEASE_VERSION.normalized_name(package_name)
+    lock = (
+        f'version = 1\n[[package]]\nname = "{lock_name}"\nversion = "{version}"\n'
+        f'source = {{ {root_source} = "." }}\n'
+    )
+    init_content = init_body if init_body is not None else f'"""Example package."""\n\n__version__ = "{version}"\n'
+    write(root, "pyproject.toml", project)
+    write(root, "uv.lock", lock)
+    write(root, ".release-please-manifest.json", json.dumps({".": version}, indent=2) + "\n")
+    _write_exact_bytes(root, f"src/{module_dir}/__init__.py", init_content.encode("utf-8"))
+    if with_changelog:
+        write(root, "CHANGELOG.md", f"# Changelog\n\n## {version}\n")
+    return commit(root, "base"), project, lock, init_content
+
+
+def _write_python_module_bump(
+    root: Path,
+    *,
+    project: str,
+    lock: str,
+    init_content: str,
+    module_dir: str = "example_tool",
+    old_version: str = "1.25.0",
+    new_version: str = "1.25.1",
+    update_changelog: bool = True,
+) -> None:
+    write(root, "pyproject.toml", project.replace(old_version, new_version))
+    write(root, "uv.lock", lock.replace(old_version, new_version, 1))
+    write(root, ".release-please-manifest.json", json.dumps({".": new_version}, indent=2) + "\n")
+    _write_exact_bytes(
+        root,
+        f"src/{module_dir}/__init__.py",
+        init_content.replace(old_version, new_version).encode("utf-8"),
+    )
+    if update_changelog:
+        write(root, "CHANGELOG.md", f"# Changelog\n\n## {new_version}\n* fix: release\n")
+
+
+@pytest.mark.parametrize(
+    "case, with_changelog, expected_version",
+    [
+        ("manifest-and-modified-changelog", True, "1.0.0"),
+        ("manifest-and-added-changelog", False, "0.26.1"),
+        ("manifest-only", True, "0.26.1"),
+    ],
+)
+def test_simple_profile_accepts_valid_root_release_transitions(tmp_path, case, with_changelog, expected_version):
+    """INVARIANT: simple profile accepts only root '.' manifest semver increase plus optional M/A UTF-8 CHANGELOG.md."""
+    base = _setup_simple_repo(tmp_path, initial_version="0.15.0", with_changelog=with_changelog)
+    write(tmp_path, ".release-please-manifest.json", f'{{".":"{expected_version}"}}\n')
+    if case != "manifest-only":
+        write(tmp_path, "CHANGELOG.md", f"# Changelog\n\n## {expected_version}\n* feat: release\n")
+    head = commit(tmp_path, f"chore(main): release {expected_version}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "simple") == {
+        "version_only": True,
+        "version": expected_version,
+    }
+
+
+def test_simple_profile_verifies_pr_head_merge_commit(tmp_path):
+    """INVARIANT: simple profile enforces exact (base, pr_head) merge parentage when --pr-head is supplied."""
+    base = _setup_simple_repo(tmp_path, initial_version="0.26.0")
+
+    def bump():
+        write(tmp_path, ".release-please-manifest.json", '{".":"0.26.1"}\n')
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 0.26.1\n* fix: bug\n")
+
+    pr_head, merge_sha = merge_pr(tmp_path, base=base, mutate=bump)
+    assert _run_classifier(tmp_path, base, merge_sha, "--profile", "simple", "--pr-head", pr_head) == {
+        "version_only": True,
+        "version": "0.26.1",
+    }
+    assert _run_classifier(tmp_path, base, merge_sha, "--profile", "simple", "--pr-head", base) == {
+        "version_only": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "extra-manifest-key-head",
+        "extra-manifest-key-both",
+        "missing-root-key",
+        "manifest-duplicate-key",
+        "manifest-array",
+        "manifest-added",
+        "manifest-deleted",
+        "changelog-only",
+        "delete-changelog",
+        "downgrade",
+        "unchanged",
+        "prerelease",
+        "leading-zero",
+        "code-edit",
+        "pyproject-edit",
+        "config-edit",
+    ],
+)
+def test_simple_profile_rejects_structural_content_and_version_violations(tmp_path, case):
+    """INVARIANT: simple profile fails closed on extra keys, non-semver, downgrades, or any file outside manifest/changelog."""
+    if case == "manifest-added":
+        _init_repo(tmp_path)
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n")
+        base = commit(tmp_path, "base")
+        write(tmp_path, ".release-please-manifest.json", '{".":"1.0.0"}\n')
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n")
+        head = commit(tmp_path, "add manifest")
+        assert _run_classifier(tmp_path, base, head, "--profile", "simple") == {"version_only": False}
+        return
+
+    if case == "extra-manifest-key-both":
+        _init_repo(tmp_path)
+        write(tmp_path, ".release-please-manifest.json", '{".": "0.15.0", "packages/a": "0.1.0"}\n')
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n")
+        base = commit(tmp_path, "base")
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.0.0", "packages/a": "0.1.0"}\n')
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n")
+        head = commit(tmp_path, "multi-key bump")
+        assert _run_classifier(tmp_path, base, head, "--profile", "simple") == {"version_only": False}
+        return
+
+    base = _setup_simple_repo(tmp_path, initial_version="1.0.0")
+    write(tmp_path, ".release-please-manifest.json", '{".":"1.1.0"}\n')
+    write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 1.1.0\n")
+    if case == "extra-manifest-key-head":
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.1.0", "packages/a": "0.1.0"}\n')
+    elif case == "missing-root-key":
+        write(tmp_path, ".release-please-manifest.json", '{".releases/svc": "1.1.0"}\n')
+    elif case == "manifest-duplicate-key":
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.0.0", ".": "1.1.0"}\n')
+    elif case == "manifest-array":
+        write(tmp_path, ".release-please-manifest.json", '["1.1.0"]\n')
+    elif case == "manifest-deleted":
+        (tmp_path / ".release-please-manifest.json").unlink()
+    elif case == "changelog-only":
+        write(tmp_path, ".release-please-manifest.json", '{".":"1.0.0"}\n')
+    elif case == "delete-changelog":
+        (tmp_path / "CHANGELOG.md").unlink()
+    elif case == "downgrade":
+        write(tmp_path, ".release-please-manifest.json", '{".":"0.9.0"}\n')
+    elif case == "unchanged":
+        write(tmp_path, ".release-please-manifest.json", '{".":"1.0.0"}\n')
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n")
+    elif case == "prerelease":
+        write(tmp_path, ".release-please-manifest.json", '{".":"1.1.0-rc.1"}\n')
+    elif case == "leading-zero":
+        write(tmp_path, ".release-please-manifest.json", '{".":"01.1.0"}\n')
+    elif case == "code-edit":
+        write(tmp_path, "src/example/app.py", "x = 1\n")
+    elif case == "pyproject-edit":
+        write(tmp_path, "pyproject.toml", '[project]\nname = "example"\nversion = "1.1.0"\n')
+    elif case == "config-edit":
+        write(tmp_path, "release-please-config.json", '{"packages": {".": {"release-type": "python"}}}\n')
+
+    head = commit(tmp_path, f"case {case}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "simple") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "manifest-executable",
+        "manifest-symlink",
+        "manifest-binary",
+        "manifest-invalid-utf8",
+        "changelog-executable",
+        "changelog-symlink",
+        "changelog-binary-modified",
+        "changelog-binary-added",
+        "changelog-invalid-utf8",
+    ],
+)
+def test_simple_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, case):
+    """INVARIANT: File mode, symlink, or binary edits in simple release files fail closed."""
+    with_changelog = case != "changelog-binary-added"
+    base = _setup_simple_repo(tmp_path, initial_version="0.15.0", with_changelog=with_changelog)
+    write(tmp_path, ".release-please-manifest.json", '{".":"1.0.0"}\n')
+    if with_changelog:
+        write(tmp_path, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n")
+    git(tmp_path, "add", "-A")
+
+    if case == "manifest-executable":
+        head = _commit_tree_with_entry(tmp_path, ".release-please-manifest.json", "100755", b'{".":"1.0.0"}\n', base)
+    elif case == "manifest-symlink":
+        head = _commit_tree_with_entry(tmp_path, ".release-please-manifest.json", "120000", b"CHANGELOG.md", base)
+    elif case == "manifest-binary":
+        head = _commit_tree_with_entry(
+            tmp_path, ".release-please-manifest.json", "100644", b'{".":"1.0.0"}\x00\n', base
+        )
+    elif case == "manifest-invalid-utf8":
+        head = _commit_tree_with_entry(
+            tmp_path, ".release-please-manifest.json", "100644", b'{".":"1.0.0"}\xff\n', base
+        )
+    elif case == "changelog-executable":
+        head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100755", b"# Changelog\n## 1.0.0\n", base)
+    elif case == "changelog-symlink":
+        head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "120000", b"README.md", base)
+    elif case == "changelog-invalid-utf8":
+        head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100644", b"# Changelog\xff\n", base)
+    else:
+        head = _commit_tree_with_entry(tmp_path, "CHANGELOG.md", "100644", b"# Changelog\x00\n", base)
+
+    assert _run_classifier(tmp_path, base, head, "--profile", "simple") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case, package_name, module_dir, root_source, init_body, update_changelog",
+    [
+        (
+            "double-quoted-normalized-name",
+            "Example__pkg.Tools",
+            "example_pkg_tools",
+            "editable",
+            '"""Package docstring."""\n\n__all__ = ["__version__"]\n__version__ = "1.25.0"\n',
+            True,
+        ),
+        (
+            "single-quoted-virtual-crlf",
+            "example-tool",
+            "example_tool",
+            "virtual",
+            '"""Package."""\r\n\r\n__version__ = \'1.25.0\'\r\n',
+            True,
+        ),
+        (
+            "annotated-version-no-changelog",
+            "example-tool",
+            "example_tool",
+            "editable",
+            '__version__: str = "1.25.0"\n',
+            False,
+        ),
+    ],
+)
+def test_python_module_profile_accepts_valid_module_version_transitions(
+    tmp_path, case, package_name, module_dir, root_source, init_body, update_changelog
+):
+    """INVARIANT: python-module accepts strict python release plus required src/<normalized_pkg>/__init__.py __version__ literal edit."""
+    base, project, lock, init_content = _setup_python_module_repo(
+        tmp_path,
+        package_name=package_name,
+        module_dir=module_dir,
+        version="1.25.0",
+        root_source=root_source,
+        init_body=init_body,
+        with_changelog=update_changelog,
+    )
+    _write_python_module_bump(
+        tmp_path,
+        project=project,
+        lock=lock,
+        init_content=init_content,
+        module_dir=module_dir,
+        old_version="1.25.0",
+        new_version="1.25.1",
+        update_changelog=update_changelog,
+    )
+    head = commit(tmp_path, f"case {case}")
+    if case == "single-quoted-virtual-crlf":
+        blob = subprocess.check_output(["git", "-C", str(tmp_path), "show", f"{head}:src/{module_dir}/__init__.py"])
+        assert b"\r\n" in blob
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-module") == {
+        "version_only": True,
+        "version": "1.25.1",
+    }
+
+
+def test_python_module_profile_verifies_pr_head_merge_commit(tmp_path):
+    """INVARIANT: python-module enforces exact (base, pr_head) merge parentage when --pr-head is supplied."""
+    base, project, lock, init_content = _setup_python_module_repo(tmp_path)
+
+    def bump():
+        _write_python_module_bump(tmp_path, project=project, lock=lock, init_content=init_content)
+
+    pr_head, merge_sha = merge_pr(tmp_path, base=base, mutate=bump)
+    assert _run_classifier(tmp_path, base, merge_sha, "--profile", "python-module", "--pr-head", pr_head) == {
+        "version_only": True,
+        "version": "1.25.1",
+    }
+    assert _run_classifier(tmp_path, base, merge_sha, "--profile", "python-module", "--pr-head", base) == {
+        "version_only": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-module-init",
+        "wrong-module-path",
+        "unnormalized-hyphen-path",
+        "nested-init-path",
+        "extra-source-file",
+        "added-module-init",
+        "deleted-module-init",
+        "injected-statement-same-line",
+        "injected-statement-new-line",
+        "unrelated-comment-edit",
+        "whitespace-edit",
+        "line-ending-edit",
+        "version-mismatch-head",
+        "version-mismatch-base",
+        "downgrade",
+        "dependency-edit",
+        "syntax-error",
+    ],
+)
+def test_python_module_profile_rejects_code_mismatch_and_structural_violations(tmp_path, case):
+    """INVARIANT: python-module fails closed on missing/wrong __init__.py, code edits, injected statements, mismatches, or downgrades."""
+    init_body = '"""Example package."""\n\n__version__ = "1.25.0"\n'
+    if case == "version-mismatch-base":
+        init_body = '"""Example package."""\n\n__version__ = "1.24.0"\n'
+
+    if case == "added-module-init":
+        _init_repo(tmp_path)
+        project = '[project]\nname = "example-tool"\nversion = "1.25.0"\n'
+        lock = 'version = 1\n[[package]]\nname = "example-tool"\nversion = "1.25.0"\nsource = { editable = "." }\n'
+        write(tmp_path, "pyproject.toml", project)
+        write(tmp_path, "uv.lock", lock)
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.25.0"}\n')
+        base = commit(tmp_path, "base")
+        _write_python_module_bump(
+            tmp_path,
+            project=project,
+            lock=lock,
+            init_content=init_body,
+            update_changelog=False,
+        )
+        head = commit(tmp_path, "add init")
+        assert _run_classifier(tmp_path, base, head, "--profile", "python-module") == {"version_only": False}
+        return
+
+    module_dir = {
+        "wrong-module-path": "other_tool",
+        "unnormalized-hyphen-path": "example-tool",
+        "nested-init-path": "example_tool/sub",
+    }.get(case, "example_tool")
+
+    base, project, lock, init_content = _setup_python_module_repo(
+        tmp_path,
+        package_name="example-tool",
+        module_dir=module_dir,
+        version="1.25.0",
+        init_body=init_body,
+    )
+    new_version = "1.24.0" if case == "downgrade" else "1.25.1"
+    _write_python_module_bump(
+        tmp_path,
+        project=project,
+        lock=lock,
+        init_content=init_content,
+        module_dir=module_dir,
+        old_version="1.25.0",
+        new_version=new_version,
+    )
+
+    init_rel = f"src/{module_dir}/__init__.py"
+    init_path = tmp_path / init_rel
+    if case == "missing-module-init":
+        _write_exact_bytes(tmp_path, init_rel, init_content.encode("utf-8"))
+    elif case == "extra-source-file":
+        write(tmp_path, "src/example_tool/cli.py", "def main(): pass\n")
+    elif case == "deleted-module-init":
+        init_path.unlink()
+    elif case == "injected-statement-same-line":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"; import os\n')
+    elif case == "injected-statement-new-line":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"\nprint(1)\n')
+    elif case == "unrelated-comment-edit":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Edited package."""\n\n__version__ = "1.25.1"\n')
+    elif case == "whitespace-edit":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__  = "1.25.1"\n')
+    elif case == "line-ending-edit":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\r\n\r\n__version__ = "1.25.1"\r\n')
+    elif case == "version-mismatch-head":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.2"\n')
+    elif case == "version-mismatch-base":
+        _write_exact_bytes(tmp_path, init_rel, b'"""Example package."""\n\n__version__ = "1.25.1"\n')
+    elif case == "dependency-edit":
+        write(tmp_path, "pyproject.toml", project.replace("1.25.0", "1.25.1") + 'dependencies = ["httpx"]\n')
+    elif case == "syntax-error":
+        _write_exact_bytes(tmp_path, init_rel, b'def (:\n__version__ = "1.25.1"\n')
+
+    head = commit(tmp_path, f"case {case}")
+    if case == "missing-module-init":
+        assert init_rel not in git(tmp_path, "diff", "--name-only", base, head).splitlines()
+    elif case not in {"deleted-module-init", "line-ending-edit"}:
+        blob = subprocess.check_output(["git", "-C", str(tmp_path), "show", f"{head}:{init_rel}"])
+        assert b"\r\n" not in blob
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-module") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["init-executable", "init-symlink", "init-binary", "init-invalid-utf8"],
+)
+def test_python_module_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, case):
+    """INVARIANT: File mode, symlink, or binary edits on src/<pkg>/__init__.py fail closed."""
+    base, project, lock, init_content = _setup_python_module_repo(tmp_path)
+    _write_python_module_bump(tmp_path, project=project, lock=lock, init_content=init_content)
+    git(tmp_path, "add", "-A")
+
+    target = "src/example_tool/__init__.py"
+    if case == "init-executable":
+        head = _commit_tree_with_entry(
+            tmp_path, target, "100755", init_content.replace("1.25.0", "1.25.1").encode("utf-8"), base
+        )
+    elif case == "init-symlink":
+        head = _commit_tree_with_entry(tmp_path, target, "120000", b"../../pyproject.toml", base)
+    elif case == "init-binary":
+        head = _commit_tree_with_entry(tmp_path, target, "100644", b'__version__ = "1.25.1"\x00\n', base)
+    else:
+        head = _commit_tree_with_entry(tmp_path, target, "100644", b'__version__ = "1.25.1"\xff\n', base)
+
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-module") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'if True:\n    __version__ = "1.25.0"\n',
+        b'def f():\n    __version__ = "1.25.0"\n',
+        b'class C:\n    __version__ = "1.25.0"\n',
+        b'__version__ = "1.25.0"\n__version__ = "1.25.0"\n',
+        b'__version__ = "1.25.0"\ndef f():\n    __version__ = "0.0.0"\n',
+        b'other = __version__ = "1.25.0"\n',
+        b'(__version__,) = ("1.25.0",)\n',
+        b'(__version__ := "1.25.0")\n',
+        b'__version__ = f"1.25.0"\n',
+        b'__version__ = "1.25." "0"\n',
+        b'__version__ = """1.25.0"""\n',
+        b'__version__ = r"1.25.0"\n',
+        b'__version__ = "\\x31.25.0"\n',
+        b'__version__ = "1.25.0"\nfrom ._v import __version__\n',
+        b'__version__ = "1.25.0"\ndel __version__\n',
+        b'# -*- coding: latin-1 -*-\n__version__ = "1.25.0"\n',
+        b'\xef\xbb\xbf__version__ = "1.25.0"\n',
+        b'"""\n__version__ = "1.25.0"\n"""\n',
+    ],
+)
+def test_module_init_parser_rejects_non_plain_or_non_unique_version_bindings(raw):
+    """INVARIANT: _module_init_bytes accepts only plain UTF-8 with one unique top-level plain string __version__ literal."""
+    with pytest.raises(ValueError):
+        RELEASE_VERSION._module_init_bytes(raw, "1.25.0")
+
+
+def test_profiles_are_strictly_isolated_and_legacy_default_is_unchanged(tmp_path):
+    """INVARIANT: Each profile accepts only its own release shape, legacy 2-arg remains python, and unknown profiles fail closed."""
+    repos: dict[str, tuple[Path, str, str, str]] = {}
+
+    py_repo = tmp_path / "python"
+    _init_repo(py_repo)
+    project = '[project]\nname = "example"\nversion = "1.0.0"\n'
+    lock = 'version = 1\n[[package]]\nname = "example"\nversion = "1.0.0"\nsource = { editable = "." }\n'
+    write(py_repo, "pyproject.toml", project)
+    write(py_repo, "uv.lock", lock)
+    write(py_repo, ".release-please-manifest.json", '{".": "1.0.0"}\n')
+    write(py_repo, "CHANGELOG.md", "# Changelog\n")
+    py_base = commit(py_repo, "base")
+    write(py_repo, "pyproject.toml", project.replace("1.0.0", "1.1.0"))
+    write(py_repo, "uv.lock", lock.replace("1.0.0", "1.1.0"))
+    write(py_repo, ".release-please-manifest.json", '{".": "1.1.0"}\n')
+    write(py_repo, "CHANGELOG.md", "# Changelog\n## 1.1.0\n")
+    repos["python"] = (py_repo, py_base, commit(py_repo, "release"), "python")
+
+    pm_repo = tmp_path / "python-module"
+    pm_base, pm_proj, pm_lock, pm_init = _setup_python_module_repo(pm_repo)
+    _write_python_module_bump(pm_repo, project=pm_proj, lock=pm_lock, init_content=pm_init)
+    repos["python-module"] = (pm_repo, pm_base, commit(pm_repo, "release"), "python-module")
+
+    simple_repo = tmp_path / "simple"
+    simple_base = _setup_simple_repo(simple_repo)
+    write(simple_repo, ".release-please-manifest.json", '{".":"1.0.0"}\n')
+    write(simple_repo, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n")
+    repos["simple"] = (simple_repo, simple_base, commit(simple_repo, "release"), "simple")
+
+    svc_repo = tmp_path / "services"
+    svc_base, svc_manifest = _setup_services_repo(svc_repo)
+    _write_alpha_bump(svc_repo, svc_manifest)
+    repos["services"] = (svc_repo, svc_base, commit(svc_repo, "release"), "services")
+
+    for name, (repo, base, head, expected_profile) in repos.items():
+        legacy = _run_classifier(repo, base, head)
+        assert legacy["version_only"] is (expected_profile == "python"), f"legacy mismatch for {name}"
+        assert _run_classifier(repo, base, head, "--profile", "unknown") == {"version_only": False}
+        for profile in ("python", "python-module", "simple", "services"):
+            actual = _run_classifier(repo, base, head, "--profile", profile)
+            assert actual["version_only"] is (profile == expected_profile), (
+                f"{name} repo under --profile {profile} returned {actual}"
+            )
