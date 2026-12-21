@@ -46,8 +46,9 @@ GitHub release, Python version change, or PyPI publication.
 
 ## Conventional Commits to PyPI
 
-[Release Please](https://github.com/googleapis/release-please-action) owns version
-calculation and the release PR. `.github/workflows/release-please.yml` runs after
+[Release Please](https://github.com/googleapis/release-please) owns version
+calculation and the release PR, run by this checkout's
+[`actions/release-please`](actions/release-please/README.md). `.github/workflows/release-please.yml` runs after
 successful push CI on the current `main` head. Ordinary feature/fix merges update
 the pending release PR; merging that PR is the publishing decision.
 

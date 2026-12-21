@@ -42,9 +42,15 @@ jobs:
             echo "::error::Share the organization GV_CI_CROSS_REPO_TOKEN secret with this repository."
             exit 1
           fi
+      # The local action, not `@v1`: a fix to the action must be able to release itself.
+      - uses: actions/checkout@v7
+        if: steps.current.outputs.matches == 'true'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
       - name: Prepare release PR or publish its GitHub release
         if: steps.current.outputs.matches == 'true'
-        uses: googleapis/release-please-action@v5
+        uses: ./actions/release-please
         with:
           # This credential triggers CI on release PRs and Publish on releases.
           # GITHUB_TOKEN would suppress those follow-up workflow events.
