@@ -231,11 +231,15 @@ jobs:
         with:
           config: cold-impact.json
           checker-config: cold-pyright.json
-          # Compare a known passing base to itself. This smoke exercises action
-          # setup; real consumers still require their type checker's own result.
-          base: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
-          head: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
-          clean-base-checks: Validation gate
+          # INVARIANT: prove the checked commit with this run's already-completed
+          # prerequisite job (`select-tests`, enforced by `needs: select-tests`) so
+          # this cold-runner smoke never races an in-flight Validation gate on
+          # another commit. On pull_request, GitHub attaches check runs to
+          # pull_request.head.sha rather than the synthetic merge commit github.sha.
+          # Real consumers still require their type checker's own clean-base check.
+          base: ${{ github.event.pull_request.head.sha || github.sha }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean-base-checks: select-tests
           global-inputs: pyproject.toml uv.lock
       - name: Require real scope computation on the cold runner
         env:
@@ -244,6 +248,9 @@ jobs:
         run: |
           echo "$REASON"
           test "$MODE" = none
+      - name: Require successful planning after fallback execution
+        if: ${{ !cancelled() && needs.select-tests.result != 'success' }}
+        run: exit 1
       - name: ${{ needs.select-tests.outputs.receipt || 'Uncached validation completed' }}
         run: 'true'
   public-actions:

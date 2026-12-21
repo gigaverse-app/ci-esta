@@ -74,6 +74,15 @@ duration cache only on misses. Unmeasured files still use the local seed on hits
 Opt in to partial-run retention with the matching `restore-test-timings` action and
 a stable `history-key`. See the [executable retention tutorial](learned-test-timings.md#retain-history-across-partial-runs).
 
+The `typecheck-scope` action narrows a type check only when the newest completed
+check run matching `clean-base-checks` on `base` succeeded; any in-flight,
+missing, failed or revoked check conservatively falls back to `mode=full`. Real
+consumers pass their type checker's own check-run name on the real base commit.
+Controlled self-comparison smoke jobs that require `mode=none` on a cold runner
+should instead prove `github.event.pull_request.head.sha || github.sha` with a
+synchronous `needs:` prerequisite job in the same workflow so they never race an
+in-flight gate on another commit.
+
 
 | Entry point | Contract |
 | --- | --- |
