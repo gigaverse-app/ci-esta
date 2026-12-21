@@ -1,4 +1,4 @@
-const { DEFAULT_MAX_AGE_HOURS, summarizeLaneDecision } = require('./decisions.cjs');
+const { DEFAULT_MAX_AGE_HOURS, classifyApiError, summarizeLaneDecision } = require('./decisions.cjs');
 
 // Resolve independent evidence lanes concurrently while preserving per-jobName PR -> trusted ordering
 // and deterministic output order.
@@ -71,11 +71,9 @@ async function resolveLanes({
           }
         } catch (error) {
           core.warning(`Default-branch evidence unavailable for '${jobName}' (${error.message}); executing fresh.`);
-          const limitExceeded = /1,000-result completeness limit/i.test(error.message || '');
-          const throttled = [403, 429].includes(error.status);
           trustedDiagnostic = {
             checked: true,
-            reason_code: throttled ? 'rate_limited' : limitExceeded ? 'api_limit_exceeded' : 'default_branch_api_error',
+            reason_code: classifyApiError(error, 'default_branch_api_error'),
             detail: `default-branch lookup failed (${error.message})`,
           };
         }

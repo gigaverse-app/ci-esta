@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,7 @@ def _run_action(
     total_count_override: int | None = None,
     fail_pr_runs_status: int | None = None,
     fail_push_runs_status: int | None = None,
+    fail_jobs_run_id: int | None = None,
     now_ms: int = NOW_MS,
 ) -> dict[str, object]:
     script = yaml.safe_load((ACTION / "action.yml").read_text(encoding="utf-8"))["runs"]["steps"][0]["with"]["script"]
@@ -146,6 +148,9 @@ const github = strictGithub({
     },
     listJobsForWorkflowRun: async ({run_id}) => {
       reads.push(`jobs:${run_id}`);
+      if (input.failJobsRunId === run_id) {
+        throw new Error('HTTP 502: jobs API unavailable');
+      }
       return {data: {jobs: (input.jobsByRun[String(run_id)] || []).map((j, i) => ({id: run_id * 100 + i, ...j}))}};
     },
   },
@@ -219,6 +224,7 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', 'getOctokit
                     "totalCountOverride": total_count_override,
                     "failPrRunsStatus": fail_pr_runs_status,
                     "failPushRunsStatus": fail_push_runs_status,
+                    "failJobsRunId": fail_jobs_run_id,
                 }
             ),
             "GITHUB_ACTION_PATH": str(ACTION),
@@ -991,4 +997,163 @@ const paths = JSON.parse(process.env.PATHS);
     assert parsed["exact"][retag_detached_sha] == "mismatch"
     assert parsed["normalized"][retag_detached_sha] == "match"
     assert parsed["exact"][missing_sha] == "unknown"
+
+    # Corrupting a local loose object must fail SHA-1 verification and fall back safely (null -> no exclusion).
+    loose = repo / ".git" / "objects" / code_change_sha[:2] / code_change_sha[2:]
+    loose.chmod(0o600)
+    loose.write_bytes(zlib.compress(b"commit 4\0evil"))
+    corrupt_check = subprocess.run(
+        [
+            "node",
+            "-e",
+            "const {localInventoryMatches}=require(process.env.ACTION+'/inputs.cjs');"
+            "localInventoryMatches(process.env.TARGET, JSON.parse(process.env.PATHS), [process.env.CORRUPT])"
+            ".then(v => console.log(JSON.stringify(v)));",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            **os.environ,
+            "ACTION": str(ACTION),
+            "GITHUB_WORKSPACE": str(repo),
+            "TARGET": start_sha,
+            "PATHS": json.dumps(INPUT_PATHS),
+            "CORRUPT": code_change_sha,
+        },
+    )
+    assert json.loads(corrupt_check.stdout) is None
+
+
+def test_jobs_api_outage_reports_unavailable_not_contradictory_failure(tmp_path: Path) -> None:
+    """INVARIANT: a jobs-API 502 keeps the refusal barrier without falsely claiming a test failure."""
+    repo, base_sha, head_sha = _init_repo(tmp_path)
+    receipt = _compute_receipt(repo, head_sha, INPUT_PATHS)
+    pr_payload = {
+        "repository": {"default_branch": "main"},
+        "pull_request": {
+            "number": 81,
+            "created_at": _iso(NOW_MS - 10 * HOUR_MS),
+            "base": {"sha": base_sha, "ref": "main", "repo": {"full_name": "o/r"}},
+            "head": {"sha": head_sha, "ref": "feat/outage", "repo": {"full_name": "o/r"}},
+        },
+    }
+    pr_runs = [
+        {
+            "id": 501,
+            "head_sha": head_sha,
+            "head_branch": "feat/outage",
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "pull_requests": [{"number": 81}],
+            "updated_at": _iso(NOW_MS - 5 * HOUR_MS),
+        },
+        {
+            "id": 502,
+            "head_sha": head_sha,
+            "head_branch": "feat/outage",
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "pull_requests": [{"number": 81}],
+            "updated_at": _iso(NOW_MS - 1 * HOUR_MS),
+        },
+    ]
+    out = _run_action(
+        workspace=repo,
+        event_name="pull_request",
+        ref="refs/pull/81/merge",
+        sha=head_sha,
+        lanes={"tests": "Test suite"},
+        max_age_hours="168",
+        payload=pr_payload,
+        pr_runs=pr_runs,
+        jobs_by_run={"501": _lane_jobs(receipt)},
+        fail_jobs_run_id=502,
+    )
+    assert json.loads(out["outputs"]["reused"]) == {}
+    decision = json.loads(out["outputs"]["decisions"])["tests"]
+    assert decision["reason_code"] == "unavailable_pr_evidence"
+    assert "502" in decision["sources"]["pull_request"]["detail"]
+
+
+def test_invalid_max_age_hours_on_push_makes_zero_api_calls(tmp_path: Path) -> None:
+    """INVARIANT: invalid max-age-hours on a branch push skips proofTarget and emits the push's own receipt."""
+    repo, _, head_sha = _init_repo(tmp_path)
+    receipt = _compute_receipt(repo, head_sha, INPUT_PATHS)
+    out = _run_action(
+        workspace=repo,
+        event_name="push",
+        ref="refs/heads/main",
+        sha=head_sha,
+        lanes={"tests": "Test suite"},
+        reuse_after_merge="true",
+        reuse_version_only_release="true",
+        max_age_hours="999",
+    )
+    assert json.loads(out["outputs"]["reused"]) == {}
+    assert out["outputs"]["receipt"] == receipt
+    assert out["outputs"]["release-only"] is False
+    assert json.loads(out["outputs"]["decisions"])["tests"]["reason_code"] == "invalid_max_age_hours"
+    assert out["reads"] == []
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected_code"),
+    [
+        ("no_pr", "no_merged_pr"),
+        ("fork_pr", "fork_merged_pr"),
+        ("prior_failed_push", "push_contradiction"),
+    ],
+)
+def test_post_merge_push_reports_specific_merged_pr_skip_reason(tmp_path: Path, variant: str, expected_code: str) -> None:
+    """Post-merge push without a qualifying merged PR propagates the exact merged-PR reason into decisions."""
+    repo, base_sha, merge_sha = _init_repo(tmp_path)
+    associated: dict[str, list[dict[str, object]]] = {}
+    details: dict[str, dict[str, object]] = {}
+    push_runs: list[dict[str, object]] = []
+    if variant == "fork_pr":
+        associated = {merge_sha: [{"number": 90}]}
+        details = {
+            "90": {
+                "number": 90,
+                "merged": True,
+                "merge_commit_sha": merge_sha,
+                "base": {"sha": base_sha, "ref": "main", "repo": {"full_name": "o/r"}},
+                "head": {"sha": merge_sha, "ref": "feat", "repo": {"full_name": "fork-owner/r"}},
+            }
+        }
+    elif variant == "prior_failed_push":
+        push_runs = [
+            {
+                "id": 600,
+                "head_sha": merge_sha,
+                "head_branch": "main",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "failure",
+                "run_attempt": 1,
+                "created_at": _iso(NOW_MS - 10 * 60_000),
+                "updated_at": _iso(NOW_MS - 10 * 60_000),
+            }
+        ]
+    out = _run_action(
+        workspace=repo,
+        event_name="push",
+        ref="refs/heads/main",
+        sha=merge_sha,
+        lanes={"tests": "Test suite"},
+        reuse_after_merge="true",
+        max_age_hours="168",
+        associated_prs=associated,
+        pr_details=details,
+        push_runs=push_runs,
+    )
+    assert json.loads(out["outputs"]["reused"]) == {}
+    decision = json.loads(out["outputs"]["decisions"])["tests"]
+    assert decision["sources"]["pull_request"]["reason_code"] == expected_code
+
 

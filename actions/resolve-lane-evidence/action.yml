@@ -125,7 +125,7 @@ runs:
           const reused = {};
           const measuredLanes = [];
           const { executionScope, pendingMatrix, admittedLanes } = require(`${process.env.GITHUB_ACTION_PATH}/selection.cjs`);
-          const { parseMaxAgeHours, buildPreSearchDecisions, formatDecisionLog } = require(`${process.env.GITHUB_ACTION_PATH}/decisions.cjs`);
+          const { parseMaxAgeHours, classifyEventEligibility, buildPreSearchDecisions, formatDecisionLog } = require(`${process.env.GITHUB_ACTION_PATH}/decisions.cjs`);
           const logInfo = (message) => { if (typeof core.info === 'function') core.info(message); };
           const logWarn = (message) => { if (typeof core.warning === 'function') core.warning(message); };
           const emitDecisions = (decisions) => {
@@ -182,10 +182,14 @@ runs:
           const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
           const afterMerge = process.env.REUSE_AFTER_MERGE === 'true';
           const {proofTarget} = require(`${process.env.GITHUB_ACTION_PATH}/merged.cjs`);
-          const target = await proofTarget({github,context,core,paths,evidenceCache,actionPath:process.env.GITHUB_ACTION_PATH,
-            sha:process.env.TESTED_MERGE_SHA,attempt,
-            afterMerge,
-            releaseVersion:process.env.REUSE_VERSION_ONLY_RELEASE === 'true'});
+          // Gate merged/release target discovery on freshness.ok so invalid max-age-hours
+          // never queries GitHub APIs or shifts receipts onto a base commit.
+          const target = freshness.ok
+            ? await proofTarget({github,context,core,paths,evidenceCache,actionPath:process.env.GITHUB_ACTION_PATH,
+                sha:process.env.TESTED_MERGE_SHA,attempt,
+                afterMerge,
+                releaseVersion:process.env.REUSE_VERSION_ONLY_RELEASE === 'true'})
+            : {pr: context.payload.pull_request, sha: process.env.TESTED_MERGE_SHA, releaseOnly: false, prReason: null};
           core.setOutput('release-only', target.releaseOnly);
 
           try {
@@ -203,14 +207,15 @@ runs:
 
           const pr = target.pr;
           const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
-          const isPrEvent = context.eventName === 'pull_request';
-          const isSameRepoPr = isPrEvent && pr?.head?.repo?.full_name === repoFullName;
-          const isBranchPush = context.eventName === 'push' && Boolean(context.ref?.startsWith('refs/heads/'));
-          // Invariant: reuse only runs on first-attempt same-repository PRs or first-attempt
-          // branch pushes with reuse-after-merge=true and complete input-paths. Fork PRs,
-          // tag pushes, reruns, schedules, and manual dispatches never consume PR or default-branch proof.
-          const isEligiblePush = isBranchPush && afterMerge && paths.length > 0;
-          const eligibleEvent = attempt === 1 && (isSameRepoPr || isEligiblePush);
+          const eligibility = classifyEventEligibility({
+            eventName: context.eventName,
+            ref: context.ref,
+            attempt,
+            afterMerge,
+            pathsCount: paths.length,
+            pr,
+            repoFullName,
+          });
 
           let decisions;
           if (!freshness.ok) {
@@ -220,26 +225,12 @@ runs:
               reason: freshness.reason,
               maxAgeHours: null,
             });
-          } else if (!eligibleEvent) {
-            let reasonCode = 'ineligible_event';
-            let reason = `event '${context.eventName}' does not reuse evidence`;
-            if (attempt !== 1) {
-              reasonCode = 'rerun_attempt';
-              reason = `attempt ${Number.isFinite(attempt) ? attempt : 'unknown'} executes fresh (only first attempts reuse evidence)`;
-            } else if (isPrEvent && !isSameRepoPr) {
-              reasonCode = 'fork_pull_request';
-              reason = 'fork pull request executes fresh (same-repository PR required)';
-            } else if (context.eventName === 'push' && !afterMerge) {
-              reasonCode = 'after_merge_disabled';
-              reason = 'push event requires reuse-after-merge=true';
-            } else if (context.eventName === 'push' && !isBranchPush) {
-              reasonCode = 'non_branch_push';
-              reason = `push ref '${context.ref || ''}' is not a branch push (refs/heads/* required)`;
-            } else if (context.eventName === 'push' && !paths.length) {
-              reasonCode = 'missing_input_paths';
-              reason = 'reuse-after-merge requires non-empty input-paths';
-            }
-            decisions = buildPreSearchDecisions(lanes, { reasonCode, reason, maxAgeHours: freshness.hours });
+          } else if (!eligibility.eligible) {
+            decisions = buildPreSearchDecisions(lanes, {
+              reasonCode: eligibility.reasonCode,
+              reason: eligibility.reason,
+              maxAgeHours: freshness.hours,
+            });
           } else {
             const maxAgeHours = freshness.hours;
             const checkPr = Boolean(pr?.head?.repo?.full_name === repoFullName);

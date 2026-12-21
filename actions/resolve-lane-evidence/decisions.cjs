@@ -1,4 +1,4 @@
-// Freshness bounds and structured per-lane decision explanations.
+// Freshness bounds, event-eligibility classification, and structured per-lane decision explanations.
 // All explanations come strictly from observations already gathered during discovery
 // (zero extra API calls) and never claim properties of runs whose jobs were not inspected.
 
@@ -36,6 +36,66 @@ function ageHours(timestamp, nowMs) {
   const diff = nowMs - parsed;
   if (diff < 0) return null;
   return Math.round((diff / 3600000) * 10) / 10;
+}
+
+// Single classifier for GitHub discovery API errors across PR and default-branch sources.
+function classifyApiError(error, defaultCode) {
+  if ([403, 429].includes(error?.status)) return 'rate_limited';
+  if (/1,000-result completeness limit/i.test(error?.message || '')) return 'api_limit_exceeded';
+  return defaultCode;
+}
+
+// Invariant: reuse only runs on first-attempt same-repository PRs or first-attempt
+// branch pushes with reuse-after-merge=true and complete input-paths. Fork PRs,
+// tag pushes, reruns, schedules, and manual dispatches never consume PR or default-branch proof.
+function classifyEventEligibility({ eventName, ref, attempt, afterMerge, pathsCount, pr, repoFullName }) {
+  const isPrEvent = eventName === 'pull_request';
+  const isSameRepoPr = isPrEvent && pr?.head?.repo?.full_name === repoFullName;
+  const isBranchPush = eventName === 'push' && Boolean(ref?.startsWith('refs/heads/'));
+  const isEligiblePush = isBranchPush && afterMerge && pathsCount > 0;
+  if (attempt === 1 && (isSameRepoPr || isEligiblePush)) {
+    return { eligible: true, reasonCode: null, reason: null };
+  }
+  if (attempt !== 1) {
+    return {
+      eligible: false,
+      reasonCode: 'rerun_attempt',
+      reason: `attempt ${Number.isFinite(attempt) ? attempt : 'unknown'} executes fresh (only first attempts reuse evidence)`,
+    };
+  }
+  if (isPrEvent && !isSameRepoPr) {
+    return {
+      eligible: false,
+      reasonCode: 'fork_pull_request',
+      reason: 'fork pull request executes fresh (same-repository PR required)',
+    };
+  }
+  if (eventName === 'push' && !afterMerge) {
+    return {
+      eligible: false,
+      reasonCode: 'after_merge_disabled',
+      reason: 'push event requires reuse-after-merge=true',
+    };
+  }
+  if (eventName === 'push' && !isBranchPush) {
+    return {
+      eligible: false,
+      reasonCode: 'non_branch_push',
+      reason: `push ref '${ref || ''}' is not a branch push (refs/heads/* required)`,
+    };
+  }
+  if (eventName === 'push' && !pathsCount) {
+    return {
+      eligible: false,
+      reasonCode: 'missing_input_paths',
+      reason: 'reuse-after-merge requires non-empty input-paths',
+    };
+  }
+  return {
+    eligible: false,
+    reasonCode: 'ineligible_event',
+    reason: `event '${eventName}' does not reuse evidence`,
+  };
 }
 
 function buildPreSearchDecisions(lanes, { reasonCode, reason, maxAgeHours = null }) {
@@ -91,6 +151,40 @@ function reasonRank(code) {
   return index === -1 ? NON_REUSE_PRIORITY.length : index;
 }
 
+function buildReusedDecision({ jobName, proof, maxAgeHours, nowMs, prNumber, releaseOnly, defaultBranch }) {
+  const completedAt = proof.run.updated_at || proof.run.created_at || null;
+  const age = ageHours(completedAt, nowMs);
+  const shaShort = (proof.run.head_sha || '').slice(0, 7);
+  const ageText = age === null ? 'unknown age' : `age ${age}h <= ${maxAgeHours}h`;
+  const attempt = proof.run.run_attempt ?? 1;
+  const isDefault = proof.source === 'default_branch';
+  const reasonCode = isDefault
+    ? (releaseOnly ? 'reused_release_base_default_branch_proof' : 'reused_default_branch_proof')
+    : (releaseOnly ? 'reused_release_base_pr_proof' : 'reused_pr_proof');
+  const originLabel = isDefault
+    ? `default branch ${defaultBranch ? `'${defaultBranch}'` : 'default branch'} push`
+    : (prNumber ? `PR #${prNumber}` : 'PR');
+  const provenance = {
+    source: isDefault ? 'default_branch' : 'pull_request',
+    ...(isDefault ? { branch: defaultBranch || null } : { pull_request: prNumber ?? null }),
+    run_id: proof.run.id,
+    run_attempt: attempt,
+    head_sha: proof.run.head_sha || null,
+    completed_at: completedAt,
+    age_hours: age,
+    release_only: Boolean(releaseOnly),
+  };
+  return {
+    reused: true,
+    decision: 'reused',
+    job: jobName,
+    reason_code: reasonCode,
+    reason: `reused from ${releaseOnly ? 'release-base ' : ''}${originLabel} run ${proof.run.id} (${shaShort}, attempt ${attempt}, ${ageText})`,
+    max_age_hours: maxAgeHours,
+    provenance,
+  };
+}
+
 function summarizeLaneDecision({
   jobName,
   reused,
@@ -104,55 +198,8 @@ function summarizeLaneDecision({
   defaultBranch,
 }) {
   if (reused && proof?.run) {
-    const completedAt = proof.run.updated_at || proof.run.created_at || null;
-    const age = ageHours(completedAt, nowMs);
-    const shaShort = (proof.run.head_sha || '').slice(0, 7);
-    const ageText = age === null ? 'unknown age' : `age ${age}h <= ${maxAgeHours}h`;
-    const attempt = proof.run.run_attempt ?? 1;
-    if (proof.source === 'default_branch') {
-      const reasonCode = releaseOnly ? 'reused_release_base_default_branch_proof' : 'reused_default_branch_proof';
-      const branchLabel = defaultBranch ? `'${defaultBranch}'` : 'default branch';
-      return {
-        reused: true,
-        decision: 'reused',
-        job: jobName,
-        reason_code: reasonCode,
-        reason: `reused from ${releaseOnly ? 'release-base ' : ''}default branch ${branchLabel} push run ${proof.run.id} (${shaShort}, attempt ${attempt}, ${ageText})`,
-        max_age_hours: maxAgeHours,
-        provenance: {
-          source: 'default_branch',
-          branch: defaultBranch || null,
-          run_id: proof.run.id,
-          run_attempt: attempt,
-          head_sha: proof.run.head_sha || null,
-          completed_at: completedAt,
-          age_hours: age,
-          release_only: Boolean(releaseOnly),
-        },
-      };
-    }
-    const reasonCode = releaseOnly ? 'reused_release_base_pr_proof' : 'reused_pr_proof';
-    const prLabel = prNumber ? `PR #${prNumber}` : 'PR';
-    return {
-      reused: true,
-      decision: 'reused',
-      job: jobName,
-      reason_code: reasonCode,
-      reason: `reused from ${releaseOnly ? 'release-base ' : ''}${prLabel} run ${proof.run.id} (${shaShort}, attempt ${attempt}, ${ageText})`,
-      max_age_hours: maxAgeHours,
-      provenance: {
-        source: 'pull_request',
-        pull_request: prNumber ?? null,
-        run_id: proof.run.id,
-        run_attempt: attempt,
-        head_sha: proof.run.head_sha || null,
-        completed_at: completedAt,
-        age_hours: age,
-        release_only: Boolean(releaseOnly),
-      },
-    };
+    return buildReusedDecision({ jobName, proof, maxAgeHours, nowMs, prNumber, releaseOnly, defaultBranch });
   }
-
   const sources = {};
   const parts = [];
   const codes = [];
@@ -160,27 +207,23 @@ function summarizeLaneDecision({
     sources.pull_request = prDiagnostic;
     if (prDiagnostic.reason_code) codes.push(prDiagnostic.reason_code);
     if (prDiagnostic.detail) {
-      const prefix = prNumber ? `PR #${prNumber}` : 'PR source';
-      parts.push(`${prefix}: ${prDiagnostic.detail}`);
+      parts.push(`${prNumber ? `PR #${prNumber}` : 'PR source'}: ${prDiagnostic.detail}`);
     }
   }
   if (trustedDiagnostic) {
     sources.default_branch = trustedDiagnostic;
     if (trustedDiagnostic.reason_code) codes.push(trustedDiagnostic.reason_code);
     if (trustedDiagnostic.detail) {
-      const prefix = defaultBranch ? `default branch '${defaultBranch}'` : 'default branch';
-      parts.push(`${prefix}: ${trustedDiagnostic.detail}`);
+      parts.push(`${defaultBranch ? `default branch '${defaultBranch}'` : 'default branch'}: ${trustedDiagnostic.detail}`);
     }
   }
   codes.sort((left, right) => reasonRank(left) - reasonRank(right));
-  const reasonCode = codes[0] || 'no_matching_proof';
-  const reason = parts.length ? parts.join('; ') : 'no reusable evidence found';
   return {
     reused: false,
     decision: 'execute',
     job: jobName,
-    reason_code: reasonCode,
-    reason,
+    reason_code: codes[0] || 'no_matching_proof',
+    reason: parts.length ? parts.join('; ') : 'no reusable evidence found',
     max_age_hours: maxAgeHours,
     sources,
   };
@@ -195,6 +238,8 @@ module.exports = {
   MAX_BOUNDED_AGE_HOURS,
   parseMaxAgeHours,
   ageHours,
+  classifyApiError,
+  classifyEventEligibility,
   buildPreSearchDecisions,
   summarizeLaneDecision,
   formatDecisionLog,

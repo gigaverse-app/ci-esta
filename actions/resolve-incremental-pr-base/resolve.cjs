@@ -280,7 +280,11 @@ async function resolveIncrementalPrBase({
         }
         const succeeded = await hasSuccessfulEvidence(run);
         if (search.stopped) return null;
-        if (contradictedSameHeadEvidence) { refuse("newer contradictory PR evidence", run); return null; }
+        if (sameHeadOnly && (contradictedSameHeadEvidence || jobsLookupError)) {
+          return jobsLookupError
+            ? refuse(`could not verify jobs for run ${run.id} (${jobsLookupError.message})`, run, 'unavailable_pr_evidence')
+            : refuse("newer contradictory PR evidence", run);
+        }
         if (succeeded) return admittedReuse(run);
       }
       return null;
@@ -290,6 +294,7 @@ async function resolveIncrementalPrBase({
     const evidenceByRunId = new Map();
     const testedMergeByRunId = new Map();
     let contradictedSameHeadEvidence = false;
+    let jobsLookupError = null;
     const outsideFallbackBaseBySha = new Map();
     // Runs the listing returned in their final state: already judged, never fetched again.
     const listedCompleted = new Set();
@@ -412,8 +417,10 @@ async function resolveIncrementalPrBase({
         return proven;
       } catch (error) {
         core.warning(`Could not verify evidence job for run ${run.id} (${error.message}); continuing.`);
-        if (sameHeadOnly || (pytestEvidence && run.head_sha === headSha))
-          contradictedSameHeadEvidence = true;
+        // Preserve the same conservative refusal barrier as a failure, but track the API error
+        // separately so decisions never falsely report an API outage as a contradictory test failure.
+        if (sameHeadOnly) jobsLookupError = error;
+        else if (pytestEvidence && run.head_sha === headSha) contradictedSameHeadEvidence = true;
         evidenceByRunId.set(run.id, false);
         return false;
       }
@@ -489,7 +496,11 @@ async function resolveIncrementalPrBase({
         }
         const succeeded = await hasSuccessfulEvidence(candidate);
         if (search.stopped) return fallback;
-        if (sameHeadOnly && contradictedSameHeadEvidence) return refuse("newer contradictory PR evidence", candidate);
+        if (sameHeadOnly && (contradictedSameHeadEvidence || jobsLookupError)) {
+          return jobsLookupError
+            ? refuse(`could not verify jobs for run ${candidate.id} (${jobsLookupError.message})`, candidate, 'unavailable_pr_evidence')
+            : refuse("newer contradictory PR evidence", candidate);
+        }
         // Revoked same-head pytest evidence leaves ancestor proof, as before same-head reuse.
         if (pytestEvidence && contradictedSameHeadEvidence && candidate.head_sha === headSha) continue;
         if (!succeeded && validationEvidence) return fallback;
