@@ -14,17 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          python-version: '3.14'
-      - name: Require a version-matching tag
+      - name: Require a version-matching tag and consistent metadata
         env:
           RELEASE_REF: ${{ github.ref }}
-        run: |
-          uv run --no-project python -c 'import os, pathlib, tomllib; version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]; assert os.environ["RELEASE_REF"] == f"refs/tags/v{version}", "Run publishing from the version-matching v tag"'
+        run: python3 scripts/ci/check_release_version.py --ref "$RELEASE_REF"
   checks:
     needs: validate-tag
     uses: ./.github/workflows/ci.yml
+    with:
+      full-checkpoint: true
     # A called workflow cannot start if its jobs request more than this grants
     # (tests/ci/test_workflow_permissions.py); keep it at least ci.yml's union.
     permissions:
