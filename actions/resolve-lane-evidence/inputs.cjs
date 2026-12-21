@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const execute = promisify(execFile);
 
@@ -234,4 +234,59 @@ function implementationReceipt(actionPath, testedIdentity) {
   return `Validated inputs ${hash.digest('hex')}`;
 }
 
-module.exports = { testedIdentity, inventoryIdentity, validationReceipt, implementationReceipt, RECEIPT_FORMAT };
+async function localInventoryMatches(targetSha, paths, candidateShas, { ignorePinFiles = false } = {}) {
+  if (!process.env.GITHUB_WORKSPACE || !SHA.test(targetSha || '') || !Array.isArray(paths) || !paths.length) {
+    return null;
+  }
+  const uniqueCandidates = [...new Set((candidateShas || []).filter((sha) => SHA.test(sha || '')))];
+  if (!uniqueCandidates.length) return new Map();
+  const payload = JSON.stringify({
+    target_sha: targetSha,
+    paths,
+    ignore_paths: ignorePinFiles ? [...PIN_FILES] : [],
+    candidates: uniqueCandidates,
+  });
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const child = spawn(
+      process.platform === 'win32' ? 'python' : 'python3',
+      ['-I', path.join(__dirname, 'local_git.py'), process.env.GITHUB_WORKSPACE, 'match-inventory'],
+      { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true },
+    );
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(null);
+    }, 10000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('error', () => { clearTimeout(timer); finish(null); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return finish(null);
+      try {
+        const parsed = JSON.parse(stdout);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return finish(null);
+        return finish(new Map(Object.entries(parsed)));
+      } catch {
+        return finish(null);
+      }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(payload);
+  });
+}
+
+module.exports = {
+  testedIdentity,
+  inventoryIdentity,
+  validationReceipt,
+  implementationReceipt,
+  localInventoryMatches,
+  RECEIPT_FORMAT,
+};

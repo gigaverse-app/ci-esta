@@ -2,7 +2,7 @@
 import json
 import math
 import re
-from collections.abc import Callable, Iterator, Set
+from collections.abc import Callable, Iterator, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from itertools import pairwise
@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
 from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
 from ci_esta.ci_observability.providers import PluginRate
-from ci_esta.ci_observability.providers.base import JobEvidence
+from ci_esta.ci_observability.providers.base import JobEvidence, ResourceSample, clip_resource_samples
 from ci_esta.ci_observability.runner_sizing import RunnerSizingEvidenceV1, render_runner_sizing
 
 
@@ -39,6 +39,21 @@ def measure(counter: CounterSeries, start: float, end: float, allocation: Runner
         allocation.covered_seconds += overlap
         allocation.used_core_seconds = (allocation.used_core_seconds or 0) + cores * overlap
         allocation.peak_sampled_cores = max(cores, allocation.peak_sampled_cores or 0)
+
+
+def measure_samples(
+    samples: Sequence[ResourceSample],
+    start: float,
+    end: float,
+    allocation: RunnerCpuAllocation,
+) -> None:
+    """Integrate non-overlapping provider samples clipped to [start, end] via the canonical clipper."""
+    normalized, _ = clip_resource_samples(samples, window_start=start, window_end=end)
+    for sample in normalized:
+        overlap = sample.duration_seconds
+        allocation.covered_seconds += overlap
+        allocation.used_core_seconds = (allocation.used_core_seconds or 0.0) + sample.avg_cores * overlap
+        allocation.peak_sampled_cores = max(sample.avg_cores, allocation.peak_sampled_cores or 0.0)
 
 
 RESOURCE_LINE = re.compile(
@@ -164,13 +179,27 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
                 return job
             allocation = RunnerCpuAllocation(pool=label, cores=cores, occupied_seconds=job.wall_seconds)
             allocated_job = job.model_copy(update={"cpu_allocation": allocation})
+            start, end = job.started_at.timestamp(), job.completed_at.timestamp()
             if evidence and (sample := evidence.get(job.job_id)):
-                allocation.peak_sampled_cores = sample.peak_cores
-                if sample.covered_seconds and sample.used_core_seconds is not None:
-                    # The host interval can include startup outside the GitHub job window.
+                provider_samples = sample.resource_samples()
+                if provider_samples:
+                    measure_samples(provider_samples, start, end, allocation)
+                    if allocation.covered_seconds:
+                        if sample.peak_cores is not None:
+                            allocation.peak_sampled_cores = max(
+                                allocation.peak_sampled_cores or 0.0,
+                                sample.peak_cores,
+                            )
+                        return allocated_job
+                elif sample.covered_seconds and sample.used_core_seconds is not None:
+                    # Aggregate-only provider evidence without native interval samples.
                     allocation.covered_seconds = min(sample.covered_seconds, allocation.occupied_seconds)
                     allocation.used_core_seconds = sample.used_core_seconds * allocation.covered_seconds / sample.covered_seconds
+                    allocation.peak_sampled_cores = sample.peak_cores
                     return allocated_job
+                elif sample.peak_cores is not None:
+                    # Preserve provider peak when interval samples are absent; allow log/Prometheus fallback for totals.
+                    allocation.peak_sampled_cores = sample.peak_cores
             sku = rate.sku if rate else STANDARD_LABEL_SKUS.get(label, "")
             dedicated_vm = (isinstance(resolved, PluginRate) and resolved.dedicated_vm
                             or standard_hosted and sku in {"actions_linux", "actions_linux_arm"}
@@ -182,7 +211,6 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
                     return allocated_job
             if not url or not rate or rate.allocated_cores is None or job.runner_group_name == "GitHub Actions":
                 return allocated_job
-            start, end = job.started_at.timestamp(), job.completed_at.timestamp()
             # The pod cgroup includes the runner, Docker daemon and child containers exactly once.
             selector = ('container_cpu_usage_seconds_total{container="",cpu="total",id=~".*pod[^/]+[.]slice",'
                         f'namespace={json.dumps(namespace)},pod={json.dumps(job.runner_name)}}}')

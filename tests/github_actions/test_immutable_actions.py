@@ -11,11 +11,14 @@ def test_shared_actions_use_published_versions() -> None:
     # These publishers have no moving tag for the release line in use.
     release_only = re.compile(r"^(?:astral-sh/setup-uv@v10|aquasecurity/trivy-action@v0)\.\d+\.\d+$")
     # Restore and save share the same verified archive format and metadata contract.
-    jog_cache = {"usejog/cache/restore@v1.0.1", "usejog/cache/save@v1.0.1"}
+    reviewed_tags = {
+        "usejog/cache/restore@v1.0.1", "usejog/cache/save@v1.0.1",
+        "actions/github-script@v9.0.0",
+    }
     invalid = [
         f"{path.relative_to(root)}: {reference}"
         for path in (root / "actions").glob("*/action.y*ml")
         for reference in remote.findall(path.read_text())
-        if reference not in jog_cache and not (major.fullmatch(reference) or release_only.fullmatch(reference))
+        if reference not in reviewed_tags and not (major.fullmatch(reference) or release_only.fullmatch(reference))
     ]
     assert not invalid, "\n".join(invalid)

@@ -1,0 +1,48 @@
+name: Classify Release Please pull request scope
+description: >-
+  Verify before heavy setup whether a pull_request merge checkout is strictly a
+  same-repository Release Please version and changelog update targeting the
+  default branch, failing closed to normal CI on any doubt.
+inputs:
+  profile:
+    description: >-
+      Release format profile to classify: 'python' (root Python package with
+      pyproject.toml, uv.lock, .release-please-manifest.json, and CHANGELOG.md)
+      or 'services' (root .release-please-manifest.json and
+      .releases/<service>/{version.txt,CHANGELOG.md}).
+    required: true
+  branch:
+    description: >-
+      Exact expected Release Please pull request head branch ref (for example,
+      release-please--branches--main).
+    required: true
+outputs:
+  release-only:
+    description: >-
+      'true' only when every repository, pull request, merge tree, and
+      release-metadata invariant holds; otherwise 'false' to run normal CI.
+    value: ${{ steps.scope.outputs.release-only }}
+runs:
+  using: composite
+  steps:
+    - id: scope
+      uses: actions/github-script@v9.0.0
+      env:
+        RELEASE_SCOPE_PROFILE: ${{ inputs.profile }}
+        RELEASE_SCOPE_BRANCH: ${{ inputs.branch }}
+        RELEASE_SCOPE_SHA: ${{ github.sha }}
+      with:
+        retries: 2
+        script: |
+          const { classifyReleaseScope } = require(`${process.env.GITHUB_ACTION_PATH}/scope.cjs`);
+          const result = await classifyReleaseScope({
+            github,
+            context,
+            core,
+            actionPath: process.env.GITHUB_ACTION_PATH,
+            profile: process.env.RELEASE_SCOPE_PROFILE,
+            branch: process.env.RELEASE_SCOPE_BRANCH,
+            sha: process.env.RELEASE_SCOPE_SHA,
+            attempt: process.env.GITHUB_RUN_ATTEMPT,
+          });
+          core.setOutput('release-only', result.releaseOnly ? 'true' : 'false');
