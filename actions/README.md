@@ -49,6 +49,7 @@ Each piece is matched to the shape of the shared work:
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
 | [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python` or `services`) |
+| [`verify-release-lock`](verify-release-lock/README.md) | composite action | explicit Python + `uv` provisioning and offline `uv lock --locked --offline` verification without package caching or installs |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
 For stale-rerun safety, first PR attempts use a PR-number concurrency group and
