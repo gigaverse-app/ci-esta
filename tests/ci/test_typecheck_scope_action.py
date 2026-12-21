@@ -1,16 +1,29 @@
 """The typecheck-scope action: a scoped check needs a proven-clean base, and every doubt is the full check."""
 
+# gv:test-dependency: .github/workflows/public-actions.yml
+# gv:test-dependency: actions/typecheck-scope/action.yml
+# gv:test-dependency: actions/typecheck-scope/proof.cjs
+# gv:test-dependency: actions/typecheck-scope/scope.sh
+
 import json
 import os
 import shutil
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 import yaml
+from pytest_selective.impact_graph import GraphCache
+from pytest_selective.impact_models import ImpactConfig
+from pytest_selective.typecheck_scope import scope as compute_typecheck_scope
+
+from ci_esta.testing.gha_expressions import Context, evaluate, evaluate_value
+from tests.testing.git_repo import commit, git, merge_pr, write
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / "actions/typecheck-scope"
+PUBLIC_ACTIONS_WORKFLOW = ROOT / ".github/workflows/public-actions.yml"
 BASE = "b" * 40
 
 
@@ -158,3 +171,63 @@ def test_check_names_with_spaces_survive_the_input() -> None:
         ["node", "-e", script, str(ACTION / "proof.cjs"), text], check=True, capture_output=True, text=True
     )
     assert json.loads(result.stdout) == ["basedpyright", "type-check / basedpyright"]
+
+@pytest.mark.parametrize("event", ["push", "pull_request", "workflow_dispatch"])
+def test_smoke_proves_the_completed_prerequisite_on_the_checked_sha(event: str) -> None:
+    """The previous commit's gate can still be running when this smoke starts."""
+    jobs = yaml.safe_load(PUBLIC_ACTIONS_WORKFLOW.read_text())["jobs"]
+    smoke = jobs["cold-typecheck-scope"]
+    prerequisite = smoke["needs"]
+    assert prerequisite == "select-tests"
+    check = jobs[prerequisite].get("name", prerequisite)
+    steps = smoke["steps"]
+    action = next(step for step in steps if step.get("uses") == "./actions/typecheck-scope")
+    inputs = action["with"]
+    sha, head = "a" * 40, "c" * 40
+    payload = {
+        "push": {"before": BASE},
+        "pull_request": {"pull_request": {"base": {"sha": BASE}, "head": {"sha": head}}},
+        "workflow_dispatch": {},
+    }
+    context: Context = {"github": {"event_name": event, "sha": sha, "event": payload[event]}}
+    # A PR's checks belong to its head, not the synthetic merge commit.
+    checked = head if event == "pull_request" else sha
+    assert evaluate_value(inputs["base"], context) == evaluate_value(inputs["head"], context) == checked
+    names = inputs["clean-base-checks"].splitlines()
+    assert proven([run(check, "success")], names)
+    assert not proven([run("Validation gate", "success")], names)
+
+    # A different run on the same SHA must not hide a failure of our own planner.
+    guard = next(step for step in steps if "needs.select-tests.result" in step.get("if", ""))
+    for result in ("success", "failure", "skipped"):
+        ctx: Context = {"cancelled": False, "needs": {prerequisite: {"result": result}}}
+        assert evaluate(guard["if"], ctx) is (result != "success")
+    assert guard["run"] == "exit 1"
+
+
+def test_smoke_can_fetch_pr_head_from_a_shallow_merge_checkout(tmp_path: Path) -> None:
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "main")
+    for module in ("mod", "other", "third"):
+        write(origin, f"src/pkg/{module}.py", "value = 1")
+    write(origin, "src/pkg/__init__.py")
+    write(origin, "cold-pyright.json", json.dumps({"include": ["src"]}))
+    base = commit(origin)
+    head, merge = merge_pr(
+        origin, base=base, head_branch="feature", message="change module",
+        mutate=lambda: write(origin, "src/pkg/mod.py", "value = 2"),
+    )
+    git(origin, "update-ref", "refs/pull/1/head", head)
+    git(origin, "branch", "-d", "feature")
+    git(tmp_path, "clone", "-q", "--depth=1", origin.as_uri(), str(clone))
+    assert git(clone, "rev-parse", "HEAD") == merge
+    config = ImpactConfig(module_roots=["src"], test_roots=[])
+    with closing(GraphCache(tmp_path / "graph.sqlite3")) as cache:
+        for start, mode, files in [(head, "none", []), (base, "scoped", ["src/pkg/mod.py"])]:
+            git(clone, "fetch", "--no-tags", "--depth=1", "-q", "origin", start)
+            result = compute_typecheck_scope(
+                clone, start, head, config, cache, "cold-pyright.json", ["pyproject.toml", "uv.lock"], 0.6
+            )
+            assert result.mode == mode
+            assert result.files == files
