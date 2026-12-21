@@ -48,7 +48,7 @@ Each piece is matched to the shape of the shared work:
 | `pytest-failure-canary` | composite action | bounded whole-file retries from prior JUnit failures |
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
-| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `simple` or `services`) |
+| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `python-workspace`, `simple` or `services`) |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
 For stale-rerun safety, first PR attempts use a PR-number concurrency group and
@@ -396,7 +396,7 @@ no heavyweight installs or extra jobs.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # or python-module, simple, services
+    profile: python # or python-module, python-workspace, simple, services
     branch: release-please--branches--main
     # Optional newline-separated extra override labels/prefixes (trimmed, case-insensitive).
     # test:* labels always override regardless of these inputs.

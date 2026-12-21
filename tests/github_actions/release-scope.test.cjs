@@ -244,7 +244,7 @@ test('live verification preserves two-call API budget and blocks labels added af
   assert.equal(branchCalls, 1);
 });
 
-test('python profile fails closed when classifier omits or returns non-canonical version', async () => {
+test('single-version profiles emit canonical version and fail closed when omitted or non-canonical', async () => {
   const ctx = baseContext();
   const github = strictGithub({
     repos: {
@@ -262,29 +262,50 @@ test('python profile fails closed when classifier omits or returns non-canonical
     fs.mkdirSync(actionDir, { recursive: true });
     fs.mkdirSync(classifierDir, { recursive: true });
 
-    for (const payload of ['{"version_only": true}', '{"version_only": true, "version": "1.2.3-rc1"}']) {
+    for (const profile of ['python', 'python-module', 'python-workspace', 'simple']) {
       fs.writeFileSync(
         path.join(classifierDir, 'release_version.py'),
-        `console.log(${JSON.stringify(payload)});\n`,
+        'console.log(JSON.stringify({version_only: true, version: "1.11.2"}));\n',
         'utf8',
       );
-      const warnings = [];
-      const core = { info: () => {}, warning: (msg) => warnings.push(msg) };
-      const result = await classifyReleaseScope({
+      const validResult = await classifyReleaseScope({
         github,
         context: ctx,
-        core,
-        profile: 'python',
+        core: { info: () => {}, warning: () => {} },
+        profile,
         branch: BRANCH,
         sha: MERGE_SHA,
         attempt: '1',
         pythonCommand: process.execPath,
         actionPath: actionDir,
       });
-      assert.equal(result.releaseOnly, false);
-      assert.equal(result.version, '');
-      assert.equal(warnings.length, 1);
-      assert.match(warnings[0], /canonical version/);
+      assert.equal(validResult.releaseOnly, true);
+      assert.equal(validResult.version, '1.11.2');
+
+      for (const payload of ['{"version_only": true}', '{"version_only": true, "version": "1.2.3-rc1"}']) {
+        fs.writeFileSync(
+          path.join(classifierDir, 'release_version.py'),
+          `console.log(${JSON.stringify(payload)});\n`,
+          'utf8',
+        );
+        const warnings = [];
+        const core = { info: () => {}, warning: (msg) => warnings.push(msg) };
+        const result = await classifyReleaseScope({
+          github,
+          context: ctx,
+          core,
+          profile,
+          branch: BRANCH,
+          sha: MERGE_SHA,
+          attempt: '1',
+          pythonCommand: process.execPath,
+          actionPath: actionDir,
+        });
+        assert.equal(result.releaseOnly, false);
+        assert.equal(result.version, '');
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /canonical version/);
+      }
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

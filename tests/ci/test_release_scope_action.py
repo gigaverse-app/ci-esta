@@ -26,11 +26,25 @@ RISK_SECURITY_LABEL = "risk:security"
 
 
 def _make_python_release_repo(
-    root: Path, *, default_branch: str = "main", extra_change: bool = False, profile: str = "python"
+    root: Path,
+    *,
+    default_branch: str = "main",
+    extra_change: bool = False,
+    profile: str = "python",
+    skip_member_bump: bool = False,
 ) -> tuple[str, str, str]:
     subprocess.run(["git", "init", "-q", "-b", default_branch, str(root)], check=True)
     project = '[project]\nname = "example-pkg"\nversion = "1.44.1"\n'
     lock = 'version = 1\n[[package]]\nname = "example-pkg"\nversion = "1.44.1"\nsource = { editable = "." }\n'
+    member_project = '[project]\nname = "example-member"\nversion = "1.44.1"\n'
+    if profile == "python-workspace":
+        project += '\n[tool.uv.workspace]\nmembers = ["declarations"]\n'
+        lock = (
+            'version = 1\n[manifest]\nmembers = ["example-pkg", "example-member"]\n'
+            '[[package]]\nname = "example-pkg"\nversion = "1.44.1"\nsource = { editable = "." }\n'
+            '[[package]]\nname = "example-member"\nversion = "1.44.1"\nsource = { editable = "declarations" }\n'
+        )
+        write(root, "declarations/pyproject.toml", member_project)
     write(root, "pyproject.toml", project)
     write(root, "uv.lock", lock)
     write(root, ".release-please-manifest.json", '{".": "1.44.1"}\n')
@@ -43,6 +57,8 @@ def _make_python_release_repo(
     def mutate() -> None:
         if profile == "python-module":
             write(root, module, '__version__ = "1.45.0"\n')
+        if profile == "python-workspace" and not skip_member_bump:
+            write(root, "declarations/pyproject.toml", member_project.replace("1.44.1", "1.45.0"))
         if profile != "simple":
             write(root, "pyproject.toml", project.replace("1.44.1", "1.45.0"))
             write(root, "uv.lock", lock.replace("1.44.1", "1.45.0"))
@@ -218,7 +234,7 @@ def _valid_fixture(
     return context, live
 
 
-@pytest.mark.parametrize("profile", ["python", "services", "simple", "python-module"])
+@pytest.mark.parametrize("profile", ["python", "services", "simple", "python-module", "python-workspace"])
 def test_release_scope_action_verifies_each_release_profile(tmp_path: Path, profile: str) -> None:
     """INVARIANT: Valid first-attempt same-repo Release Please PRs emit release-only='true' and the single version if available."""
     if profile != "services":
@@ -413,6 +429,41 @@ def test_release_scope_action_rejects_services_config_edit(tmp_path: Path) -> No
     outputs = _run_action(
         tmp_path,
         profile="services",
+        branch=RELEASE_BRANCH,
+        sha=merge_sha,
+        attempt="1",
+        context=context,
+        live=live,
+    )
+    assert outputs == {"release-only": "false", "version": ""}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "workspace-under-python-profile",
+        "python-under-workspace-profile",
+        "workspace-code-edit",
+        "workspace-missing-member-bump",
+        "workspace-override-label",
+    ],
+)
+def test_release_scope_action_fails_closed_for_python_workspace_controls(tmp_path: Path, case: str) -> None:
+    """INVARIANT: python-workspace is strictly isolated from python and fails closed on extra edits, partial bumps, or override labels."""
+    repo_profile = "python" if case == "python-under-workspace-profile" else "python-workspace"
+    action_profile = "python" if case == "workspace-under-python-profile" else "python-workspace"
+    base, pr_head, merge_sha = _make_python_release_repo(
+        tmp_path,
+        profile=repo_profile,
+        extra_change=(case == "workspace-code-edit"),
+        skip_member_bump=(case == "workspace-missing-member-bump"),
+    )
+    context, live = _valid_fixture(base, pr_head, merge_sha)
+    if case == "workspace-override-label":
+        live["pull"]["labels"].append({"name": "test:full"})
+    outputs = _run_action(
+        tmp_path,
+        profile=action_profile,
         branch=RELEASE_BRANCH,
         sha=merge_sha,
         attempt="1",

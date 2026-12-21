@@ -1058,6 +1058,458 @@ def test_module_init_parser_rejects_non_plain_or_non_unique_version_bindings(raw
         RELEASE_VERSION._module_init_bytes(raw, "1.25.0")
 
 
+def _setup_python_workspace_repo(
+    root: Path,
+    *,
+    root_name: str = "pytest-selective",
+    members: tuple[tuple[str, str, str], ...] = (("declarations", "selective-deps", "editable"),),
+    version: str = "1.11.1",
+    root_source: str = "editable",
+    include_lock_manifest: bool = True,
+    with_changelog: bool = True,
+    workspace_extra_toml: str = "",
+) -> tuple[str, str, str, dict[str, str]]:
+    _init_repo(root)
+    members_toml = ", ".join(f'"{member_path}"' for member_path, _, _ in members)
+    root_project = (
+        f'[project]\nname = "{root_name}"\nversion = "{version}"\n'
+        f'dependencies = ["thing==1.0.0"]\n\n'
+        f"[tool.uv.workspace]\nmembers = [{members_toml}]\n{workspace_extra_toml}"
+    )
+    lock_parts = ["version = 1\n"]
+    if include_lock_manifest:
+        all_names = [RELEASE_VERSION.normalized_name(root_name)] + [
+            RELEASE_VERSION.normalized_name(pkg_name) for _, pkg_name, _ in members
+        ]
+        manifest_entries = ", ".join(f'"{n}"' for n in all_names)
+        lock_parts.append(f"[manifest]\nmembers = [{manifest_entries}]\n")
+    lock_parts.append(
+        f'[[package]]\nname = "{RELEASE_VERSION.normalized_name(root_name)}"\n'
+        f'version = "{version}"\nsource = {{ {root_source} = "." }}\n'
+    )
+    member_projects: dict[str, str] = {}
+    for member_path, pkg_name, member_source in members:
+        member_project = f'[project]\nname = "{pkg_name}"\nversion = "{version}"\ndependencies = ["pydantic>=2"]\n'
+        member_projects[member_path] = member_project
+        write(root, f"{member_path}/pyproject.toml", member_project)
+        lock_parts.append(
+            f'[[package]]\nname = "{RELEASE_VERSION.normalized_name(pkg_name)}"\n'
+            f'version = "{version}"\nsource = {{ {member_source} = "{member_path}" }}\n'
+        )
+    lock_parts.append(
+        '[[package]]\nname = "thing"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+    )
+    lock = "".join(lock_parts)
+    write(root, "pyproject.toml", root_project)
+    write(root, "uv.lock", lock)
+    write(root, ".release-please-manifest.json", json.dumps({".": version}, indent=2) + "\n")
+    if with_changelog:
+        write(root, "CHANGELOG.md", f"# Changelog\n\n## {version}\n")
+    return commit(root, "base"), root_project, lock, member_projects
+
+
+def _write_python_workspace_bump(
+    root: Path,
+    *,
+    root_project: str,
+    lock: str,
+    member_projects: dict[str, str],
+    old_version: str = "1.11.1",
+    new_version: str = "1.11.2",
+    update_changelog: bool = True,
+) -> None:
+    write(root, "pyproject.toml", root_project.replace(f'version = "{old_version}"', f'version = "{new_version}"'))
+    for member_path, member_project in member_projects.items():
+        write(
+            root,
+            f"{member_path}/pyproject.toml",
+            member_project.replace(f'version = "{old_version}"', f'version = "{new_version}"'),
+        )
+    write(root, "uv.lock", lock.replace(f'version = "{old_version}"', f'version = "{new_version}"'))
+    write(root, ".release-please-manifest.json", json.dumps({".": new_version}, indent=2) + "\n")
+    if update_changelog:
+        write(root, "CHANGELOG.md", f"# Changelog\n\n## {new_version}\n* perf: release\n")
+
+
+@pytest.mark.parametrize(
+    "case, root_name, members, root_source, include_lock_manifest, update_changelog",
+    [
+        (
+            "single-editable-member-with-manifest",
+            "Pytest_Selective",
+            (("declarations", "Selective.Deps", "editable"),),
+            "editable",
+            True,
+            True,
+        ),
+        (
+            "multi-nested-mixed-sources-no-changelog",
+            "workspace-root",
+            (
+                ("packages/core_lib", "core-lib", "editable"),
+                ("libs/cli-tools", "cli_tools", "virtual"),
+            ),
+            "virtual",
+            True,
+            False,
+        ),
+        (
+            "single-member-without-lock-manifest",
+            "workspace-root",
+            (("_internal/sub.pkg", "sub-pkg", "editable"),),
+            "editable",
+            False,
+            True,
+        ),
+    ],
+)
+def test_python_workspace_profile_accepts_valid_workspace_release_transitions(
+    tmp_path, case, root_name, members, root_source, include_lock_manifest, update_changelog
+):
+    """INVARIANT: python-workspace accepts synchronized stable increases across root and all explicit relative members."""
+    base, root_project, lock, member_projects = _setup_python_workspace_repo(
+        tmp_path,
+        root_name=root_name,
+        members=members,
+        version="1.11.1",
+        root_source=root_source,
+        include_lock_manifest=include_lock_manifest,
+        with_changelog=update_changelog,
+    )
+    _write_python_workspace_bump(
+        tmp_path,
+        root_project=root_project,
+        lock=lock,
+        member_projects=member_projects,
+        old_version="1.11.1",
+        new_version="1.11.2",
+        update_changelog=update_changelog,
+    )
+    head = commit(tmp_path, f"case {case}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-workspace") == {
+        "version_only": True,
+        "version": "1.11.2",
+    }
+
+
+def test_python_workspace_profile_verifies_pr_head_merge_commit_and_shallow_depth(tmp_path):
+    """INVARIANT: python-workspace enforces exact (base, pr_head) merge parentage; depth-1 fails closed, depth-2 succeeds."""
+    origin = tmp_path / "origin"
+    base, root_project, lock, member_projects = _setup_python_workspace_repo(origin)
+
+    def bump():
+        _write_python_workspace_bump(origin, root_project=root_project, lock=lock, member_projects=member_projects)
+
+    pr_head, merge_sha = merge_pr(origin, base=base, mutate=bump)
+    assert _run_classifier(origin, base, merge_sha, "--profile", "python-workspace", "--pr-head", pr_head) == {
+        "version_only": True,
+        "version": "1.11.2",
+    }
+    assert _run_classifier(origin, base, merge_sha, "--profile", "python-workspace", "--pr-head", base) == {
+        "version_only": False,
+    }
+
+    depth1 = tmp_path / "depth1"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin.as_posix()}", str(depth1)], check=True)
+    assert _run_classifier(depth1, base, merge_sha, "--profile", "python-workspace", "--pr-head", pr_head) == {
+        "version_only": False,
+    }
+
+    depth2 = tmp_path / "depth2"
+    subprocess.run(["git", "clone", "-q", "--depth", "2", f"file://{origin.as_posix()}", str(depth2)], check=True)
+    assert _run_classifier(depth2, base, merge_sha, "--profile", "python-workspace", "--pr-head", pr_head) == {
+        "version_only": True,
+        "version": "1.11.2",
+    }
+
+
+@pytest.mark.parametrize(
+    "case, workspace_toml",
+    [
+        ("missing-workspace-table", ""),
+        ("empty-members", "[tool.uv.workspace]\nmembers = []\n"),
+        ("non-list-members", '[tool.uv.workspace]\nmembers = "declarations"\n'),
+        ("duplicate-member", '[tool.uv.workspace]\nmembers = ["declarations", "declarations"]\n'),
+        ("case-colliding-member", '[tool.uv.workspace]\nmembers = ["Declarations", "declarations"]\n'),
+        ("glob-star", '[tool.uv.workspace]\nmembers = ["packages/*"]\n'),
+        ("glob-question", '[tool.uv.workspace]\nmembers = ["packages/?"]\n'),
+        ("glob-brackets", '[tool.uv.workspace]\nmembers = ["packages/[a]"]\n'),
+        ("glob-braces", '[tool.uv.workspace]\nmembers = ["packages/{a,b}"]\n'),
+        ("parent-traversal", '[tool.uv.workspace]\nmembers = ["../declarations"]\n'),
+        ("nested-traversal", '[tool.uv.workspace]\nmembers = ["packages/../declarations"]\n'),
+        ("dot-relative-prefix", '[tool.uv.workspace]\nmembers = ["./declarations"]\n'),
+        ("dot-root-member", '[tool.uv.workspace]\nmembers = ["."]\n'),
+        ("leading-slash", '[tool.uv.workspace]\nmembers = ["/declarations"]\n'),
+        ("trailing-slash", '[tool.uv.workspace]\nmembers = ["declarations/"]\n'),
+        ("double-slash", '[tool.uv.workspace]\nmembers = ["packages//core"]\n'),
+        ("backslash-separator", '[tool.uv.workspace]\nmembers = ["packages\\\\core"]\n'),
+        ("windows-drive", '[tool.uv.workspace]\nmembers = ["C:/declarations"]\n'),
+        ("hidden-dir-member", '[tool.uv.workspace]\nmembers = [".hidden"]\n'),
+        ("double-dot-in-name", '[tool.uv.workspace]\nmembers = ["foo..bar"]\n'),
+        ("workspace-exclude-nonempty", '[tool.uv.workspace]\nmembers = ["declarations"]\nexclude = ["scratch"]\n'),
+    ],
+)
+def test_python_workspace_profile_rejects_invalid_workspace_member_declarations(tmp_path, case, workspace_toml):
+    """INVARIANT: python-workspace rejects missing, empty, duplicate, glob, traversal, non-canonical, or excluded member declarations."""
+    _init_repo(tmp_path)
+    root_project = f'[project]\nname = "pytest-selective"\nversion = "1.11.1"\n\n{workspace_toml}'
+    member_project = '[project]\nname = "selective-deps"\nversion = "1.11.1"\n'
+    lock = (
+        'version = 1\n'
+        '[[package]]\nname = "pytest-selective"\nversion = "1.11.1"\nsource = { editable = "." }\n'
+        '[[package]]\nname = "selective-deps"\nversion = "1.11.1"\nsource = { editable = "declarations" }\n'
+    )
+    write(tmp_path, "pyproject.toml", root_project)
+    write(tmp_path, "declarations/pyproject.toml", member_project)
+    write(tmp_path, "uv.lock", lock)
+    write(tmp_path, ".release-please-manifest.json", '{".": "1.11.1"}\n')
+    base = commit(tmp_path, "base")
+
+    write(tmp_path, "pyproject.toml", root_project.replace("1.11.1", "1.11.2"))
+    write(tmp_path, "declarations/pyproject.toml", member_project.replace("1.11.1", "1.11.2"))
+    write(tmp_path, "uv.lock", lock.replace("1.11.1", "1.11.2"))
+    write(tmp_path, ".release-please-manifest.json", '{".": "1.11.2"}\n')
+    head = commit(tmp_path, f"case {case}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-workspace") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-member-bump",
+        "partial-multi-member-bump",
+        "extra-undeclared-member-pyproject",
+        "extra-source-file",
+        "member-changelog-modified",
+        "members-list-changed",
+        "nested-member-workspace",
+        "member-version-mismatch-head",
+        "member-version-mismatch-base",
+        "member-dependency-edit",
+        "member-comment-edit",
+        "member-name-edit",
+        "duplicate-package-name-with-root",
+        "duplicate-package-name-between-members",
+        "downgrade",
+        "unchanged",
+        "prerelease",
+        "leading-zero",
+        "extra-manifest-key",
+        "lock-member-version-mismatch",
+        "lock-member-source-kind-flip",
+        "lock-member-wrong-source-path",
+        "lock-member-registry-source",
+        "lock-swapped-root-and-member-sources",
+        "lock-duplicate-member-package",
+        "lock-unexpected-package-at-member-source",
+        "lock-unexpected-directory-source-at-member",
+        "lock-manifest-members-extra",
+        "lock-manifest-members-missing",
+        "lock-trailing-manifest-members-extra",
+        "lock-unrelated-dependency-edit",
+        "added-member-pyproject",
+        "deleted-member-pyproject",
+        "root-dependency-edit",
+    ],
+)
+def test_python_workspace_profile_rejects_version_lock_and_content_violations(tmp_path, case):
+    """INVARIANT: python-workspace fails closed on unsynchronized bumps, lock/source ambiguity, member drift, or extra edits."""
+    if case == "added-member-pyproject":
+        _init_repo(tmp_path)
+        root_project = '[project]\nname = "root-pkg"\nversion = "1.11.1"\n[tool.uv.workspace]\nmembers = ["declarations"]\n'
+        lock = (
+            'version = 1\n[[package]]\nname = "root-pkg"\nversion = "1.11.1"\nsource = { editable = "." }\n'
+            '[[package]]\nname = "selective-deps"\nversion = "1.11.1"\nsource = { editable = "declarations" }\n'
+        )
+        write(tmp_path, "pyproject.toml", root_project)
+        write(tmp_path, "uv.lock", lock)
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.11.1"}\n')
+        base = commit(tmp_path, "base")
+        write(tmp_path, "pyproject.toml", root_project.replace("1.11.1", "1.11.2"))
+        write(tmp_path, "declarations/pyproject.toml", '[project]\nname = "selective-deps"\nversion = "1.11.2"\n')
+        write(tmp_path, "uv.lock", lock.replace("1.11.1", "1.11.2"))
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.11.2"}\n')
+        head = commit(tmp_path, "add member")
+        assert _run_classifier(tmp_path, base, head, "--profile", "python-workspace") == {"version_only": False}
+        return
+
+    members: tuple[tuple[str, str, str], ...] = (("declarations", "selective-deps", "editable"),)
+    if case in {"partial-multi-member-bump", "duplicate-package-name-between-members"}:
+        second_name = "Selective_Deps" if case == "duplicate-package-name-between-members" else "extra-deps"
+        members = (("declarations", "selective-deps", "editable"), ("extra", second_name, "editable"))
+    elif case == "duplicate-package-name-with-root":
+        members = (("declarations", "Pytest_Selective", "editable"),)
+
+    base, root_project, lock, member_projects = _setup_python_workspace_repo(tmp_path, members=members)
+
+    if case == "member-version-mismatch-base":
+        write(tmp_path, "declarations/pyproject.toml", member_projects["declarations"].replace("1.11.1", "1.11.0"))
+        base = commit(tmp_path, "desynced base")
+    elif case == "nested-member-workspace":
+        nested = member_projects["declarations"] + '[tool.uv.workspace]\nmembers = ["sub"]\n'
+        member_projects["declarations"] = nested
+        write(tmp_path, "declarations/pyproject.toml", nested)
+        base = commit(tmp_path, "nested workspace base")
+    elif case == "extra-manifest-key":
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.11.1", "declarations": "1.11.1"}\n')
+        base = commit(tmp_path, "multi-key manifest base")
+    elif case == "lock-member-wrong-source-path":
+        lock = lock.replace('editable = "declarations"', 'editable = "other"')
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "wrong member source base")
+    elif case == "lock-member-registry-source":
+        lock = lock.replace('editable = "declarations"', 'registry = "https://pypi.org/simple"')
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "registry member base")
+    elif case == "lock-swapped-root-and-member-sources":
+        lock = (
+            lock.replace('editable = "."', 'editable = "__TEMP__"', 1)
+            .replace('editable = "declarations"', 'editable = "."', 1)
+            .replace('editable = "__TEMP__"', 'editable = "declarations"', 1)
+        )
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "swapped sources base")
+    elif case == "lock-duplicate-member-package":
+        lock += '[[package]]\nname = "selective-deps"\nversion = "1.11.1"\nsource = { editable = "declarations" }\n'
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "dup member lock base")
+    elif case == "lock-unexpected-package-at-member-source":
+        lock += '[[package]]\nname = "shadow-pkg"\nversion = "1.0.0"\nsource = { editable = "declarations" }\n'
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "shadow source base")
+    elif case == "lock-unexpected-directory-source-at-member":
+        lock += '[[package]]\nname = "shadow-pkg"\nversion = "1.0.0"\nsource = { directory = "declarations" }\n'
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "shadow directory source base")
+    elif case == "lock-manifest-members-extra":
+        lock = lock.replace(
+            'members = ["pytest-selective", "selective-deps"]',
+            'members = ["pytest-selective", "selective-deps", "ghost-pkg"]',
+        )
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "extra lock manifest base")
+    elif case == "lock-manifest-members-missing":
+        lock = lock.replace(
+            'members = ["pytest-selective", "selective-deps"]',
+            'members = ["pytest-selective"]',
+        )
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "missing lock manifest base")
+    elif case == "lock-trailing-manifest-members-extra":
+        lock = lock.replace('[manifest]\nmembers = ["pytest-selective", "selective-deps"]\n', "")
+        lock += '\n[manifest]\nmembers = ["pytest-selective", "selective-deps", "ghost-pkg"]\n'
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "trailing lock manifest base")
+
+    new_version = {
+        "downgrade": "1.11.0",
+        "unchanged": "1.11.1",
+        "prerelease": "1.11.2-rc.1",
+        "leading-zero": "01.11.2",
+    }.get(case, "1.11.2")
+
+    _write_python_workspace_bump(
+        tmp_path,
+        root_project=root_project,
+        lock=lock,
+        member_projects=member_projects,
+        old_version="1.11.1",
+        new_version=new_version,
+    )
+
+    if case == "missing-member-bump":
+        write(tmp_path, "declarations/pyproject.toml", member_projects["declarations"])
+    elif case == "partial-multi-member-bump":
+        write(tmp_path, "extra/pyproject.toml", member_projects["extra"])
+    elif case == "extra-undeclared-member-pyproject":
+        write(tmp_path, "other/pyproject.toml", '[project]\nname = "other"\nversion = "1.11.2"\n')
+    elif case == "extra-source-file":
+        write(tmp_path, "declarations/src/selective_deps/__init__.py", '__version__ = "1.11.2"\n')
+    elif case == "member-changelog-modified":
+        write(tmp_path, "declarations/CHANGELOG.md", "# Changelog\n## 1.11.2\n")
+    elif case == "members-list-changed":
+        write(
+            tmp_path,
+            "pyproject.toml",
+            (tmp_path / "pyproject.toml").read_text(encoding="utf-8").replace('["declarations"]', '["declarations", "extra"]'),
+        )
+    elif case == "member-version-mismatch-head":
+        write(tmp_path, "declarations/pyproject.toml", member_projects["declarations"].replace("1.11.1", "1.11.3"))
+    elif case == "member-dependency-edit":
+        write(
+            tmp_path,
+            "declarations/pyproject.toml",
+            (tmp_path / "declarations/pyproject.toml").read_text(encoding="utf-8").replace("pydantic>=2", "pydantic>=2.12"),
+        )
+    elif case == "member-comment-edit":
+        write(
+            tmp_path,
+            "declarations/pyproject.toml",
+            (tmp_path / "declarations/pyproject.toml").read_text(encoding="utf-8") + "# extra comment\n",
+        )
+    elif case == "member-name-edit":
+        write(
+            tmp_path,
+            "declarations/pyproject.toml",
+            (tmp_path / "declarations/pyproject.toml").read_text(encoding="utf-8").replace("selective-deps", "Selective_Deps"),
+        )
+    elif case == "extra-manifest-key":
+        write(tmp_path, ".release-please-manifest.json", '{".": "1.11.2", "declarations": "1.11.1"}\n')
+    elif case == "lock-member-version-mismatch":
+        write(
+            tmp_path,
+            "uv.lock",
+            lock.replace('version = "1.11.1"', 'version = "1.11.2"', 1),
+        )
+    elif case == "lock-member-source-kind-flip":
+        write(
+            tmp_path,
+            "uv.lock",
+            (tmp_path / "uv.lock").read_text(encoding="utf-8").replace('editable = "declarations"', 'virtual = "declarations"'),
+        )
+    elif case == "lock-unrelated-dependency-edit":
+        write(
+            tmp_path,
+            "uv.lock",
+            (tmp_path / "uv.lock").read_text(encoding="utf-8").replace('version = "1.0.0"', 'version = "1.0.1"'),
+        )
+    elif case == "deleted-member-pyproject":
+        (tmp_path / "declarations/pyproject.toml").unlink()
+    elif case == "root-dependency-edit":
+        write(
+            tmp_path,
+            "pyproject.toml",
+            (tmp_path / "pyproject.toml").read_text(encoding="utf-8").replace("thing==1.0.0", "thing==1.0.1"),
+        )
+
+    head = commit(tmp_path, f"case {case}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-workspace") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["member-executable", "member-symlink", "member-binary", "member-invalid-utf8"],
+)
+def test_python_workspace_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, case):
+    """INVARIANT: File mode, symlink, or binary edits on <member>/pyproject.toml fail closed."""
+    base, root_project, lock, member_projects = _setup_python_workspace_repo(tmp_path)
+    _write_python_workspace_bump(tmp_path, root_project=root_project, lock=lock, member_projects=member_projects)
+    git(tmp_path, "add", "-A")
+
+    target = "declarations/pyproject.toml"
+    bumped_bytes = member_projects["declarations"].replace("1.11.1", "1.11.2").encode("utf-8")
+    if case == "member-executable":
+        head = _commit_tree_with_entry(tmp_path, target, "100755", bumped_bytes, base)
+    elif case == "member-symlink":
+        head = _commit_tree_with_entry(tmp_path, target, "120000", b"../pyproject.toml", base)
+    elif case == "member-binary":
+        head = _commit_tree_with_entry(tmp_path, target, "100644", bumped_bytes + b"\x00", base)
+    else:
+        head = _commit_tree_with_entry(tmp_path, target, "100644", bumped_bytes + b"\xff", base)
+
+    assert _run_classifier(tmp_path, base, head, "--profile", "python-workspace") == {"version_only": False}
+
+
 def test_profiles_are_strictly_isolated_and_legacy_default_is_unchanged(tmp_path):
     """INVARIANT: Each profile accepts only its own release shape, legacy 2-arg remains python, and unknown profiles fail closed."""
     repos: dict[str, tuple[Path, str, str, str]] = {}
@@ -1082,6 +1534,11 @@ def test_profiles_are_strictly_isolated_and_legacy_default_is_unchanged(tmp_path
     _write_python_module_bump(pm_repo, project=pm_proj, lock=pm_lock, init_content=pm_init)
     repos["python-module"] = (pm_repo, pm_base, commit(pm_repo, "release"), "python-module")
 
+    pw_repo = tmp_path / "python-workspace"
+    pw_base, pw_proj, pw_lock, pw_members = _setup_python_workspace_repo(pw_repo)
+    _write_python_workspace_bump(pw_repo, root_project=pw_proj, lock=pw_lock, member_projects=pw_members)
+    repos["python-workspace"] = (pw_repo, pw_base, commit(pw_repo, "release"), "python-workspace")
+
     simple_repo = tmp_path / "simple"
     simple_base = _setup_simple_repo(simple_repo)
     write(simple_repo, ".release-please-manifest.json", '{".":"1.0.0"}\n')
@@ -1097,7 +1554,7 @@ def test_profiles_are_strictly_isolated_and_legacy_default_is_unchanged(tmp_path
         legacy = _run_classifier(repo, base, head)
         assert legacy["version_only"] is (expected_profile == "python"), f"legacy mismatch for {name}"
         assert _run_classifier(repo, base, head, "--profile", "unknown") == {"version_only": False}
-        for profile in ("python", "python-module", "simple", "services"):
+        for profile in ("python", "python-module", "python-workspace", "simple", "services"):
             actual = _run_classifier(repo, base, head, "--profile", profile)
             assert actual["version_only"] is (profile == expected_profile), (
                 f"{name} repo under --profile {profile} returned {actual}"

@@ -7,9 +7,11 @@ inputs:
   profile:
     description: >-
       Release format profile to classify: 'python' (root Python package with
-      pyproject.toml, uv.lock, .release-please-manifest.json, and CHANGELOG.md)
-      or 'python-module' (also verify the package __version__ literal),
-      'simple' (root manifest and optional changelog), or 'services' (root .release-please-manifest.json and
+      pyproject.toml, uv.lock, .release-please-manifest.json, and CHANGELOG.md),
+      'python-module' (also verify the package __version__ literal),
+      'python-workspace' (synchronized root and explicit [tool.uv.workspace].members
+      packages plus matching uv.lock entries), 'simple' (root manifest and optional
+      changelog), or 'services' (root .release-please-manifest.json and
       .releases/<service>/{version.txt,CHANGELOG.md}).
     required: true
   branch:
