@@ -181,6 +181,8 @@ def test_action_provisions_explicit_python_before_setup_uv_with_cache_disabled_a
         ("#!/usr/bin/env bash\necho 'uv 0.12.6 (def456 2026-08-01)'\n", "", "true"),
         ("#!/usr/bin/env bash\necho 'uv 0.11.19'\n", "  0.11.19  ", "true"),
         ("#!/usr/bin/env bash\nexit 127\n", "", "false"),
+        ("#!/usr/bin/env bash\necho 'not-astral 1.0.0'\n", "", "false"),
+        ("#!/usr/bin/env bash\ntrue\n", "", "false"),
         (None, "0.11.19", "false"),
         (None, "", "false"),
     ],
@@ -190,6 +192,8 @@ def test_action_provisions_explicit_python_before_setup_uv_with_cache_disabled_a
         "unpinned-reuses-working-uv",
         "trimmed-exact-match-reuses",
         "broken-uv-falls-back-to-setup-uv",
+        "non-uv-banner-falls-back-to-setup-uv",
+        "empty-banner-falls-back-to-setup-uv",
         "missing-uv-pinned-installs",
         "missing-uv-unpinned-installs",
     ],
@@ -274,12 +278,13 @@ def test_cold_interpreter_fails_without_python_on_path_and_passes_after_provisio
     assert not (project_dir / ".venv").exists()
     assert list(cold_cache.iterdir()) == []
 
-    # Control 2: After provisioning the explicit interpreter onto PATH, offline check succeeds.
+    # Control 2: After provisioning the explicit interpreter onto PATH, offline check succeeds
+    # even when a stale ambient UV_PYTHON points to an unavailable version (explicit --python wins).
     provisioned_result = _run_verify_cli(
         project_dir,
         python_version=CURRENT_PYTHON_MINOR,
         uv_executable=uv_path,
-        env=base_env | {"PATH": str(STANDALONE_PYTHON_DIR)},
+        env=base_env | {"PATH": str(STANDALONE_PYTHON_DIR), "UV_PYTHON": "3.99"},
     )
     assert provisioned_result.returncode == 0, provisioned_result.stderr
     assert f"Verified uv.lock offline with Python {CURRENT_PYTHON_MINOR}" in provisioned_result.stdout
@@ -450,6 +455,63 @@ def test_verify_rejects_empty_or_flag_like_python_version(tmp_path: Path, bad_py
 
     with pytest.raises(ValueError, match="Invalid python-version specification"):
         module.verify_release_lock(tmp_path, python_version=bad_python)
+
+
+@pytest.mark.parametrize("missing_file", ["pyproject.toml", "uv.lock"])
+def test_verify_requires_pyproject_and_uv_lock(tmp_path: Path, missing_file: str) -> None:
+    """INVARIANT (I3): Missing pyproject.toml or uv.lock fails closed before running uv."""
+    module = _load_verify_module()
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "example-pkg"\nversion = "1.0.0"\n', encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / missing_file).unlink()
+
+    with pytest.raises(ValueError, match=f"Missing required release file: {re.escape(missing_file)}"):
+        module.verify_release_lock(tmp_path, python_version=CURRENT_PYTHON_MINOR)
+
+
+def test_verify_reports_missing_uv_executable(tmp_path: Path) -> None:
+    """INVARIANT (I2): Missing uv executable fails closed with an actionable diagnostic."""
+    module = _load_verify_module()
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "example-pkg"\nversion = "1.0.0"\n', encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="uv executable not found"):
+        module.verify_release_lock(
+            tmp_path,
+            python_version=CURRENT_PYTHON_MINOR,
+            uv_executable=str(tmp_path / "nonexistent-uv-binary"),
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable shim falsifies verify.py post-condition guards")
+@pytest.mark.parametrize(
+    ("shim_body", "expected_error"),
+    [
+        ("#!/usr/bin/env bash\necho '# mutated' >> uv.lock\nexit 0\n", "uv.lock was modified"),
+        ("#!/usr/bin/env bash\nmkdir -p .venv\nexit 0\n", "unexpectedly created .venv"),
+    ],
+    ids=["mutated-lock-rejected", "created-venv-rejected"],
+)
+def test_verify_post_condition_guards_reject_lock_mutation_and_venv_creation(
+    tmp_path: Path, shim_body: str, expected_error: str
+) -> None:
+    """INVARIANT (I3): Even if a uv binary exits 0, mutating uv.lock or creating .venv fails verification."""
+    module = _load_verify_module()
+    project_dir = tmp_path / "repo"
+    project_dir.mkdir()
+    (project_dir / "pyproject.toml").write_text('[project]\nname = "example-pkg"\nversion = "1.0.0"\n', encoding="utf-8")
+    (project_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    fake_uv = tmp_path / "fake-uv"
+    fake_uv.write_text(shim_body, encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    with pytest.raises(ValueError, match=re.escape(expected_error)):
+        module.verify_release_lock(
+            project_dir,
+            python_version=CURRENT_PYTHON_MINOR,
+            uv_executable=str(fake_uv),
+        )
 
 
 def test_action_registration_docs_link_action_contract() -> None:

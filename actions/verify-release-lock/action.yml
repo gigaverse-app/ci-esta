@@ -51,8 +51,8 @@ runs:
       run: |
         requested=$(printf '%s' "$REQUESTED_UV_VERSION" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         if uv_path=$(type -P uv) && [ -x "$uv_path" ] && raw_version=$("$uv_path" --version 2>/dev/null); then
-          installed=$(printf '%s\n' "$raw_version" | awk '{print $2; exit}')
-          if [ -z "$requested" ] || [ "$installed" = "$requested" ]; then
+          installed=$(printf '%s\n' "$raw_version" | awk 'NR==1 && $1 == "uv" && $2 != "" {print $2; exit}')
+          if [ -n "$installed" ] && { [ -z "$requested" ] || [ "$installed" = "$requested" ]; }; then
             echo "available=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
