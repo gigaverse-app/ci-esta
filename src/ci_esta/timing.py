@@ -1,6 +1,6 @@
 """Timing arithmetic shared by measurements, reporting and drill accounting."""
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, overload
 
 
@@ -18,6 +18,19 @@ def elapsed_seconds(start: datetime | None, end: datetime | None, *, strict: boo
             raise ValueError("measurement timestamps unavailable or invalid")
         return None
     return (end - start).total_seconds()
+
+
+def parse_iso_utc(value: object, *, assume_utc: bool = False) -> datetime | None:
+    """Normalize an ISO time. Only sources defining implicit UTC may omit an offset."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        instant = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if instant.tzinfo is None:
+            return instant.replace(tzinfo=timezone.utc) if assume_utc else None
+        return instant.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def iso_elapsed_seconds(start: object, end: object) -> float | None:

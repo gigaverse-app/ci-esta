@@ -9,20 +9,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Source actions run without an installed package. timing uses only the standard library.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from ci_esta.timing import parse_iso_utc
+
 VALID_CACHE_SOURCES = {"host", "peer", "r2", "lookup", "none"}
 VALID_ACTIVITIES = {"pytest", "dependency_setup", "cache_operation", "shard_processes"}
 OPERATION_MARKER_PREFIX = "[ci-esta-op] "
-
-
-def _parse_utc(value: str) -> datetime | None:
-    raw = value.strip()
-    if not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
 
 
 def _format_utc(value: datetime) -> str:
@@ -40,8 +33,8 @@ def _operation_metadata() -> dict[str, object]:
     producer = os.environ.get("MEASUREMENT_PRODUCER", "").strip()
     if producer:
         extra["producer"] = producer[:100]
-    started = _parse_utc(os.environ.get("MEASUREMENT_STARTED_AT", ""))
-    completed = _parse_utc(os.environ.get("MEASUREMENT_COMPLETED_AT", ""))
+    started = parse_iso_utc(os.environ.get("MEASUREMENT_STARTED_AT", ""))
+    completed = parse_iso_utc(os.environ.get("MEASUREMENT_COMPLETED_AT", ""))
     if started is not None:
         if completed is None:
             completed = datetime.now(timezone.utc)
@@ -59,8 +52,8 @@ def _emit_operation_marker(kind: str, data: dict[str, object]) -> None:
     activity = data.get("activity") or ("dependency_setup" if kind == "cache" else None)
     if not isinstance(activity, str) or activity not in VALID_ACTIVITIES:
         return
-    started = _parse_utc(started_raw)
-    completed = _parse_utc(completed_raw)
+    started = parse_iso_utc(started_raw)
+    completed = parse_iso_utc(completed_raw)
     if started is None or completed is None or completed < started:
         return
     marker: dict[str, object] = {

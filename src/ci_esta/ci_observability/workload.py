@@ -26,6 +26,7 @@ from ci_esta.measurements import (
     ShardPoolMeasurement,
     WorkloadActivity,
 )
+from ci_esta.timing import elapsed_seconds
 
 _LOG_MARKER_LINE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T[\d:.]+Z) " + re.escape(OPERATION_MARKER_PREFIX) + r"(\{.*\})\r?$",
@@ -318,12 +319,6 @@ def _window_pair(started_at: datetime | None, completed_at: datetime | None) -> 
     return (_utc(started_at).timestamp(), _utc(completed_at).timestamp())
 
 
-def _elapsed(started_at: datetime | None, completed_at: datetime | None) -> float | None:
-    if started_at is None or completed_at is None:
-        return None
-    return round((_utc(completed_at) - _utc(started_at)).total_seconds(), 6)
-
-
 def _sort_activities(activities: set[WorkloadActivity]) -> tuple[WorkloadActivity, ...]:
     return tuple(sorted(activities, key=lambda item: item.value))
 
@@ -543,7 +538,7 @@ def _interpret_cache(
         job_name=job.name if job is not None else None,
         step_number=step.number if step is not None else None,
         step_name=step.name if step is not None else None,
-        duration_seconds=_elapsed(item.started_at, item.completed_at),
+        duration_seconds=elapsed_seconds(item.started_at, item.completed_at),
         sync_seconds=round(item.sync_seconds, 6),
         outcome=item.outcome,
         detail=item.scope,
@@ -621,7 +616,7 @@ def _interpret_cache_operation(
         job_name=job.name if job is not None else None,
         step_number=step.number if step is not None else None,
         step_name=step.name if step is not None else None,
-        duration_seconds=_elapsed(item.started_at, item.completed_at),
+        duration_seconds=elapsed_seconds(item.started_at, item.completed_at),
         restore_seconds=round(item.restore_seconds, 6) if item.restore_seconds is not None else None,
         save_seconds=round(item.save_seconds, 6) if item.save_seconds is not None else None,
         sync_seconds=round(item.sync_seconds, 6) if item.sync_seconds is not None else None,
@@ -639,7 +634,7 @@ def _marker_to_operation(
     duration = (
         marker.duration_seconds
         if marker.duration_seconds is not None
-        else _elapsed(marker.started_at, marker.completed_at)
+        else elapsed_seconds(marker.started_at, marker.completed_at)
     )
     is_pool_marker = marker.producer == "run-local"
     op = WorkloadOperation(

@@ -989,3 +989,15 @@ def test_measurement_contracts_reject_invalid_timestamps_and_pool_activities(kwa
             shards=[ShardInterval(index=1, start_seconds=0, end_seconds=1, exit_code=0)],
             **kwargs,
         )
+
+
+def test_offset_required_for_activity_but_jog_accepts_implicit_utc() -> None:
+    from ci_esta.timing import parse_iso_utc
+
+    instant = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+    naive = "2026-12-21T12:00:00"
+    assert parse_iso_utc(naive) is None
+    assert parse_iso_utc(naive, assume_utc=True) == instant
+    assert parse_iso_utc(naive + "Z") == parse_iso_utc("2026-12-21T14:00:00+02:00") == instant
+    for invalid in ("", "invalid", None, 123):
+        assert parse_iso_utc(invalid, assume_utc=True) is None
