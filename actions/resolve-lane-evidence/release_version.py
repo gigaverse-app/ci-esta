@@ -1,10 +1,13 @@
 """Recognize strict Release Please version-and-changelog transitions."""
 
 import argparse
+import ast
+import io
 import json
 import re
 import subprocess
 import sys
+import tokenize
 import tomllib
 from dataclasses import dataclass
 
@@ -16,6 +19,8 @@ REGULAR_MODE = "100644"
 ABSENT_MODE = "000000"
 PYTHON_REQUIRED = frozenset({"pyproject.toml", "uv.lock", ".release-please-manifest.json"})
 PYTHON_ALLOWED = PYTHON_REQUIRED | frozenset({"CHANGELOG.md"})
+SIMPLE_ALLOWED = frozenset({".release-please-manifest.json", "CHANGELOG.md"})
+VALID_PROFILES = frozenset({"python", "python-module", "simple", "services"})
 
 
 @dataclass(frozen=True)
@@ -41,13 +46,33 @@ def _semver_key(version: object) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
 
 
-def _read_utf8_blob(blob_sha: str) -> str:
+def _read_utf8_bytes(blob_sha: str) -> bytes:
     if not SHA_RE.fullmatch(blob_sha):
         raise ValueError("Invalid blob SHA")
     raw = subprocess.check_output(["git", "cat-file", "blob", blob_sha], stderr=subprocess.DEVNULL)
     if b"\x00" in raw:
         raise ValueError("Binary blob is not allowed")
-    return raw.decode("utf-8")
+    raw.decode("utf-8")
+    return raw
+
+
+def _read_utf8_blob(blob_sha: str) -> str:
+    return _read_utf8_bytes(blob_sha).decode("utf-8")
+
+
+def _validate_changelog_entry(entry: DiffEntry, *, allow_add: bool = False) -> bool:
+    if entry.status == "M":
+        if entry.src_mode != REGULAR_MODE or entry.dst_mode != REGULAR_MODE:
+            return False
+        _read_utf8_blob(entry.src_sha)
+        _read_utf8_blob(entry.dst_sha)
+        return True
+    if allow_add and entry.status == "A":
+        if entry.src_mode != ABSENT_MODE or entry.dst_mode != REGULAR_MODE:
+            return False
+        _read_utf8_blob(entry.dst_sha)
+        return True
+    return False
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -154,22 +179,107 @@ def _verify_checkout(base: str, head: str, pr_head: str | None = None) -> bool:
     return True
 
 
-def _classify_python(changes: list[DiffEntry]) -> dict[str, object]:
+def _module_init_path(name: object) -> str:
+    return f"src/{normalized_name(name).replace('-', '_')}/__init__.py"
+
+
+def _binds_version_name(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == "__version__" and isinstance(node.ctx, (ast.Store, ast.Del))
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+        return node.name == "__version__"
+    if isinstance(node, ast.alias):
+        bound = node.asname if node.asname is not None else node.name.split(".", 1)[0]
+        return bound == "__version__"
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+        return node.name == "__version__"
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == "__version__"
+    return False
+
+
+def _top_level_version_literal(stmt: ast.stmt) -> tuple[ast.Name, ast.Constant] | None:
+    if isinstance(stmt, ast.Assign):
+        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+            return None
+        target = stmt.targets[0]
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign):
+        if not stmt.simple or not isinstance(stmt.target, ast.Name) or stmt.value is None:
+            return None
+        target = stmt.target
+        value = stmt.value
+    else:
+        return None
+    if target.id != "__version__" or not isinstance(value, ast.Constant) or type(value.value) is not str:
+        return None
+    return target, value
+
+
+def _module_init_bytes(raw: bytes, version: str) -> bytes:
+    # INVARIANT: python-module __init__.py must be plain UTF-8 Python with a single top-level
+    # __version__ plain string literal binding matching `version` and exact bytes everywhere else.
+    if b"\x00" in raw or raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("Unsupported binary or BOM Python module")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    except SyntaxError as exc:
+        raise ValueError("Invalid Python source encoding") from exc
+    if encoding != "utf-8":
+        raise ValueError("Python module must use UTF-8 encoding")
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError("Invalid Python syntax") from exc
+
+    bindings = [node for node in ast.walk(tree) if _binds_version_name(node)]
+    if len(bindings) != 1:
+        raise ValueError("Expected exactly one __version__ binding")
+
+    top_level_matches = [pair for stmt in tree.body if (pair := _top_level_version_literal(stmt)) is not None]
+    if len(top_level_matches) != 1:
+        raise ValueError("Expected a single top-level __version__ string literal assignment")
+    target, value = top_level_matches[0]
+    if target is not bindings[0] or value.value != version:
+        raise ValueError("Top-level __version__ binding does not match expected version")
+    if value.end_lineno is None or value.end_col_offset is None or value.lineno != value.end_lineno:
+        raise ValueError("Version literal must be a single-line string literal")
+
+    lines = raw.splitlines(keepends=True)
+    line_offset = sum(len(line) for line in lines[: value.lineno - 1])
+    start = line_offset + value.col_offset
+    end = line_offset + value.end_col_offset
+    literal_bytes = raw[start:end]
+    if literal_bytes not in (f'"{version}"'.encode("ascii"), f"'{version}'".encode("ascii")):
+        raise ValueError("Version literal must be a plain single- or double-quoted string")
+    return raw[:start] + b'"<project-version>"' + raw[end:]
+
+
+def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = False) -> dict[str, object]:
     if not changes:
         return {"version_only": False}
     by_path: dict[str, DiffEntry] = {}
+    extra_entries: list[DiffEntry] = []
     for entry in changes:
-        if entry.path not in PYTHON_ALLOWED or entry.status != "M":
+        if entry.status != "M" or entry.src_mode != REGULAR_MODE or entry.dst_mode != REGULAR_MODE:
             return {"version_only": False}
-        if entry.src_mode != REGULAR_MODE or entry.dst_mode != REGULAR_MODE:
+        if entry.path in PYTHON_ALLOWED:
+            by_path[entry.path] = entry
+        elif require_module_init:
+            extra_entries.append(entry)
+        else:
             return {"version_only": False}
-        by_path[entry.path] = entry
     if not PYTHON_REQUIRED.issubset(by_path):
         return {"version_only": False}
-    if "CHANGELOG.md" in by_path:
-        changelog = by_path["CHANGELOG.md"]
-        _read_utf8_blob(changelog.src_sha)
-        _read_utf8_blob(changelog.dst_sha)
+    module_init_entry: DiffEntry | None = None
+    if require_module_init:
+        # INVARIANT: python-module requires exactly one modified regular module __init__.py
+        # matching src/<normalized_root_name_with_underscores>/__init__.py.
+        if len(extra_entries) != 1:
+            return {"version_only": False}
+        module_init_entry = extra_entries[0]
+    if "CHANGELOG.md" in by_path and not _validate_changelog_entry(by_path["CHANGELOG.md"], allow_add=False):
+        return {"version_only": False}
     values = []
     for is_head in (False, True):
         files = {
@@ -185,17 +295,55 @@ def _classify_python(changes: list[DiffEntry]) -> dict[str, object]:
         if manifest.get(".") != version:
             return {"version_only": False}
         manifest["."] = "<project-version>"
+        module_init_normalized: bytes | None = None
+        if module_init_entry is not None:
+            if module_init_entry.path != _module_init_path(project.get("name")):
+                return {"version_only": False}
+            module_sha = module_init_entry.dst_sha if is_head else module_init_entry.src_sha
+            module_init_normalized = _module_init_bytes(_read_utf8_bytes(module_sha), version)
         values.append((
             semver,
             version,
             project_text(files["pyproject.toml"], version),
             lock_text(files["uv.lock"], project.get("name"), version),
             manifest,
+            module_init_normalized,
         ))
     old, new = values
     if new[0] <= old[0] or old[2:] != new[2:]:
         return {"version_only": False}
     return {"version_only": True, "version": new[1]}
+
+
+def _classify_simple(changes: list[DiffEntry]) -> dict[str, object]:
+    # INVARIANT: simple profile accepts only root .release-please-manifest.json (sole '.' key
+    # strictly increasing in canonical stable semver) and optional M/A regular UTF-8 CHANGELOG.md.
+    if not changes:
+        return {"version_only": False}
+    by_path: dict[str, DiffEntry] = {}
+    for entry in changes:
+        if entry.path not in SIMPLE_ALLOWED:
+            return {"version_only": False}
+        by_path[entry.path] = entry
+    manifest_entry = by_path.get(".release-please-manifest.json")
+    if (
+        manifest_entry is None
+        or manifest_entry.status != "M"
+        or manifest_entry.src_mode != REGULAR_MODE
+        or manifest_entry.dst_mode != REGULAR_MODE
+    ):
+        return {"version_only": False}
+    if "CHANGELOG.md" in by_path and not _validate_changelog_entry(by_path["CHANGELOG.md"], allow_add=True):
+        return {"version_only": False}
+    base_manifest = _load_strict_json_object(_read_utf8_blob(manifest_entry.src_sha))
+    head_manifest = _load_strict_json_object(_read_utf8_blob(manifest_entry.dst_sha))
+    if set(base_manifest) != {"."} or set(head_manifest) != {"."}:
+        return {"version_only": False}
+    base_key = _semver_key(base_manifest["."])
+    head_key = _semver_key(head_manifest["."])
+    if head_key <= base_key:
+        return {"version_only": False}
+    return {"version_only": True, "version": head_manifest["."]}
 
 
 def _classify_services(changes: list[DiffEntry]) -> dict[str, object]:
@@ -249,31 +397,25 @@ def _classify_services(changes: list[DiffEntry]) -> dict[str, object]:
             if head_text not in (head_manifest[key], f"{head_manifest[key]}\n"):
                 return {"version_only": False}
             seen_versions.add(key)
-        else:
-            if entry.status == "M":
-                if entry.src_mode != REGULAR_MODE or entry.dst_mode != REGULAR_MODE:
-                    return {"version_only": False}
-                _read_utf8_blob(entry.src_sha)
-                _read_utf8_blob(entry.dst_sha)
-            elif entry.status == "A":
-                if entry.src_mode != ABSENT_MODE or entry.dst_mode != REGULAR_MODE:
-                    return {"version_only": False}
-                _read_utf8_blob(entry.dst_sha)
-            else:
-                return {"version_only": False}
+        elif not _validate_changelog_entry(entry, allow_add=True):
+            return {"version_only": False}
     if seen_versions != bumped:
         return {"version_only": False}
     return {"version_only": True, "versions": {key: head_manifest[key] for key in sorted(bumped)}}
 
 
 def classify(base, head, *, profile="python", pr_head=None):
-    if profile not in {"python", "services"}:
+    if profile not in VALID_PROFILES:
         return {"version_only": False}
     if not _verify_checkout(base, head, pr_head=pr_head):
         return {"version_only": False}
     changes = _diff_raw(base, head)
     if profile == "python":
         return _classify_python(changes)
+    if profile == "python-module":
+        return _classify_python(changes, require_module_init=True)
+    if profile == "simple":
+        return _classify_simple(changes)
     return _classify_services(changes)
 
 
@@ -297,6 +439,8 @@ if __name__ == "__main__":
         KeyError,
         TypeError,
         AttributeError,
+        SyntaxError,
+        RecursionError,
         UnicodeDecodeError,
         OSError,
         subprocess.CalledProcessError,
