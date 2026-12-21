@@ -74,6 +74,7 @@ function validateInputsAndContext({ context, gateJob, planJob, baseBranch, relea
   if (gateError) return { error: gateError };
   const planError = validateJobName(planJob, 'plan-job');
   if (planError) return { error: planError };
+  if (gateJob.trim() === planJob.trim()) return { error: 'gate-job and plan-job must be distinct' };
 
   const normalizedMaxAge = maxAgeHours === undefined || maxAgeHours === '' ? MAX_BOUNDED_AGE_HOURS : maxAgeHours;
   const freshness = parseMaxAgeHours(normalizedMaxAge);
@@ -223,8 +224,7 @@ function latestConclusiveRun(runs) {
 }
 
 function checkJobFreshness(run, requiredJobs, maxAgeHours, nowMs) {
-  const runTime = run.updated_at || run.created_at;
-  const times = requiredJobs.map((job) => parseIsoTimestampMs(job.completed_at ?? runTime));
+  const times = requiredJobs.map((job) => parseIsoTimestampMs(job.completed_at));
   if (times.some((ms) => ms === null)) {
     return `run ${run.id} lacks verifiable completion timestamps`;
   }
@@ -254,6 +254,10 @@ function verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker }) {
   if (planJobs.length !== 1 || planJobs[0].status !== 'completed' || planJobs[0].conclusion !== 'success') {
     return { ok: false, contradicted: false, reason: `lacks unique passing '${planJob}' job` };
   }
+  // Suffix matches are safe only when the same reusable workflow owns both jobs.
+  if (planJobs[0].name.slice(0, -planJob.length) !== gateJobs[0].name.slice(0, -gateJob.length)) {
+    return { ok: false, contradicted: true, reason: 'planner and gate have different workflow prefixes' };
+  }
   // ENFORCEMENT (I5): Merged-PR proof binds the passing planner job to the exact PR number and head SHA.
   if (ownerMarker !== null) {
     const steps = planJobs[0].steps;
@@ -267,7 +271,7 @@ function verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker }) {
   return { ok: true, contradicted: false, jobs: [planJobs[0], gateJobs[0]] };
 }
 
-function isSameRepoRun(run, repository) {
+function couldBelongToRepo(run, repository) {
   return !run?.head_repository?.full_name || run.head_repository.full_name === repository;
 }
 
@@ -279,7 +283,7 @@ async function findCurrentHeadContradiction(search, context, workflowId, prHeadS
       run.id !== context.runId &&
       run.workflow_id === workflowId &&
       run.head_sha === prHeadSha &&
-      isSameRepoRun(run, repository) &&
+      couldBelongToRepo(run, repository) &&
       run.status === 'completed' &&
       run.conclusion !== 'success' &&
       !IGNORED_CONCLUSIONS.has(run.conclusion),
@@ -303,7 +307,7 @@ async function verifyDirectBaseRun(
       run.workflow_id === workflowId &&
       run.head_sha === baseSha &&
       run.head_branch === expectedBaseBranch &&
-      isSameRepoRun(run, repository) &&
+      couldBelongToRepo(run, repository) &&
       DIRECT_BASE_EVENTS.has(run.event),
   );
   const { runs: conclusiveDirect, error: timestampError } = sortedConclusiveRuns(defaultBranchRuns);
@@ -314,6 +318,9 @@ async function verifyDirectBaseRun(
   // default-branch run on baseSha is a hard stop and never falls through to an older PR; a
   // newer run that skipped plan/gate jobs cannot mask an older direct failure on baseSha.
   for (const candidate of conclusiveDirect) {
+    if (!candidate.head_repository?.full_name) {
+      return { decided: true, proven: false, proofRunId: '', reason: 'unverified default-branch run owner' };
+    }
     if (candidate.conclusion !== 'success') {
       return {
         decided: true,
@@ -338,7 +345,7 @@ async function verifyDirectBaseRun(
         decided: true,
         proven: false,
         proofRunId: '',
-        reason: `direct default-branch run ${candidate.id} on ${shortSha(baseSha)} had a failing required job`,
+        reason: `direct default-branch run ${candidate.id} on ${shortSha(baseSha)} had conflicting planner or gate evidence`,
       };
     }
     if (!jobCheck.ok) {
@@ -434,7 +441,7 @@ async function verifyMergedSourcePr({
       run.workflow_id === workflowId &&
       run.head_sha === sourceHeadSha &&
       run.head_branch === sourceHeadRef &&
-      isSameRepoRun(run, repository),
+      couldBelongToRepo(run, repository),
   );
   const { run: latestSource, error: timestampError } = latestConclusiveRun(branchRuns);
   if (timestampError) return failClosed(core, timestampError);
@@ -445,6 +452,9 @@ async function verifyMergedSourcePr({
         ? `source PR #${sourcePr.number} latest run ${latestSource.id} concluded ${latestSource.conclusion}`
         : `source PR #${sourcePr.number} head ${shortSha(sourceHeadSha)} has no passing run of this workflow`,
     );
+  }
+  if (!latestSource.head_repository?.full_name) {
+    return failClosed(core, 'unverified source run owner');
   }
   if (latestSource.run_attempt !== 1) {
     return failClosed(

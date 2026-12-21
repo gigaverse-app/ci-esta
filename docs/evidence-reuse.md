@@ -233,9 +233,33 @@ when anything is uncertain.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # or 'services'
+    profile: python # see Profiles below
     branch: release-please--branches--main
+    # Optional newline-separated overrides (trimmed, case-insensitive).
+    # test:* is always enforced even when these are omitted.
+    override-labels: |
+      run-coverage
+    override-label-prefixes: |
+      risk:
 ```
+
+### Inputs and outputs
+
+- **`profile`** (required): `python`, `python-module`, `simple` or `services`.
+- **`branch`** (required): exact expected Release Please PR head ref.
+- **`override-labels`** (optional, default `''`): newline-separated exact PR
+  label names that force normal CI (`release-only: 'false'`). Blank lines are
+  ignored; entries are trimmed and matched case-insensitively.
+- **`override-label-prefixes`** (optional, default `''`): newline-separated PR
+  label prefixes that force normal CI (`release-only: 'false'`). Blank lines are
+  ignored; entries are trimmed and matched case-insensitively. `test:` is always
+  enforced and cannot be disabled.
+- **`outputs.release-only`**: `'true'` only when every verification check passes;
+  otherwise `'false'`.
+- **`outputs.version`**: the verified canonical SemVer (`X.Y.Z`) reported by the
+  shared classifier when a single version is verified and `release-only` is `'true'`;
+  empty string (`''`) when `release-only` is `'false'` or `profile` is
+  `'services'`.
 
 ### Profiles
 
@@ -247,6 +271,13 @@ when anything is uncertain.
   editable/virtual root package in `uv.lock`, and `"."` in the manifest. Every
   other byte of `pyproject.toml` and `uv.lock` (including dependencies, comments,
   and formatting) must remain identical.
+- **`python-module`** requires the same changes as `python` plus a matching
+  top-level `__version__` string literal update in `src/<package>/__init__.py`.
+  The package directory uses the normalized project name with underscores.
+  Any other source edit forces normal CI.
+- **`simple`** requires a stable version increase in the sole root manifest
+  entry (`.`). Only the optional creation or update of a regular UTF-8
+  `CHANGELOG.md` may accompany it.
 - **`services`** validates a root `.release-please-manifest.json` whose keys are
   exclusively `.releases/<service>` entries with an unchanged service set (no
   services added or removed) and non-decreasing canonical SemVer values with at
@@ -267,13 +298,17 @@ when anything is uncertain.
 - Same-repository open PR (`head.repo` and `base.repo` match the repository)
   targeting the live default branch from the exact configured `branch` head ref.
 - No `test:*` override label (such as `test:full`, `test:affected-deep`, or
-  `test:deep`) on either the triggering event payload or the live pull request.
+  `test:deep`) and no label matching configured `override-labels` or
+  `override-label-prefixes` on the triggering PR payload, the event `label`
+  object, or the live pull request returned by `pulls.get` (catching labels
+  added after trigger with no extra API calls).
 - Exact live SHA agreement across `pulls.get`, `repos.getBranch`,
   and local Git: `HEAD` equals the live `merge_commit_sha`, its exact parents
   are `[base.sha, head.sha]`, `base.sha` matches the live default-branch tip,
   and tracked working-tree status is clean. Shallow `fetch-depth: 1` checkouts,
   direct head checkouts, dirty tracked files (such as a tracked `.test-impact/`
-  cache), stale runs, conflicts, and GitHub API errors all return `'false'`.
+  cache), stale runs, conflicts, and GitHub API errors all return `'false'` and
+  an empty `version`.
 
 **Trust boundary for callers.** `release-only: 'true'` proves only that the PR
 merge tree is a fresh, strictly bounded release-metadata transition on the
@@ -281,7 +316,84 @@ expected Release Please branch. It does **not** prove base-branch CI freshness,
 issue or verify completion receipts, or replace packaging, distribution, or
 publication checks. Callers remain responsible for base-branch evidence or
 freshness policies, mandatory package/release checks, and gating on any
-workflow-specific override inputs or non-`test:*` labels.
+non-label workflow override inputs.
+
+### Guarding caller workflows
+
+Two common wiring mistakes silently break early release classification or normal
+pull-request execution:
+
+1. **Missing `release-scope` prerequisites:** omitting `pull-requests: read` or
+   `contents: read` (including via a job-level `permissions:` override), leaving
+   `actions/checkout` at its default `fetch-depth: 1`, or checking out the PR
+   head ref directly causes `actions/release-scope` to fail closed to
+   `release-only: 'false'` on every run.
+2. **Implicit `success()` behind a skipped classifier:** placing a conditional
+   classifier job ahead of a skip-tolerant planner (`!cancelled()`) breaks any
+   downstream job whose `if:` omits a status check function (`!cancelled()`,
+   `always()`, `failure()`, `success()`), because GitHub Actions implicitly
+   prepends `success()` across **all transitive ancestors** and skips the job
+   whenever the classifier was skipped on ordinary PRs.
+
+Pin both invariants across `.github/workflows` in your CI policy tests using
+`assert_release_scope_wiring` and
+`assert_no_implicit_success_on_skipped_ancestors` from
+`ci_esta.testing.workflow_policy` (also checked automatically by
+`ci-esta check-workflow`).
+
+To waive skipped planners or test jobs at the aggregate gate without duplicating
+shell checks, wire `release-job`, `release-only`, and `release-waive` directly
+into [`actions/validation-gate`](selected-gates.md#release-only-waiver) and read
+its `release-only` output in any downstream status publisher.
+
+## Publishing reusable pytest gate status
+
+`gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1` owns the producer
+side of the commit-status contract consumed by
+`resolve-pytest-evidence` (`success-status-context`). Run it at the end of a
+merge-gate job with `if: ${{ always() }}` and `statuses: write` permission. Give the validation-gate step the ID `gate`. A release waiver must skip both planning and tests.
+
+```yaml
+- name: Publish pytest evidence status
+  if: ${{ always() }}
+  continue-on-error: true
+  uses: gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1
+  with:
+    plan-result: ${{ needs.plan.result }}
+    test-result: ${{ needs.test.result }}
+    gate-status: ${{ job.status }}
+    shard-count: ${{ needs.plan.outputs.shard-count }}
+    release-only: ${{ steps.gate.outputs.release-only }}
+    context: ci-observability/python-tests
+```
+
+### Shared producer and consumer contract
+
+- **Trusted commit identity only:** `publish-pytest-evidence` accepts no `sha`,
+  `base-sha`, or `target-url` inputs. It derives the target commit SHA
+  (`pull_request.head.sha` on `pull_request`, `context.sha` otherwise), PR base
+  SHA (`pull_request.base.sha`), repository, and run URL exclusively from
+  GitHub's `context`.
+- **Reusable status (`reusable: 'true'`):** Emits
+  `Default gate passed; base=<40-hex-base-sha>` only on first-attempt,
+  same-repository `pull_request` runs where `gate-status == 'success'`,
+  `plan-result == 'success'`, and either `test-result == 'success'` or
+  (`shard-count == '0'` and `test-result == 'skipped'`).
+  `resolve-incremental-pr-base` parses this status through the same module and
+  requires matching context, `state: 'success'`, exact first-attempt run URL,
+  and the current PR base SHA.
+- **Truthful non-reusable skips (`reusable: 'false'`):** Verified release-only
+  skips (`release-only: 'true'`, `plan-result: 'skipped'`,
+  `test-result: 'skipped'`, `gate-status: 'success'`) publish `state: 'success'`
+  with `Release-only metadata change; Python tests skipped`, so branch
+  protection passes while later commits on the release branch never treat
+  skipped validation as tested pytest proof. Reruns (`GITHUB_RUN_ATTEMPT != 1`),
+  fork PRs, and non-PR events also publish non-reusable descriptions.
+- **Fail closed and retry transient errors:** Any failed, cancelled, empty, or
+  unknown `gate-status`, `plan-result`, or `test-result` (or missing PR base
+  SHA) publishes `state: 'failure'` and `reusable: 'false'`. Transient GitHub
+  API errors (403 rate limits, 429, 5xx, network errors) retry up to 3 attempts
+  with linear backoff; permanent 400/401/404/422 errors fail immediately.
 
 ## Early release-base validation proof
 
@@ -330,4 +442,3 @@ Every ambiguity, stale base, tree divergence, missing ownership marker, fork,
 rerun, expired run, or GitHub API error fails closed (`proven: 'false'`, empty
 `proof-run-id`) so callers execute normal validation. Callers still own version
 and lockfile consistency checks, required gate enforcement, and publication checks.
-

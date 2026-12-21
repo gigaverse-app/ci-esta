@@ -48,7 +48,7 @@ runs:
   using: composite
   steps:
     - id: verify
-      uses: actions/github-script@v9
+      uses: actions/github-script@v9.0.0
       env:
         VERIFY_GATE_JOB: ${{ inputs.gate-job }}
         VERIFY_PLAN_JOB: ${{ inputs.plan-job }}

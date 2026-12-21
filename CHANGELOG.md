@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.47.0](https://github.com/gigaverse-app/ci-esta/compare/v1.46.0...v1.47.0) (2026-12-21)
+
+
+### Features
+
+* **observability:** add historical runner sizing and opportunity ranking ([#367](https://github.com/gigaverse-app/ci-esta/issues/367)) ([cb83618](https://github.com/gigaverse-app/ci-esta/commit/cb836186769a108b49075693e61751f82876dce2))
+* **observability:** add provider-neutral per-phase CPU, overlap and bottleneck diagnostics ([#368](https://github.com/gigaverse-app/ci-esta/issues/368)) ([e7cb862](https://github.com/gigaverse-app/ci-esta/commit/e7cb8626e5b679e6cb7edbe72ab03527e420eea3))
+* **observability:** add scoped workload evidence producers and interpreter ([#371](https://github.com/gigaverse-app/ci-esta/issues/371)) ([d201251](https://github.com/gigaverse-app/ci-esta/commit/d201251dff85b255d64a97c0661a047b2bfcf0f0))
+
+
+### Bug fixes
+
+* **ci:** eliminate cold-typecheck-scope smoke timing race ([#373](https://github.com/gigaverse-app/ci-esta/issues/373)) ([6b0a4c8](https://github.com/gigaverse-app/ci-esta/commit/6b0a4c8bb82e95f9f68d9f2113ab930e9357f7eb))
+
 ## [1.46.0](https://github.com/gigaverse-app/ci-esta/compare/v1.45.0...v1.46.0) (2026-12-21)
 
 

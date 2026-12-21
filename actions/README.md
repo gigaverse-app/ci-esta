@@ -48,7 +48,7 @@ Each piece is matched to the shape of the shared work:
 | `pytest-failure-canary` | composite action | bounded whole-file retries from prior JUnit failures |
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
-| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python` or `services`) |
+| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `simple` or `services`) |
 | [`verify-release-base`](../docs/evidence-reuse.md#early-release-base-validation-proof) | composite action | early fail-closed base validation proof for Release Please PRs (`HEAD^1` direct run or unique identical-tree merged PR) |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
@@ -397,17 +397,27 @@ no heavyweight installs or extra jobs.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # 'python' or 'services'
+    profile: python # or python-module, simple, services
     branch: release-please--branches--main
+    # Optional newline-separated extra override labels/prefixes (trimmed, case-insensitive).
+    # test:* labels always override regardless of these inputs.
+    override-labels: |
+      run-coverage
+    override-label-prefixes: |
+      risk:
 ```
 
 `steps.release.outputs.release-only` is `'true'` only for first-attempt,
 same-repository, open `pull_request` runs targeting the live default branch
-from `branch`, with no `test:*` override labels, exact live `base`/`merge`/`head`
+from `branch`, with no `test:*` or configured override labels (checked across
+the PR payload, event label, and live PR state), exact live `base`/`merge`/`head`
 SHA agreement against the live default-branch tip and local 2-parent merge
 checkout, and a strict release-metadata diff (`actions/resolve-lane-evidence/release_version.py`).
+`steps.release.outputs.version` emits the verified canonical SemVer string from
+the shared classifier for single-version profiles when `release-only` is `'true'`, and
+an empty string for `'false'` or `profile: services`.
 Callers still own base-branch CI proof, freshness checks, packaging/publication
-validation, and any workflow-specific override inputs or non-`test:*` labels.
+validation, and any non-label workflow override inputs.
 See [Early Release Please scope classification](../docs/evidence-reuse.md#early-release-please-scope-classification).
 
 ## `verify-release-base`
@@ -439,3 +449,26 @@ Emits `proven`, `proof-run-id`, and `reason`. Every uncertainty, contradiction,
 divergence, missing marker, fork, rerun, or API error fails closed to
 `proven: 'false'` so callers run normal CI.
 See [Early release-base validation proof](../docs/evidence-reuse.md#early-release-base-validation-proof).
+
+## `validation-gate`
+
+Aggregate prerequisite gate that fails closed on missing, failed, cancelled, or
+unexpectedly skipped jobs. Supports plain required-all mode, `lane-jobs` mode,
+or an explicit `required` boolean map, plus an optional native release waiver:
+
+```yaml
+- id: gate
+  uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+  with:
+    needs: ${{ toJSON(needs) }}
+    release-job: release-scope
+    release-only: ${{ needs.release-scope.outputs.release-only }}
+    release-waive: '["plan","test"]'
+```
+
+The waiver activates only when `release-job` is a direct need with result
+`success` and exact `release-only: 'true'`, waives only listed `skipped` jobs
+(never failed, cancelled, missing, classifier, or unlisted jobs), appends a
+truthful step summary, and sets `outputs.release-only` to `'true'` only when a
+passing gate actually waived at least one required skipped job. See
+[Release-only waiver](../docs/selected-gates.md#release-only-waiver).

@@ -534,6 +534,7 @@ def test_shallow_checkout_depth_contract(tmp_path: Path, depth: str, mode: str, 
                 shas["base_sha"]: [
                     {
                         "id": 5200,
+                        "head_repository": {"full_name": FULL_REPO},
                         "workflow_id": WORKFLOW_ID,
                         "head_sha": shas["base_sha"],
                         "head_branch": "main",
@@ -592,6 +593,10 @@ def test_shallow_checkout_depth_contract(tmp_path: Path, depth: str, mode: str, 
         "source-run-rerun",
         "source-run-failed",
         "source-run-fork-head-repo",
+        "source-run-unknown-owner",
+        "source-run-same-job",
+        "source-run-nested-gate",
+        "source-run-missing-time",
         "source-run-other-pr-association",
         "source-run-before-parent",
         "source-run-expired",
@@ -806,6 +811,14 @@ def test_fails_closed_on_every_unsafe_or_uncertain_condition(tmp_path: Path, sce
         source_run["run_attempt"] = 2
     elif scenario == "source-run-failed":
         source_run["conclusion"] = "failure"
+    elif scenario == "source-run-unknown-owner":
+        source_run.pop("head_repository")
+    elif scenario == "source-run-same-job":
+        gate_job = plan_job
+    elif scenario == "source-run-nested-gate":
+        api_state["jobsByRun"]["7701"][1]["name"] = "Other / " + gate_job
+    elif scenario == "source-run-missing-time":
+        api_state["jobsByRun"]["7701"][1].pop("completed_at")
     elif scenario == "source-run-fork-head-repo":
         source_run["head_repository"] = {"full_name": "fork-org/example-repo"}
     elif scenario == "source-run-other-pr-association":

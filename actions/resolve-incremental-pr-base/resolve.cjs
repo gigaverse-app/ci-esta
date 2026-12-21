@@ -6,6 +6,7 @@ const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const MAX_MASKED_RECEIPT_CHARS = 16;
 
 const {evidenceSearch, matchesJobPattern, relevantRunIds, newestFirst} = require('./search.cjs');
+const {parseReusablePytestStatus} = require('../publish-pytest-evidence/status.cjs');
 const RECEIPT_PREFIX = 'Validated inputs ';
 
 function receiptMatches(name, receipt) {
@@ -320,10 +321,15 @@ async function resolveIncrementalPrBase({
           const statuses = await search.statuses(run.head_sha);
           const gate = statuses.find((status) => status.context === pytestEvidence.successStatusContext);
           const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${run.id}`;
-          // Bind the gate to this attempt, not another workflow on the same SHA.
+          // Bind the gate to this attempt, not another workflow on the same SHA, and require
+          // the current PR base SHA so a zero-test pass from another base cannot skip diffs.
           // Every attempt of a run shares its URL, so only a first attempt proves.
-          if (run.run_attempt === 1 && gate?.state === "success" && gate.target_url === runUrl &&
-              /^Default gate passed; base=[0-9a-f]{40}$/.test(gate.description)) {
+          const parsed = parseReusablePytestStatus(gate, {
+            contextName: pytestEvidence.successStatusContext,
+            runUrl,
+            expectedBaseSha: fallbackBaseSha,
+          });
+          if (run.run_attempt === 1 && parsed.reusable) {
             const proof = { baseSha: run.head_sha, reused: true };
             evidenceByRunId.set(run.id, proof);
             return proof;
