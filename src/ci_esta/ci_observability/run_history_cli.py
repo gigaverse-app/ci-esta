@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     level = parser.add_argument_group("how much about each run").add_mutually_exclusive_group()
     level.add_argument("--no-jobs", action="store_true", help="Only list the runs")
     level.add_argument("--steps", action="store_const", dest="detail", const=JobDetail.STEPS, default=JobDetail.JOBS,
-                       help="Add every step, for about one GraphQL point per 100 jobs")
+                       help="Add every step, for about one GraphQL point per 50 jobs that ran")
     level.add_argument("--runners", action="store_const", dest="detail", const=JobDetail.RUNNERS,
                        help="Add steps, runner names and labels, queue time (created_at) and each job's run_attempt. "
                        "Only REST has these: at least one request per run, stated before it starts")

@@ -66,9 +66,11 @@ human keeps merging, required-check settings, runner groups and secrets.
   BEFORE/AFTER comparison leaves out, or leave it failing and report it. Never fold such a fix silently into the
   measured change.
 - **Waiting for runs.** For a pull request, use `gh pr checks NUMBER --repo "$REPO" --watch --interval 30`: it reads
-  every check through GraphQL, whose allowance is separate from REST. `gh run watch RUN_ID --repo "$REPO" --interval 30
-  --exit-status` spends REST requests, 5,000 an hour, shared by every session signed in as the same user. If `gh`
-  reports a rate limit, read `x-ratelimit-remaining` and `x-ratelimit-reset` from a real response, `gh api -i user`,
+  every check through GraphQL, whose allowance is separate from REST. For any other run, poll it with one request
+  every 30 seconds:
+  `until [ "$(gh api "repos/$REPO/actions/runs/RUN_ID" --jq .status)" = completed ]; do sleep 30; done`, then read
+  `.conclusion` the same way. `gh run watch` spends several REST requests on every refresh, from the 5,000 an hour
+  shared by every session signed in as the same user. If `gh` reports a rate limit, read `x-ratelimit-remaining` and `x-ratelimit-reset` from a real response, `gh api -i user`,
   and wait until then instead of retrying. Do not trust `gh api rate_limit`: it can show a different counter from the
   one that refuses calls. GraphQL has its own headers: `gh api graphql -i -f query='{viewer{login}}'`. Its answers can
   alternate between two counters; go by the lower.
