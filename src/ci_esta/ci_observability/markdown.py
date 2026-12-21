@@ -18,17 +18,48 @@ if TYPE_CHECKING:
 LONGEST_BACKTICK_RUN = re.compile(r"`+")
 
 
+def _is_code_span(value: str) -> bool:
+    """True when `value` is a single backtick-fenced code span such as `code(...)` returns."""
+    if not value.startswith("`") or not value.endswith("`"):
+        return False
+    fence_len = len(value) - len(value.lstrip("`"))
+    if fence_len != len(value) - len(value.rstrip("`")) or len(value) < 2 * fence_len:
+        return False
+    inner = value[fence_len:-fence_len]
+    return all(len(run) != fence_len for run in LONGEST_BACKTICK_RUN.findall(inner))
+
+
+def _summary_text(value: str) -> str:
+    """Single-line HTML-escaped text safe inside <summary> without ending the HTML block."""
+    return escape(value.replace("\r", " ").replace("\n", " "))
+
+
 def cell(value: str) -> str:
-    """Text inside a table cell: a pipe or a line break would start a new cell or row."""
-    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    """Text inside a GFM table cell: preserve code spans, block cell splits and raw HTML tags."""
+    single_line = value.replace("\r", " ").replace("\n", " ")
+    if _is_code_span(single_line):
+        # cmark-gfm unescapes `\|` inside table-cell code spans, while `\\` stays literal.
+        return single_line.replace("|", "\\|")
+    return (
+        single_line.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
 
 def inline(value: str) -> str:
     """Plain text with every Markdown and HTML metacharacter taken literally."""
     escaped = value.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
-    for character in ("`", "*", "_", "[", "]", "<", ">"):
+    for character in ("`", "*", "_", "~", "[", "]", "<", ">"):
         escaped = escaped.replace(character, f"\\{character}")
     return escaped
+
+
+def plain_cell(value: str) -> str:
+    """Literal text in tables where Markdown formatting is never intended."""
+    return inline(escape(value, quote=False)).replace("|", r"\|")
 
 
 def code(value: str) -> str:
@@ -54,8 +85,7 @@ def code_list(values: list[str], limit: int) -> str:
 
 def html_code(value: str) -> str:
     """Inline code inside an HTML block such as <summary>, where GitHub renders no Markdown."""
-    escaped = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return f"<code>{escaped}</code>"
+    return f"<code>{_summary_text(value)}</code>"
 
 
 def report_section(title: str, facts: list[str], body: list[str], *, note: str = "",
@@ -66,14 +96,14 @@ def report_section(title: str, facts: list[str], body: list[str], *, note: str =
     HTML line breaks and emphasis preserve the approved hierarchy in real comments.
     Facts are escaped plain text; only the diagnostic body accepts Markdown.
     """
-    summary = [f"<summary><strong>{escape(title)}</strong><br>"]
+    summary = [f"<summary><strong>{_summary_text(title)}</strong><br>"]
     if metrics is not None:
         # Inline HTML survives GitHub's sanitizer and wraps naturally on narrow
         # screens. Keep labels on the values' baseline; subscript lowers them.
         summary.append("&emsp;" + " · ".join(
-            f"<strong>{escape(item.value)}</strong> {escape(item.label)}" for item in metrics))
+            f"<strong>{_summary_text(item.value)}</strong> {_summary_text(item.label)}" for item in metrics))
     else:
-        summary += ["<br>\n".join(f"&emsp;<strong>{escape(fact)}</strong>" for fact in facts)]
+        summary += ["<br>\n".join(f"&emsp;<strong>{_summary_text(fact)}</strong>" for fact in facts)]
     if note:
-        summary.append(f"<br>\n&emsp;<sub>{escape(note)}</sub>")
+        summary.append(f"<br>\n&emsp;<sub>{_summary_text(note)}</sub>")
     return "\n".join(["<details>", *summary, "</summary>", "", *body, "", "</details>", ""])

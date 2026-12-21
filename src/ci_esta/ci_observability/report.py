@@ -654,10 +654,10 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
                     "The runner badge includes all attempts; CI gates passed describes the latest attempt.", ""]
     sharding = render_sharding(report)
     from ci_esta.ci_observability import allocation
-    sections += allocation.section(report.billing_jobs)
+    runner_sizing = allocation.section(report.billing_jobs, report=report)
     for data in read_evidence(report):
         sections += data.section(report.billing_jobs)
-    sections += [render_avoided_work(report), *([sharding] if sharding else []),
+    sections += [render_avoided_work(report), *([sharding] if sharding else []), *runner_sizing,
                  markdown.report_section("CI time and cost", [],
                                          ["Configured CI gates only. Reviews, draft status, conflicts and deployment decisions are not assessed.", "",
                                           ("Runner time is elapsed usage. Estimates follow each provider’s billing rules."
@@ -672,10 +672,12 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 
 def _footer(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> list[str]:
     run = report.provenance.run_id
+    # Keep the JSON lossless while preventing gate names from closing the hidden comment.
+    snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
     return [
         "<sub>Savings across selection, reuse, and caching are not additive.</sub><br>",
         f"<sub>{brand.mark()} [{brand.CI_ESTA}]({brand.CI_ESTA_URL}) · {brand.TAGLINE}</sub><br>",
-        f"{SNAPSHOT_MARKER_PREFIX}{sticky_snapshot(report).model_dump_json()} -->",
+        f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->",
         marker,
         f"<sub>[Reading this report]({brand.CI_ESTA_DOCS_URL}) "
         f"· [run {run}](https://github.com/{report.provenance.repository}/actions/runs/{run}) "
