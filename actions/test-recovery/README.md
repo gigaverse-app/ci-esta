@@ -81,7 +81,7 @@ python3 "$RECOVERY_CLI" --check /abs/path/state.json \
   [--target "$CI_ESTA_TEST_TARGET"]
 ```
 
-Skip Playwright for an empty list and verify the previous state directly. A previously failing case that skips on retry remains unfinished.
+Skip Playwright for an empty list and verify the previous state directly. A previously failing case that skips or is interrupted on retry stays failed until it passes.
 
 Exits `0` only when the state file is valid, matches any provided revision and
 target, completed cleanly (`runStatus === "passed"`), contains at least one

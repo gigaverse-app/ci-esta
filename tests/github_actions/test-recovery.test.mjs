@@ -954,3 +954,47 @@ test("a skipped retry cannot turn a previous failure into a pass", (t) => {
   assert.deepEqual(reporter.onEnd({status:"passed"}), {status:"failed"});
   assert.equal(readStateFile(stateFile).complete, false);
 });
+
+// Each attempt lists the case's Playwright result statuses; null means the runner died mid-test.
+for (const [label, attempts, expected] of [
+  ["failure then skip on the automatic retry", [["failed", "skipped"]], "failed"],
+  ["skip, then skip", [["failed", "failed"], ["skipped"], ["skipped"]], "failed"],
+  ["fail then skip within the rerun", [["failed", "failed"], ["failed", "skipped"]], "failed"],
+  ["killed rerun, then skip", [["timedOut", "timedOut"], null, ["skipped"]], "timedOut"],
+  ["interrupted automatic retry, then skip", [["failed", "interrupted"], ["skipped"]], "failed"],
+  ["control: a later pass clears it", [["failed", "failed"], ["skipped"], ["passed"]], "passed"],
+  ["control: a case that never failed may skip", [["interrupted"], ["skipped"]], "skipped"],
+]) {
+  test(`a recorded failure survives until it passes: ${label}`, (t) => {
+    const dir = makeTempDir(t);
+    let previousStateFile;
+    for (const [index, statuses] of attempts.entries()) {
+      const stateFile = path.join(dir, `state-${index}.json`);
+      const reporter = new TestRecoveryReporter({ stateFile, previousStateFile, revision: REVISION_A, target: TARGET_DEV });
+      const entry = {
+        titlePath: () => ["", "main", "a.spec.ts", "case"],
+        location: { file: path.join(dir, "a.spec.ts") },
+        expectedStatus: statuses?.at(-1) === "skipped" ? "skipped" : "passed",
+        results: [],
+        // Mirrors Playwright 1.63 computeTestCaseOutcome for these sequences.
+        outcome() {
+          const seen = this.results.map((item) => item.status).filter((status) => status !== "interrupted");
+          const failed = seen.some((status) => status === "failed" || status === "timedOut");
+          if (!failed) return seen.includes("passed") ? "expected" : "skipped";
+          return seen.some((status) => status === "passed" || status === "skipped") ? "flaky" : "unexpected";
+        },
+      };
+      reporter.onBegin({ rootDir: dir }, { allTests: () => [entry] });
+      reporter.onTestBegin(entry);
+      for (const [retry, status] of (statuses ?? []).entries()) {
+        entry.results.push({ status, retry, duration: 1 });
+        reporter.onTestEnd(entry, entry.results.at(-1));
+      }
+      if (statuses) reporter.onEnd({ status: "passed" });
+      previousStateFile = stateFile;
+    }
+    const state = readStateFile(previousStateFile);
+    assert.equal(state.cases[0].outcome, expected);
+    assert.equal(state.complete, ["passed", "skipped"].includes(expected));
+  });
+}

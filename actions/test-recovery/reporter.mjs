@@ -127,11 +127,9 @@ export default class TestRecoveryReporter {
     this._startedAt = new Date().toISOString();
     this._cases = new Map();
     this._fatalError = null;
-    this._priorFailures = new Set();
 
     if (!this._config.listMode && this._config.previousState) {
       for (const item of this._config.previousState.cases) {
-        if (FAILED_OUTCOMES.has(item.outcome)) this._priorFailures.add(item.id);
         this._cases.set(item.id, { ...item, titlePath: [...item.titlePath], source: "previous" });
       }
     }
@@ -202,9 +200,8 @@ export default class TestRecoveryReporter {
     try {
       const identity = extractCaseIdentity(test, this._rootDir);
       const existing = this._cases.get(identity.id);
-      // Only mark unfinished when a previously passed case is explicitly re-executed
-      // so an abrupt crash mid-rerun cannot masquerade as a fresh pass.
-      if (!existing || existing.source === "previous") {
+      // Clear a previous pass before execution, but preserve failures across a hard stop.
+      if (!existing || (existing.source === "previous" && !FAILED_OUTCOMES.has(existing.outcome))) {
         this._cases.set(identity.id, {
           ...identity,
           outcome: "unfinished",
@@ -224,9 +221,11 @@ export default class TestRecoveryReporter {
     try {
       const identity = extractCaseIdentity(test, this._rootDir);
       const classified = classifyPlaywrightOutcome(test, result);
-      // A new skip is no evidence that the previously failing assertion now passes.
-      if (classified.outcome === "skipped" && this._priorFailures.has(identity.id)) {
-        classified.outcome = "unfinished";
+      // Playwright can call fail-then-skip flaky. A skipped or interrupted attempt
+      // cannot clear a failure, even across multiple recovery runs.
+      const prior = this._cases.get(identity.id)?.outcome;
+      if (FAILED_OUTCOMES.has(prior) && ["skipped", "interrupted"].includes(result.status)) {
+        classified.outcome = prior;
       }
       this._cases.set(identity.id, {
         ...identity,
