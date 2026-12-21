@@ -394,3 +394,51 @@ merge-gate job with `if: ${{ always() }}` and `statuses: write` permission. Give
   SHA) publishes `state: 'failure'` and `reusable: 'false'`. Transient GitHub
   API errors (403 rate limits, 429, 5xx, network errors) retry up to 3 attempts
   with linear backoff; permanent 400/401/404/422 errors fail immediately.
+
+## Early release-base validation proof
+
+`gigaverse-app/ci-esta/actions/verify-release-base@v1` pairs with `release-scope`
+when a workflow skips heavy setup and per-lane receipt planning on strict
+release-only pull requests. It reuses `resolve-incremental-pr-base/search.cjs`
+(`EvidenceSearch`), `resolve-lane-evidence/merged.cjs` (`mergedPullRequest`), and
+`resolve-lane-evidence/decisions.cjs` (`parseMaxAgeHours`) to prove that the exact
+tested merge base (`HEAD^1`) already passed the same workflow's `plan-job` and
+`gate-job` without fabricating completion receipts.
+
+```yaml
+# Requires actions: read, contents: read, and pull-requests: read.
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 3 # inspect merge, both parents, and base^1
+- uses: gigaverse-app/ci-esta/actions/verify-release-base@v1
+  id: base-proof
+  with:
+    gate-job: Validation gate
+    plan-job: Plan validation
+    release-branch: release-please--branches--main
+```
+
+`proven` is `'true'` (with numeric `proof-run-id` and single-line `reason`) only
+when all of the following hold:
+
+- First-attempt, same-repository `pull_request` merge checkout whose local `HEAD`
+  equals the tested merge SHA with exact parents `[base.sha, head.sha]` and no
+  prior contradicting run of this workflow on the current release PR head.
+- **Direct default-branch proof:** the latest conclusive run of this workflow on
+  `HEAD^1` (on the default branch via `push`, `schedule`, or `workflow_dispatch`)
+  is a fresh (`<= max-age-hours`, default `168`), first-attempt success whose
+  unique `plan-job` and `gate-job` succeeded. A failing or rerun latest
+  default-branch run is a hard stop and never falls through to an older PR.
+- **Unique merged source PR proof:** when no direct run proves `HEAD^1`,
+  `mergedPullRequest` resolves exactly one same-repository PR merged at `HEAD^1`
+  targeting the default branch (excluding chained release PRs), its `base.sha`
+  equals `HEAD^1^1`, its checked head commit's Git tree equals `HEAD^1^{tree}`,
+  and its latest conclusive same-workflow `pull_request` run is a fresh,
+  first-attempt success created at or after `HEAD^1^1`'s commit time whose unique
+  `gate-job` and `plan-job` succeeded — with `plan-job` carrying the successful
+  `PR evidence #<N> head <sha>` ownership marker step.
+
+Every ambiguity, stale base, tree divergence, missing ownership marker, fork,
+rerun, expired run, or GitHub API error fails closed (`proven: 'false'`, empty
+`proof-run-id`) so callers execute normal validation. Callers still own version
+and lockfile consistency checks, required gate enforcement, and publication checks.

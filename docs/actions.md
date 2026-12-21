@@ -130,6 +130,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/typecheck-scope@v1` | [typecheck-scope](../actions/typecheck-scope/action.yml) |
 | `gigaverse-app/ci-esta/actions/validation-gate@v1` | [validation-gate](../actions/validation-gate/action.yml) |
 | `gigaverse-app/ci-esta/actions/verify-pytest-completion@v1` | [verify-pytest-completion](../actions/verify-pytest-completion/action.yml) |
+| `gigaverse-app/ci-esta/actions/verify-release-base@v1` | [verify-release-base](../actions/verify-release-base/action.yml) |
 
 Reusable workflows are a different interface: GitHub requires them to live under
 `.github/workflows/` and callers use `jobs.<job>.uses`. Actions use

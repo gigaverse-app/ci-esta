@@ -1,0 +1,77 @@
+name: Verify release base validation
+description: >-
+  Prove that the exact tested pull request merge base (HEAD^1) already passed
+  this workflow on a first attempt, either directly on the default branch or
+  through a unique same-repository merged pull request with an identical tree
+  and verified PR ownership marker, failing closed to normal CI on any doubt.
+inputs:
+  gate-job:
+    description: >-
+      Exact name (or reusable-workflow job suffix) of the required aggregate
+      validation gate job that must have succeeded in the proving run.
+    required: true
+  plan-job:
+    description: >-
+      Exact name (or reusable-workflow job suffix) of the planning job that must
+      have succeeded in the proving run and, for merged-PR proof, emitted the
+      successful PR ownership marker step ("PR evidence #<N> head <sha>").
+    required: true
+  base-branch:
+    description: >-
+      Expected default base branch name. Defaults to the repository default
+      branch from the triggering event payload.
+    default: ''
+  release-branch:
+    description: >-
+      Optional exact Release Please head branch ref to require on the current PR
+      and reject as a chained source PR. When omitted, the current PR head ref
+      is still excluded as a chained source PR.
+    default: ''
+  max-age-hours:
+    description: >-
+      Maximum age in hours of the proving run's required jobs, bounded between 1
+      and 168 (7 days). Defaults to 168.
+    default: '168'
+outputs:
+  proven:
+    description: >-
+      'true' only when the exact tested merge base is positively proven with no
+      contradictory failures; otherwise 'false' to run normal CI.
+    value: ${{ steps.verify.outputs.proven }}
+  proof-run-id:
+    description: Numeric workflow run ID of the proving run when proven is 'true'; empty otherwise.
+    value: ${{ steps.verify.outputs.proof-run-id }}
+  reason:
+    description: Single-line explanation of the proving source or fail-closed fallback reason.
+    value: ${{ steps.verify.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      uses: actions/github-script@v9.0.0
+      env:
+        VERIFY_GATE_JOB: ${{ inputs.gate-job }}
+        VERIFY_PLAN_JOB: ${{ inputs.plan-job }}
+        VERIFY_BASE_BRANCH: ${{ inputs.base-branch }}
+        VERIFY_RELEASE_BRANCH: ${{ inputs.release-branch }}
+        VERIFY_MAX_AGE_HOURS: ${{ inputs.max-age-hours }}
+        VERIFY_TESTED_SHA: ${{ github.sha }}
+      with:
+        retries: 2
+        script: |
+          const { verifyReleaseBase } = require(`${process.env.GITHUB_ACTION_PATH}/verify.cjs`);
+          const result = await verifyReleaseBase({
+            github,
+            context,
+            core,
+            gateJob: process.env.VERIFY_GATE_JOB,
+            planJob: process.env.VERIFY_PLAN_JOB,
+            baseBranch: process.env.VERIFY_BASE_BRANCH,
+            releaseBranch: process.env.VERIFY_RELEASE_BRANCH,
+            maxAgeHours: process.env.VERIFY_MAX_AGE_HOURS,
+            sha: process.env.VERIFY_TESTED_SHA,
+            attempt: process.env.GITHUB_RUN_ATTEMPT,
+          });
+          core.setOutput('proven', result.proven ? 'true' : 'false');
+          core.setOutput('proof-run-id', result.proofRunId || '');
+          core.setOutput('reason', result.reason);
