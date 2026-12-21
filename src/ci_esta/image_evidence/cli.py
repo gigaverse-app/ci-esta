@@ -7,7 +7,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from ci_esta.image_evidence import parse_digest, sanitize
+from ci_esta.image_evidence import parse_digest, sanitize, uv_layers
 from ci_esta.image_evidence.nodes import NodeProbeConfig, run_node_probes
 from ci_esta.image_evidence.observer import write_observer
 from ci_esta.image_evidence.plan import prepare_pull_plan, prepare_sequence
@@ -16,6 +16,7 @@ from ci_esta.image_evidence.plan import prepare_pull_plan, prepare_sequence
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
+    uv_layers.add_arguments(commands.add_parser("uv-layers", help="Render independent uv layer stages"))
     digest = commands.add_parser("digest", help="Resolve an immutable image identity using Buildx")
     digest.add_argument("image")
     artifacts = commands.add_parser("sanitize", help="Redact an artifact tree before publication")
@@ -39,7 +40,9 @@ def main(argv: list[str] | None = None) -> None:
     sequence.add_argument("name")
     sequence.add_argument("scenarios", nargs="+")
     args = parser.parse_args(argv)
-    if args.operation == "digest":
+    if args.operation == "uv-layers":
+        uv_layers.sync(args)
+    elif args.operation == "digest":
         report = subprocess.check_output(["docker", "buildx", "imagetools", "inspect", args.image], text=True)
         print(parse_digest(report))
     elif args.operation == "sanitize":

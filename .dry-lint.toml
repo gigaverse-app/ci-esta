@@ -4,3 +4,7 @@ preset = "sonnet"
 
 [budget]
 usd = 0.25
+
+[[patterns]]
+members = ["src/ci_esta/image_evidence/uv_layers.py::_normalize", "actions/resolve-lane-evidence/release_version.py::normalized_name"]
+reason = "The frozen Docker planner and the pre-install release action each ship alone with stdlib Python. Both must match packaging.utils.canonicalize_name for valid names."
