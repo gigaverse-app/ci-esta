@@ -1,0 +1,20 @@
+name: Test run recovery
+description: >-
+  Expose the Playwright test recovery reporter and CLI for
+  context-bound, per-test incremental state tracking and selective recovery.
+outputs:
+  reporter:
+    description: Absolute path to the Playwright-compatible test recovery reporter (.mjs).
+    value: ${{ steps.paths.outputs.reporter }}
+  cli:
+    description: Absolute path to the reusable recovery CLI entry point (recover.py).
+    value: ${{ steps.paths.outputs.cli }}
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        printf 'reporter=%s/reporter.mjs\ncli=%s/recover.py\n' "$SHARED_ACTION_PATH" "$SHARED_ACTION_PATH" >> "$GITHUB_OUTPUT"

@@ -98,6 +98,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/lint-ci-code@v1` | [lint-ci-code](../actions/lint-ci-code/action.yml) |
 | `gigaverse-app/ci-esta/actions/native-windows-git@v1` | [native-windows-git](../actions/native-windows-git/action.yml) |
 | `gigaverse-app/ci-esta/actions/observe-deployment@v1` | [observe-deployment](../actions/observe-deployment/action.yml) |
+| `gigaverse-app/ci-esta/actions/test-recovery@v1` | [test-recovery](../actions/test-recovery/README.md) |
 | `gigaverse-app/ci-esta/actions/plan-pytest-shards@v1` | [plan-pytest-shards](../actions/plan-pytest-shards/action.yml) |
 | `gigaverse-app/ci-esta/actions/plan-runner-pools@v1` | [plan-runner-pools](../actions/plan-runner-pools/action.yml) |
 | `gigaverse-app/ci-esta/actions/postgres-client@v1` | [postgres-client](../actions/postgres-client/action.yml) |
