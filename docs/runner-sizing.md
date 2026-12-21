@@ -3,8 +3,9 @@
 `ci-esta sizing` analyzes saved `ci-observability/v1` reports (or `JobSizingSampleV1`
 arrays) offline and outputs structured `SizingPlanV1` JSON (`schema_version: "ci-esta/runner-sizing/v1"`).
 It owns historical runner sizing, tradeoff quantification, safety guards, and
-deterministic opportunity ranking only; it does not render sticky PR comments or
-require a separate data service.
+deterministic opportunity ranking only; downstream renderers consume its single
+narrow `SizingOutcomeV1` contract (`plan.outcomes` / `decision.outcome`),
+keeping offline analysis separate from live rendering.
 
 ## Proven savings vs candidates
 
@@ -14,7 +15,7 @@ from its epistemic tier (`proven`, `candidate`, `insufficient`):
 | Tier | Meaning | Summary accounting |
 | --- | --- | --- |
 | `proven` | Direct comparable historical runs exist on both the current runner and the target runner (`>= min_comparative_samples` passing runs each, compatible workload scope, clean reliability, priced attempts, within latency/queue budgets). | Accumulated in `summary.proven_window_savings_usd`. |
-| `candidate` | Strong single-runner telemetry passes every guard (sample floor, CPU coverage, peak CPU, peak memory headroom, setup-peak check, retries, price breaks, critical path). Duration and cost are bounded modelled projections. | Accumulated in `summary.candidate_expected_window_savings_usd` and `summary.candidate_conservative_window_savings_usd` (never added to proven savings). |
+| `candidate` | Strong single-runner telemetry passes every guard (sample floor, CPU coverage, peak CPU, peak memory headroom, explicit setup-peak check, retries, price breaks, critical path). Duration and cost are bounded modelled projections. | Accumulated in `summary.candidate_expected_window_savings_usd` and `summary.candidate_conservative_window_savings_usd` (never added to proven savings). |
 | `insufficient` | Sparse runs, low CPU coverage, missing peak CPU/memory, occupancy-only data, selective-only scope, or unpriced runner. | Produces `hold`; never recommends `downsize`. |
 
 ## Guards and invariants
@@ -26,26 +27,28 @@ from its epistemic tier (`proven`, `candidate`, `insufficient`):
   counter coverage (`< min_cpu_coverage`), missing peak CPU, missing memory peak
   when shrinking RAM, selective-only cohorts, or unpriced runners emit blockers
   and hold the job.
+- **Explicit evidence only (unknown stays unknown):** GitHub step names alone
+  stay `StepPhase.UNKNOWN` and never authorize discounting a setup CPU peak.
+  `setup_peak_isolated` and `setup_dominated` activate only when explicit
+  `StepPhase` classifications are present.
+- **Savings threshold (`P >= 10%` inclusive):** Cost-saving moves must achieve
+  `P >= min_savings_ratio` (default `10%`, inclusive) in exact `Decimal` on
+  estimated unrounded savings after slowdown and retry overhead on the affected
+  job, in addition to positive billed savings after per-minute / per-second
+  billing rounding (`minute_rounding_cliff`, `price_break_eliminates_savings`,
+  `zero_cost_baseline`).
 - **Occupancy vs CPU:** `ShardPoolMeasurement` slot occupancy includes startup
   and I/O waits and is never substituted for CPU utilization (`occupancy_not_cpu`).
   When shard count exceeds target cores, `shards_exceed_target_cores` is flagged.
-- **Setup peaks:** Step-level CPU telemetry isolates brief setup CPU spikes
-  (`setup_peak_isolated`) so they do not inflate work-phase slowdown, while
-  setup-dominated jobs (`setup_dominated`) remain protected. Memory peaks are
-  never discounted as transient setup because any peak can OOM the VM.
 - **Memory and OOM kills:** Kernel OOM kills (`memory_kills > 0`, including on
   failed attempts) block downsizing and prioritize an `upsize` even when passing
-  runs are sparse. Downsizing requires `max_memory_peak_bytes <= target_limit * memory_headroom_ratio`.
+  runs are sparse. Memory peaks are never discounted as transient setup, and
+  downsizing requires `max_memory_peak_bytes <= target_limit * memory_headroom_ratio`.
 - **Queue time and retries:** Queue wait is excluded from runner billing and
   tracked separately in latency and comparative queue-regression checks
   (`queue_time_dominant`, `queue_regression`). Failed attempts and retries are
   amortized into `effective_cost_per_pass_usd`; high retry/failure rates block
   downsizing (`unstable_job_retries`, `failure_rate_regression`).
-- **Runner price breaks:** Costs are computed per sample through the existing
-  `pricing.py` and `providers` contracts (`per_second` microdollar ceiling for
-  Jog, `per_minute` ceiling for GitHub-hosted runners), capturing 60-second
-  billing cliffs (`minute_rounding_cliff`), non-linear per-core rates
-  (`price_break_eliminates_savings`), and `$0` public runners (`zero_cost_baseline`).
 - **Critical path:** Jobs off the critical path absorb projected slowdown up to
   their `p10_slack_seconds`; jobs on the critical path (or with unknown critical
   path) are bounded against `max_critical_path_regression_seconds` and

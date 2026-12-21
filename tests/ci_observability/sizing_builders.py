@@ -150,9 +150,6 @@ def make_step_samples(
     setup_cores: float,
     work_seconds: float,
     work_cores: float,
-    *,
-    setup_memory_bytes: int | None = None,
-    work_memory_bytes: int | None = None,
 ) -> list[StepSizingSampleV1]:
     return [
         StepSizingSampleV1(
@@ -161,7 +158,6 @@ def make_step_samples(
             phase=StepPhase.SETUP,
             wall_seconds=setup_seconds,
             avg_cores=setup_cores,
-            memory_peak_bytes=setup_memory_bytes,
         ),
         StepSizingSampleV1(
             step_number=2,
@@ -169,7 +165,6 @@ def make_step_samples(
             phase=StepPhase.WORK,
             wall_seconds=work_seconds,
             avg_cores=work_cores,
-            memory_peak_bytes=work_memory_bytes,
         ),
     ]
 

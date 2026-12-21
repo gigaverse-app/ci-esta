@@ -2,8 +2,9 @@
 
 This module owns structured decision data only (no sticky PR layout, wording, or
 markdown rendering). Every decision explicitly separates proven comparative
-savings from single-runner modelled candidates and guards sparse or incomplete
-evidence against automatic downsizing.
+savings from single-runner modelled candidates, enforces ``P >= 10%`` inclusive
+on estimated unrounded savings after overhead on the affected job, and exposes
+one narrow ``SizingOutcomeV1`` contract for downstream renderers.
 """
 
 from __future__ import annotations
@@ -48,17 +49,7 @@ class SizingAction(StrEnum):
 
 
 class EvidenceTier(StrEnum):
-    """Epistemic status of a sizing decision.
-
-    - ``proven``: backed by direct comparable historical runs on both the
-      current runner and the target runner (or an observed reliability defect
-      such as OOM kills on the current runner when paired with an upsize).
-    - ``candidate``: backed by strong single-runner telemetry (CPU coverage,
-      peak CPU, peak memory, setup peaks, retries, queue, price breaks, and
-      critical path all checked), with bounded modelled cost/time tradeoffs.
-    - ``insufficient``: sparse, incomplete, unpriced, or occupancy-only data
-      that cannot safely justify downsizing.
-    """
+    """Epistemic status of a sizing decision."""
 
     PROVEN = "proven"
     CANDIDATE = "candidate"
@@ -122,15 +113,17 @@ class RunnerSpecV1(_SizingContract):
 
 
 class StepSizingSampleV1(_SizingContract):
-    """One measured step within a historical job execution."""
+    """One measured step within a historical job execution.
+
+    ``phase`` remains ``StepPhase.UNKNOWN`` unless explicitly classified by
+    structured phase evidence; step names alone never authorize phase discounting.
+    """
 
     step_number: int = Field(ge=1)
     step_name: str = Field(min_length=1, max_length=500)
     phase: StepPhase = StepPhase.UNKNOWN
     wall_seconds: float = Field(ge=0)
     avg_cores: float | None = Field(default=None, ge=0)
-    memory_peak_bytes: int | None = Field(default=None, ge=0)
-    io_stall_seconds: float | None = Field(default=None, ge=0)
 
 
 class JobSizingSampleV1(_SizingContract):
@@ -181,16 +174,13 @@ class JobSizingSampleV1(_SizingContract):
 
     @property
     def effective_memory_peak_bytes(self) -> int | None:
-        """Prefer non-cache anonymous peak memory; fall back to total peak memory."""
         if self.memory_anon_peak_bytes is not None:
             return self.memory_anon_peak_bytes
         return self.memory_peak_bytes
 
     @property
     def effective_cost_usd(self) -> Decimal | None:
-        if self.billed_cost_usd is not None:
-            return self.billed_cost_usd
-        return self.estimated_cost_usd
+        return self.billed_cost_usd if self.billed_cost_usd is not None else self.estimated_cost_usd
 
     @property
     def cpu_coverage_ratio(self) -> float | None:
@@ -293,6 +283,7 @@ class CohortStatsV1(_SizingContract):
     total_observed_cost_usd: Decimal | None = Field(default=None, ge=0)
     median_pass_cost_usd: Decimal | None = Field(default=None, ge=0)
     effective_cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
+    effective_unrounded_cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
 
 
 class CandidateEvaluationV1(_SizingContract):
@@ -315,6 +306,7 @@ class CandidateEvaluationV1(_SizingContract):
     worst_case_cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
     expected_savings_per_pass_usd: Decimal | None = None
     conservative_savings_per_pass_usd: Decimal | None = None
+    estimated_unrounded_savings_ratio: float | None = None
     expected_savings_ratio: float | None = None
     conservative_savings_ratio: float | None = None
     expected_window_savings_usd: Decimal | None = None
@@ -324,8 +316,8 @@ class CandidateEvaluationV1(_SizingContract):
     guards: list[SizingGuardV1] = Field(default_factory=list)
 
 
-class SizingDecisionV1(_SizingContract):
-    """Final per-job runner sizing decision and full supporting evidence."""
+class SizingOutcomeV1(_SizingContract):
+    """Narrow, flat decision outcome consumed by downstream renderers."""
 
     repository: str
     workflow_name: str
@@ -335,6 +327,25 @@ class SizingDecisionV1(_SizingContract):
     action: SizingAction
     evidence_tier: EvidenceTier
     confidence: DecisionConfidence
+    current_runner: str
+    target_runner: str | None = None
+    sample_count: int = Field(ge=0)
+    comparative_samples: int = Field(default=0, ge=0)
+    current_cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
+    target_cost_per_pass_usd: Decimal | None = Field(default=None, ge=0)
+    estimated_unrounded_savings_ratio: float | None = None
+    savings_per_pass_usd: Decimal | None = None
+    window_savings_usd: Decimal | None = None
+    wall_delta_seconds: float | None = None
+    critical_path_delta_seconds: float | None = None
+    blocker_codes: list[GuardCode] = Field(default_factory=list)
+    caution_codes: list[GuardCode] = Field(default_factory=list)
+
+
+class SizingDecisionV1(_SizingContract):
+    """Final per-job runner sizing decision composing its narrow renderer outcome and full evidence."""
+
+    outcome: SizingOutcomeV1
     current: CohortStatsV1
     recommended: CandidateEvaluationV1 | None = None
     candidates: list[CandidateEvaluationV1] = Field(default_factory=list)
@@ -344,12 +355,12 @@ class SizingDecisionV1(_SizingContract):
     @model_validator(mode="after")
     def enforce_epistemic_invariants(self) -> Self:
         # INVARIANT I1: Weak/insufficient evidence can never produce an automatic downsize.
-        if self.evidence_tier == EvidenceTier.INSUFFICIENT and self.action == SizingAction.DOWNSIZE:
+        if self.outcome.evidence_tier == EvidenceTier.INSUFFICIENT and self.outcome.action == SizingAction.DOWNSIZE:
             raise ValueError("insufficient evidence cannot recommend downsizing")
-        # INVARIANT I2: A downsizing/upsizing/provider-switch decision must name its recommended target.
-        if self.action in {SizingAction.DOWNSIZE, SizingAction.UPSIZE, SizingAction.SWITCH_PROVIDER}:
+        # INVARIANT I2: A sizing change decision must name its recommended target.
+        if self.outcome.action in {SizingAction.DOWNSIZE, SizingAction.UPSIZE, SizingAction.SWITCH_PROVIDER}:
             if self.recommended is None:
-                raise ValueError(f"action {self.action} requires a recommended candidate")
+                raise ValueError(f"action {self.outcome.action} requires a recommended candidate")
         return self
 
 
@@ -379,3 +390,8 @@ class SizingPlanV1(_SizingContract):
     summary: SizingSummaryV1
     opportunities: list[SizingDecisionV1] = Field(default_factory=list)
     decisions: list[SizingDecisionV1] = Field(default_factory=list)
+
+    @property
+    def outcomes(self) -> list[SizingOutcomeV1]:
+        """Narrow renderer-facing outcomes in ranked decision order."""
+        return [decision.outcome for decision in self.decisions]

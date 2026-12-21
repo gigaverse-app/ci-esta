@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from decimal import ROUND_CEILING, Decimal
+from decimal import Decimal
 
 from ci_esta.ci_observability.models import RunnerSkuRateV1
 from ci_esta.ci_observability.pricing import (
@@ -16,11 +16,11 @@ from ci_esta.ci_observability.pricing import (
     standard_cores,
 )
 from ci_esta.ci_observability.providers import PluginRate
+from ci_esta.ci_observability.providers.jog import JogRate
 from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_cores, jog_memory_bytes
 from ci_esta.ci_observability.sizing.models import BillingUnit, RunnerSpecV1
 
 GIB = 1024**3
-MICRODOLLAR = Decimal("0.000001")
 
 # GitHub-hosted larger Linux/Windows runner specs: 4 GiB RAM per vCPU on standard/larger x64 VMs,
 # 4 GiB/vCPU for ARM64 except 2-core (8 GiB), and 5 GiB for ubuntu-slim (1 vCPU).
@@ -204,17 +204,29 @@ def resolve_runner_spec(
     )
 
 
+def unrounded_cost_usd(spec: RunnerSpecV1, wall_seconds: float) -> Decimal | None:
+    """Return exact unrounded USD cost for one attempt before billing rounding."""
+    if spec.usd_per_minute is None or wall_seconds < 0 or not math.isfinite(wall_seconds):
+        return None
+    if spec.usd_per_minute == 0:
+        return Decimal("0")
+    return Decimal(str(wall_seconds)) * spec.usd_per_minute / Decimal(60)
+
+
 def charge_runner_spec(spec: RunnerSpecV1, wall_seconds: float) -> Decimal | None:
-    """Compute exact USD charge for one attempt using this runner's billing granularity."""
+    """Compute exact USD charge for one attempt using existing pricing and provider contracts."""
     if spec.usd_per_minute is None or wall_seconds < 0 or not math.isfinite(wall_seconds):
         return None
     if spec.usd_per_minute == 0:
         return Decimal("0")
     if spec.billing_unit == BillingUnit.PER_SECOND:
-        # Matches JogRate.charge(): per-job microdollar ceiling before aggregation.
-        return (Decimal(str(wall_seconds)) * spec.usd_per_minute / Decimal(60)).quantize(
-            MICRODOLLAR, rounding=ROUND_CEILING
+        plugin_rate: RunnerSkuRateV1 = JogRate(
+            sku="spec",
+            runner_label=spec.runner_label,
+            allocated_cores=spec.cores,
+            usd_per_minute=spec.usd_per_minute,
         )
+        return job_charge(plugin_rate, wall_seconds)
     if spec.billing_unit == BillingUnit.PER_MINUTE:
         rate = RunnerSkuRateV1(
             sku="spec",

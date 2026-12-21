@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 
@@ -29,53 +28,6 @@ from ci_esta.ci_observability.sizing.models import (
 )
 from ci_esta.measurements import ShardPoolMeasurement
 
-_SETUP_STEP_RE = re.compile(
-    r"^(?:"
-    r"set up job"
-    r"|run actions/checkout\b"
-    r"|checkout\b"
-    r"|check out\b"
-    r"|setup[\s_-]"
-    r"|set up\b"
-    r"|run .*/setup-"
-    r"|restore\b.*cache"
-    r"|cache\b"
-    r"|install\b"
-    r"|sync\b.*(?:env|dep|uv|venv|package)"
-    r"|uv sync\b"
-    r"|download\b.*artifact"
-    r"|configure\b"
-    r"|login\b|log in\b"
-    r"|pull\b.*image"
-    r"|measure runner cpu"
-    r")",
-    re.IGNORECASE,
-)
-
-_TEARDOWN_STEP_RE = re.compile(
-    r"^(?:"
-    r"post\b"
-    r"|complete job$"
-    r"|upload\b.*artifact"
-    r"|save\b.*cache"
-    r"|cleanup\b|clean up\b"
-    r"|teardown\b|tear down\b"
-    r")",
-    re.IGNORECASE,
-)
-
-
-def classify_step_phase(step_name: str) -> StepPhase:
-    """Classify a GitHub Actions step into setup, teardown, or work."""
-    cleaned = step_name.strip()
-    if not cleaned:
-        return StepPhase.UNKNOWN
-    if _TEARDOWN_STEP_RE.search(cleaned):
-        return StepPhase.TEARDOWN
-    if _SETUP_STEP_RE.search(cleaned):
-        return StepPhase.SETUP
-    return StepPhase.WORK
-
 
 def _infer_report_privacy(report: CiObservabilityReportV1) -> bool | None:
     for entry in report.runner_cost.by_sku:
@@ -100,13 +52,7 @@ def _recorded_rates(report: CiObservabilityReportV1) -> tuple[list[RunnerSkuRate
             provider, _, raw_sku = entry.sku.partition(":")
             plugin_recorded[entry.runner_label] = (provider, raw_sku, entry.usd_per_minute)
             continue
-        rates.append(
-            RunnerSkuRateV1(
-                sku=entry.sku,
-                runner_label=entry.runner_label,
-                usd_per_minute=entry.usd_per_minute,
-            )
-        )
+        rates.append(RunnerSkuRateV1(sku=entry.sku, runner_label=entry.runner_label, usd_per_minute=entry.usd_per_minute))
     return rates, plugin_recorded
 
 
@@ -126,36 +72,28 @@ def _report_workload_scope(report: CiObservabilityReportV1) -> WorkloadScope:
             for item in ws.decisions
         ):
             return WorkloadScope.FULL
-    ts = report.test_selection
-    if ts is not None:
-        if isinstance(ts, dict):
-            explanation = ts.get("explanation")
-            if isinstance(explanation, dict):
-                sel, total = explanation.get("selected"), explanation.get("total")
-                if isinstance(sel, int) and isinstance(total, int) and total > 0:
-                    return WorkloadScope.FULL if sel >= total else WorkloadScope.SELECTED
-        else:
-            dumped = ts.model_dump(mode="python")
-            explanation = dumped.get("explanation")
-            if isinstance(explanation, dict):
-                sel, total = explanation.get("selected"), explanation.get("total")
-                if isinstance(sel, int) and isinstance(total, int) and total > 0:
-                    return WorkloadScope.FULL if sel >= total else WorkloadScope.SELECTED
-    ls = report.lane_selection
-    if ls is not None:
-        dumped = ls if isinstance(ls, dict) else ls.model_dump(mode="python")
+    if report.test_selection is not None:
+        dumped = report.test_selection if isinstance(report.test_selection, dict) else report.test_selection.model_dump(mode="python")
+        explanation = dumped.get("explanation")
+        if isinstance(explanation, dict):
+            sel, total = explanation.get("selected"), explanation.get("total")
+            if isinstance(sel, int) and isinstance(total, int) and total > 0:
+                return WorkloadScope.FULL if sel >= total else WorkloadScope.SELECTED
+    if report.lane_selection is not None:
+        dumped = report.lane_selection if isinstance(report.lane_selection, dict) else report.lane_selection.model_dump(mode="python")
         plan = dumped.get("plan")
         if isinstance(plan, dict) and isinstance(plan.get("lanes"), dict) and plan["lanes"]:
-            lanes = plan["lanes"]
-            if all(isinstance(v, bool) for v in lanes.values()):
-                return WorkloadScope.FULL if all(lanes.values()) else WorkloadScope.SELECTED
+            if all(isinstance(v, bool) for v in plan["lanes"].values()):
+                return WorkloadScope.FULL if all(plan["lanes"].values()) else WorkloadScope.SELECTED
     return WorkloadScope.UNKNOWN
 
 
-def _merge_steps(
-    job: ObservedJobV1,
-    jog_telemetry: JogJobTelemetryV1 | None,
-) -> list[StepSizingSampleV1]:
+def _merge_steps(job: ObservedJobV1, jog_telemetry: JogJobTelemetryV1 | None) -> list[StepSizingSampleV1]:
+    """Merge GitHub step timings with optional Jog step resources.
+
+    Step phase stays ``StepPhase.UNKNOWN`` unless explicit phase evidence is
+    supplied upstream; step names alone never authorize phase discounting.
+    """
     jog_by_num: dict[int, JogStepResourcesV1] = (
         {step.step_number: step for step in jog_telemetry.steps} if jog_telemetry is not None else {}
     )
@@ -174,30 +112,24 @@ def _merge_steps(
             StepSizingSampleV1(
                 step_number=step.number,
                 step_name=step.name,
-                phase=classify_step_phase(step.name),
+                phase=StepPhase.UNKNOWN,
                 wall_seconds=wall,
                 avg_cores=jog_step.avg_cores if jog_step else None,
-                memory_peak_bytes=jog_step.memory_peak_bytes if jog_step else None,
-                io_stall_seconds=jog_step.io_stall_seconds if jog_step else None,
             )
         )
 
     for number, jog_step in sorted(jog_by_num.items()):
         if number in seen_numbers:
             continue
-        name = jog_step.step_name or f"step #{number}"
         merged.append(
             StepSizingSampleV1(
                 step_number=number,
-                step_name=name,
-                phase=classify_step_phase(name),
+                step_name=jog_step.step_name or f"step #{number}",
+                phase=StepPhase.UNKNOWN,
                 wall_seconds=jog_step.measured_seconds,
                 avg_cores=jog_step.avg_cores,
-                memory_peak_bytes=jog_step.memory_peak_bytes,
-                io_stall_seconds=jog_step.io_stall_seconds,
             )
         )
-
     return merged
 
 
@@ -207,13 +139,26 @@ def _matching_shard_pool(job: ObservedJobV1, pools: Sequence[ShardPoolMeasuremen
         return exact[0]
     fam = job_family(job.name)
     by_family = [pool for pool in pools if job_family(pool.pool) == fam]
-    if len(by_family) == 1:
-        return by_family[0]
-    return None
+    return by_family[0] if len(by_family) == 1 else None
+
+
+def _extract_cpu_fields(
+    job: ObservedJobV1,
+    jog: JogJobTelemetryV1 | None,
+) -> tuple[float | None, float | None, float | None]:
+    cpu = job.cpu_allocation
+    if jog is not None and jog.covered_seconds > 0 and jog.used_core_seconds is not None:
+        covered = min(jog.covered_seconds, job.wall_seconds) if job.wall_seconds else jog.covered_seconds
+        used = jog.used_core_seconds * covered / jog.covered_seconds
+        return covered, used, jog.peak_cores
+    if cpu is not None and cpu.covered_seconds > 0 and cpu.used_core_seconds is not None:
+        return cpu.covered_seconds, cpu.used_core_seconds, cpu.peak_sampled_cores
+    if jog is not None and jog.peak_cores is not None:
+        return None, None, jog.peak_cores
+    return None, None, None
 
 
 def _sample_completeness_key(sample: JobSizingSampleV1) -> tuple[int, int, int, float, int, int, float]:
-    """Deterministic preference order when deduplicating the same (repo, run_id, job_id, attempt)."""
     return (
         1 if sample.status == "completed" else 0,
         1 if sample.cost_is_authoritative else 0,
@@ -228,8 +173,8 @@ def _sample_completeness_key(sample: JobSizingSampleV1) -> tuple[int, int, int, 
 def deduplicate_samples(samples: Iterable[JobSizingSampleV1]) -> list[JobSizingSampleV1]:
     """Deduplicate samples by (repository, run_id, job_id, run_attempt) in a permutation-invariant way.
 
-    INVARIANT: Feeding the same reports in any order or repeating reports produces
-    the exact same deduplicated sample list.
+    INVARIANT I4 (enforcement point): Feeding the same reports in any order or repeating
+    reports produces the exact same canonical sample sequence.
     """
     best_by_key: dict[tuple[str, int, int, int], JobSizingSampleV1] = {}
     for sample in samples:
@@ -239,14 +184,7 @@ def deduplicate_samples(samples: Iterable[JobSizingSampleV1]) -> list[JobSizingS
             best_by_key[key] = sample
     return sorted(
         best_by_key.values(),
-        key=lambda item: (
-            item.repository,
-            item.workflow_name,
-            item.job_name,
-            item.run_id,
-            item.run_attempt,
-            item.job_id,
-        ),
+        key=lambda item: (item.repository, item.workflow_name, item.job_name, item.run_id, item.run_attempt, item.job_id),
     )
 
 
@@ -266,7 +204,6 @@ def _extract_job_sample(
     scope: WorkloadScope,
     has_explicit_rates: bool,
 ) -> JobSizingSampleV1:
-    cpu = job.cpu_allocation
     labels = [jog.size] if (jog is not None and not job.runner_labels) else list(job.runner_labels)
     recorded_plugin = plugin_recorded.get(labels[0]) if len(labels) == 1 else None
     spec = resolve_runner_spec(
@@ -275,37 +212,19 @@ def _extract_job_sample(
         rates=effective_rates,
         repository_private=effective_private,
         pricing_plugins=pricing_plugins,
-        observed_cores=cpu.cores if cpu is not None else None,
+        observed_cores=job.cpu_allocation.cores if job.cpu_allocation is not None else None,
         observed_memory_limit_bytes=jog.memory_limit_bytes if jog is not None else None,
         explicit_sku=recorded_plugin[1] if recorded_plugin else None,
     )
     if recorded_plugin is not None and not has_explicit_rates and spec.usd_per_minute != recorded_plugin[2]:
         spec = spec.model_copy(update={"usd_per_minute": recorded_plugin[2]})
 
-    covered_cpu: float | None = None
-    used_core_s: float | None = None
-    peak_cores: float | None = None
-    if jog is not None and jog.covered_seconds > 0 and jog.used_core_seconds is not None:
-        covered_cpu = min(jog.covered_seconds, job.wall_seconds) if job.wall_seconds else jog.covered_seconds
-        used_core_s = jog.used_core_seconds * covered_cpu / jog.covered_seconds if jog.covered_seconds > 0 else jog.used_core_seconds
-        peak_cores = jog.peak_cores
-    elif cpu is not None and cpu.covered_seconds > 0 and cpu.used_core_seconds is not None:
-        covered_cpu = cpu.covered_seconds
-        used_core_s = cpu.used_core_seconds
-        peak_cores = cpu.peak_sampled_cores
-    elif jog is not None and jog.peak_cores is not None:
-        peak_cores = jog.peak_cores
-
+    covered_cpu, used_core_s, peak_cores = _extract_cpu_fields(job, jog)
     wall_seconds = job.wall_seconds if job.timing_status == TimingStatus.COMPLETE else None
-    billed_seconds = jog.billed_seconds if jog is not None else wall_seconds
     billed_cost = jog.billed_cost_usd if jog is not None else None
-    estimated_cost = charge_runner_spec(spec, wall_seconds) if wall_seconds is not None else None
-
     pool = _matching_shard_pool(job, shard_pools)
-    slot_occupancy = pool.active_seconds / pool.capacity_seconds if pool is not None and pool.capacity_seconds > 0 else None
     is_latest = job.parent_run_attempt is None and job.run_attempt == report.provenance.run_attempt
     cp_slack = cp_slacks.get(job.name) if is_latest else None
-    cp_found = cp_slack is not None
 
     return JobSizingSampleV1(
         repository=report.provenance.repository,
@@ -321,7 +240,7 @@ def _extract_job_sample(
         completed_at=job.completed_at,
         observed_at=report.provenance.observed_at,
         wall_seconds=wall_seconds,
-        billed_seconds=billed_seconds,
+        billed_seconds=jog.billed_seconds if jog is not None else wall_seconds,
         queue_seconds=job.queue_seconds,
         runner_labels=list(job.runner_labels),
         runner_label=spec.runner_label,
@@ -340,14 +259,14 @@ def _extract_job_sample(
         memory_kills=jog.memory_kills if jog is not None else 0,
         io_stall_seconds=jog.io_stall_seconds if jog is not None else None,
         billed_cost_usd=billed_cost,
-        estimated_cost_usd=estimated_cost,
+        estimated_cost_usd=charge_runner_spec(spec, wall_seconds) if wall_seconds is not None else None,
         cost_is_authoritative=billed_cost is not None,
-        slot_occupancy=slot_occupancy,
+        slot_occupancy=pool.active_seconds / pool.capacity_seconds if pool is not None and pool.capacity_seconds > 0 else None,
         configured_shards=pool.configured_shards if pool is not None else None,
-        critical_path_complete=cp_found,
-        on_execution_path=(job.name in cp_exec_set) if cp_found else None,
-        on_observed_path=(job.name in cp_obs_set) if cp_found else None,
-        slack_seconds=cp_slack if cp_found else None,
+        critical_path_complete=cp_slack is not None,
+        on_execution_path=(job.name in cp_exec_set) if cp_slack is not None else None,
+        on_observed_path=(job.name in cp_obs_set) if cp_slack is not None else None,
+        slack_seconds=cp_slack,
         workload_scope=scope,
         steps=_merge_steps(job, jog),
     )
@@ -404,10 +323,7 @@ def extract_reports(
     repository_private: bool | None = None,
     pricing_plugins: tuple[str, ...] = ("auto",),
 ) -> tuple[int, list[JobSizingSampleV1]]:
-    """Extract and deduplicate samples across multiple saved reports.
-
-    Returns ``(raw_sample_count, deduplicated_samples)``.
-    """
+    """Extract and deduplicate samples across multiple saved reports."""
     raw: list[JobSizingSampleV1] = []
     for report in reports:
         raw.extend(
