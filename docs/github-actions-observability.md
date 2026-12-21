@@ -313,6 +313,34 @@ exit codes and all intervals remain available. Quota, throttling and duration
 prediction error stay unknown without separate measurements. JUnit aggregate
 durations remain visible but cannot substitute for process intervals.
 
+#### Workload activity evidence
+
+Existing measurement producers also record optional execution-scope identity
+(`runner_name`, UTC `started_at`/`completed_at`, explicit `activity` and
+`producer`) on their v1 JSON artifacts and emit a single validated
+`[ci-esta-op]` JSON line to stdout. No new GitHub API calls, extra artifact
+uploads or consumer workflow changes are required:
+
+- `setup-cached-uv` and `setup-cached-bun` mark `dependency_setup`;
+  `report-cache` marks `cache_operation`.
+- `ci-esta-pytest run-local` marks `pytest` only when every executed shard
+  produces real `ci_esta.testing.pytest_provenance` proof (recorded per shard
+  as `pytest_seconds`, separate from outer shard wall) or when `argv` directly
+  invokes `pytest`; arbitrary or mixed shard commands stay `shard_processes`.
+- Standalone `pytest` with `ci_esta.testing.pytest_provenance` emits a
+  `[ci-esta-op]` marker on GitHub Actions for real test sessions (passing or
+  failing, never `--collect-only`).
+
+`ci_esta.ci_observability.workload.interpret_workloads(report, job_logs=...)`
+combines a collected `CiObservabilityReportV1` with any already-read job logs
+(keyed by `job_id`) into scoped `RunWorkloadEvidence`. Evidence is bound only
+by exact run/attempt/head identity, log `job_id`, `runner_name` and GitHub's
+1-second step timestamp bounds — never by job- or step-name regexes. Original
+step names are preserved, ambiguous jobs or steps stay at run or job scope,
+mixed steps keep every observed activity without collapsing to one label, shard
+wall is kept separate from tests-only wall, and whole-job CPU is never
+pro-rated to substeps.
+
 For a report inside the original workflow instead:
 
 Run this after your existing aggregate gate. Replace `Validation gate` with its exact display name. Use the published `@v1` action.

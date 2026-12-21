@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, model_validator
 
 from ci_esta.timing import span_seconds
+
+OPERATION_MARKER_PREFIX = "[ci-esta-op] "
+
+
+class WorkloadActivity(StrEnum):
+    """Explicitly observed runner activity, distinct from workflow/job phase."""
+
+    PYTEST = "pytest"
+    DEPENDENCY_SETUP = "dependency_setup"
+    CACHE_OPERATION = "cache_operation"
+    SHARD_PROCESSES = "shard_processes"
 
 
 class _EventHead(BaseModel):
@@ -33,6 +46,24 @@ class MeasurementIdentity(BaseModel):
                    head_sha=event.head_sha or os.environ.get("GITHUB_SHA", ""))
 
 
+class _ExecutionScope(MeasurementIdentity):
+    """Optional direct execution-scope identity for associating artifacts without job-name guessing."""
+
+    runner_name: str | None = Field(default=None, min_length=1, max_length=256)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def ordered_timestamps(self) -> Self:
+        # INVARIANT: every recorded operation timestamp is timezone-aware and non-decreasing.
+        for label, value in (("started_at", self.started_at), ("completed_at", self.completed_at)):
+            if value is not None and value.tzinfo is None:
+                raise ValueError(f"{label} must be timezone-aware")
+        if self.started_at is not None and self.completed_at is not None and self.completed_at < self.started_at:
+            raise ValueError("completed_at precedes started_at")
+        return self
+
+
 class ShardInterval(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -40,6 +71,8 @@ class ShardInterval(BaseModel):
     start_seconds: float = Field(ge=0)
     end_seconds: float = Field(ge=0)
     exit_code: int
+    #: Observed pytest session duration inside this shard when pytest provenance ran; separate from process wall.
+    pytest_seconds: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def ordered(self) -> ShardInterval:
@@ -52,9 +85,11 @@ class ShardInterval(BaseModel):
         return self.end_seconds - self.start_seconds
 
 
-class ShardPoolMeasurement(MeasurementIdentity):
+class ShardPoolMeasurement(_ExecutionScope):
     schema_version: Literal["ci-esta/shards/v1"] = "ci-esta/shards/v1"
     pool: str = Field(min_length=1, max_length=200)
+    job: str | None = Field(default=None, min_length=1, max_length=200)
+    activity: WorkloadActivity | None = None
     configured_shards: int = Field(ge=1)
     cpu_count: int | None = Field(default=None, ge=1)
     shards: list[ShardInterval] = Field(min_length=1)
@@ -64,6 +99,8 @@ class ShardPoolMeasurement(MeasurementIdentity):
         indices = [shard.index for shard in self.shards]
         if len(set(indices)) != len(indices) or max(indices) > self.configured_shards:
             raise ValueError("duplicate or out-of-range shard indices")
+        if self.activity is not None and self.activity not in {WorkloadActivity.PYTEST, WorkloadActivity.SHARD_PROCESSES}:
+            raise ValueError("shard pool activity must be pytest or shard_processes")
         return self
 
     @property
@@ -103,11 +140,13 @@ class ReuseMeasurement(MeasurementIdentity):
 CacheSource = Literal["host", "peer", "r2", "lookup", "none"]
 
 
-class _ScopedMeasurement(MeasurementIdentity):
+class _ScopedMeasurement(_ExecutionScope):
     """Identity emitted by record_measurement.py for each job and scope."""
 
     job: str = Field(min_length=1, max_length=200)
     scope: str = Field(min_length=1, max_length=1000)
+    activity: WorkloadActivity | None = None
+    producer: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class _CacheIdentity(_ScopedMeasurement):
@@ -137,6 +176,25 @@ class CacheOperationMeasurement(_CacheIdentity):
     save_seconds: float | None = Field(default=None, ge=0)
     sync_seconds: float | None = Field(default=None, ge=0)
     sync_outcome: Literal["success", "failure", "cancelled", "skipped"] | None = None
+
+
+class OperationMarker(_ExecutionScope):
+    """Validated single-line marker emitted to job logs by CI-esta producers."""
+
+    schema_version: Literal["ci-esta/op/v1"] = "ci-esta/op/v1"
+    activity: WorkloadActivity
+    producer: str = Field(min_length=1, max_length=100)
+    job: str | None = Field(default=None, min_length=1, max_length=200)
+    scope: str | None = Field(default=None, min_length=1, max_length=1000)
+    started_at: datetime
+    completed_at: datetime
+    duration_seconds: float | None = Field(default=None, ge=0)
+    pytest_seconds: float | None = Field(default=None, ge=0)
+    outcome: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+def format_operation_marker(marker: OperationMarker) -> str:
+    return f"{OPERATION_MARKER_PREFIX}{marker.model_dump_json(exclude_none=True)}"
 
 
 ExecutionMeasurement = (
