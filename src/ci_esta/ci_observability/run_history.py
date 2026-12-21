@@ -5,8 +5,8 @@ REST needs one request per run. A GraphQL query returns the jobs of 100 runs, or
 jobs, for one point, from an hourly allowance separate from REST. Asking for steps nested inside
 the runs query costs about one point per run instead, so steps are read by job ID afterwards.
 
-Steps are slow for GitHub to read: 100 jobs with 14 steps each took 8 seconds, and GitHub stops a
-query after 10. It also allows an account about 60 seconds of GraphQL work per minute, so step
+Steps are slow for GitHub to read: the steps of 100 jobs took 8 seconds, and GitHub stops a query
+after about 10. It also allows an account about 60 seconds of GraphQL work per minute, so step
 queries run one at a time. Eight at once were refused for five minutes.
 """
 
@@ -37,7 +37,7 @@ RUNS_QUERY = """query($ids:[ID!]!){rateLimit{cost} nodes(ids:$ids){... on Workfl
 updatedAt workflow{name} file{path} checkSuite{status conclusion branch{name} commit{oid}}}}}"""
 JOBS_QUERY = """query($ids:[ID!]!,$after:String){rateLimit{cost} nodes(ids:$ids){... on WorkflowRun{checkSuite{
 checkRuns(first:100,after:$after,filterBy:{checkType:ALL}){%s nodes{
-id databaseId name status conclusion startedAt completedAt detailsUrl}}}}}}""" % PAGE
+id databaseId name status conclusion startedAt completedAt}}}}}}""" % PAGE
 STEPS_QUERY = """query($ids:[ID!]!,$after:String){rateLimit{cost} nodes(ids:$ids){... on CheckRun{
 steps(first:100,after:$after){%s nodes{number name status conclusion startedAt completedAt}}}}}""" % PAGE
 
@@ -180,13 +180,10 @@ class RunHistoryCollector:
         """Yield each run once everything asked about its jobs has arrived."""
         listed = self._connections(JOBS_QUERY, [run.node_id for run in runs], RUN_BATCH,
                                    lambda node: node["checkSuite"]["checkRuns"], self._concurrency)
-        waiting: list[tuple[RunHistoryV1, list[dict[str, Any]]]] = []
-        for run, checks in zip(runs, listed, strict=True):
-            # An action can add its own check runs, such as a test report, to the same check suite.
-            waiting.append((run, [c for c in checks if f"/actions/runs/{run.id}/job/" in (c["detailsUrl"] or "")]))
         if detail is JobDetail.JOBS:
-            yield from ((run, [_job(run, check, None) for check in checks]) for run, checks in waiting)
+            yield from ((run, [_job(run, check, None) for check in checks]) for run, checks in zip(runs, listed, strict=True))
             return
+        waiting = list(zip(runs, listed, strict=True))
         # A skipped job never has steps, and skipped jobs are often a third of the total.
         ran = [check["id"] for _, checks in waiting for check in checks if check["conclusion"] != "SKIPPED"]
         steps = self._connections(STEPS_QUERY, ran, STEP_BATCH, lambda node: node["steps"], 1)

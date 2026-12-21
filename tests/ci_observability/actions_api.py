@@ -45,7 +45,6 @@ class ActionsApi:
     def __init__(self) -> None:
         self.runs: dict[int, dict] = {}
         self.jobs: dict[int, list[dict]] = {}
-        self.reports: dict[int, list[dict]] = {}
         self.queries: Counter[str] = Counter()
         self.batches: list[int] = []
         self.requests: list[str] = []
@@ -119,13 +118,8 @@ class ActionsApi:
                 "checkSuite": {"status": run["status"].upper(), "conclusion": (run["conclusion"] or "").upper() or None,
                                "branch": {"name": run["head_branch"]}, "commit": {"oid": run["head_sha"]}},
             }
-        url = f"https://github.com/{REPOSITORY}"
-        checks = [self._check(item, f"{url}/actions/runs/{run['id']}/job/{item['id']}") for item in self.jobs[run["id"]]]
-        checks += [self._check(item, f"{url}/runs/{item['id']}") for item in self.reports.get(run["id"], [])]
+        checks = [{"id": f"CR_{item['id']}", "databaseId": item["id"], **self._timing(item)} for item in self.jobs[run["id"]]]
         return {"checkSuite": {"checkRuns": self._connection(checks, after)}}
-
-    def _check(self, item: dict, url: str) -> dict:
-        return {"id": f"CR_{item['id']}", "databaseId": item["id"], "detailsUrl": url, **self._timing(item)}
 
     @staticmethod
     def _timing(item: dict) -> dict:

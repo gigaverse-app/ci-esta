@@ -28,6 +28,10 @@ has ready queries for the slowest jobs and steps, cancelled and superseded work,
 | `--steps` | Every step: result, start and end | 1 GraphQL point per 50 jobs that ran |
 | `--runners` | Steps, runner name and labels, queue time (`created_at`) and attempt of each job | At least 1 REST request per run, stated before it starts |
 
+`--steps` is the slow one, at about 0.1 seconds per job: GitHub limits how much GraphQL work an account may cause per
+minute, so step queries run one at a time. `--runners` also returns every step and reads about 10 runs per second, so
+it is the faster choice for a few hundred runs. `--steps` is the choice for thousands, or when REST requests are scarce.
+
 REST and GraphQL each have their own hourly allowance, 5,000 for a personal token, shared by everything signed in as
 the same user. GitHub's API reports runner names, labels, queue time and attempt numbers only through REST.
 
@@ -37,7 +41,8 @@ input. More than 1,000 runs, where one GitHub listing stops, need nothing specia
 
 Finished runs are cached under `~/.cache/ci-esta/runs` (`--cache-dir`), including job and step names, so a second
 question about the same runs costs only the listing. A rerun is noticed and read again. A field that was not read is
-absent from the output, and `null` is a value GitHub does not have.
+absent from the output, and `null` is a value GitHub does not have. A job with an empty `steps` list never ran: it was
+skipped, cancelled while queued, or is a check that an action added, such as a test report.
 
 The last lines on standard error report requests, points and what is left. When GitHub asks for a pause, the command
 waits and continues. When the hourly allowance is used up, it stops, names the reset time and prints no partial

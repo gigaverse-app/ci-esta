@@ -54,12 +54,14 @@ def test_jobs_of_many_runs_take_one_query_per_hundred_runs(api, runs):
 
 
 def test_graphql_and_rest_report_the_same_job_in_the_same_words(api, runs, tmp_path):
-    api.add(1, [job(10), job(11, "lint", "failure", steps=120), job(12, "deploy", "skipped")])
+    api.add(1, [job(10), job(11, "lint", "failure", steps=120), job(12, "deploy", "skipped"),
+                # An action can add a check of its own, such as a test report. Neither API calls it a job that ran.
+                job(13, "Test results", steps=0)])
     (fast,), _ = runs(*SINCE, "--steps")
     (full,), _ = runs(*SINCE, "--runners", "--cache-dir", str(tmp_path / "other"))
     rest_only = {"created_at", "labels", "runner_name"}
     assert [{key: value for key, value in item.items() if key not in rest_only} for item in full["jobs"]] == fast["jobs"]
-    assert [len(item["steps"]) for item in fast["jobs"]] == [2, 120, 0]
+    assert [len(item["steps"]) for item in fast["jobs"]] == [2, 120, 0, 0]
     assert full["jobs"][0]["labels"] == ["linux-8-core"] and full["jobs"][0]["created_at"] == stamp(CREATED)
 
 
@@ -83,13 +85,6 @@ def test_a_run_with_more_than_a_hundred_jobs_is_complete(api, runs):
     assert [len(row["jobs"]) for row in rows] == [1, 250]
     assert [item["id"] for item in rows[1]["jobs"]] == list(range(1000, 1250))
     assert api.queries == {"jobs": 3}
-
-
-def test_check_runs_added_by_an_action_are_not_jobs(api, runs):
-    api.add(1, [job(10)])
-    api.reports[1] = [job(99, "Test report")]
-    (row,), _ = runs(*SINCE, "--steps")
-    assert [item["id"] for item in row["jobs"]] == [10]
 
 
 def test_steps_are_asked_only_about_jobs_that_ran(api, runs):

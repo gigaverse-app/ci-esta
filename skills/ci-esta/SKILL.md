@@ -84,7 +84,7 @@ cat > ci.jq <<'EOF'
 def secs(a; b): (b | fromdate) - (a | fromdate);
 def pct(p): sort | .[((length - 1) * p) | round];
 def work: .path as $path | .jobs | unique_by([.name, .started_at, .completed_at])[]
-  | select(.conclusion != "skipped" and .started_at and .completed_at) | . + {path: $path};
+  | select(.conclusion != "skipped" and .steps != [] and .started_at and .completed_at) | . + {path: $path};
 def rank: group_by(.k) | map({k: .[0].k, n: length, s: map(.s)}) | sort_by(-(.s | add))[:20][]
   | [(.s | add), .n, (.s | pct(.5)), (.s | pct(.9)), .k] | @tsv;
 EOF
@@ -123,11 +123,14 @@ What the fields mean:
 - Group workflows by `path`. `name` changes from run to run when a workflow sets `run-name`.
 - An absent field was not read; `null` means GitHub has no value. After "re-run failed jobs", the new attempt repeats
   the jobs it kept, with the same times: `work` counts each once.
+- A job with `steps: []` never ran: it was skipped, cancelled while queued, or is a check that an action added, such as
+  a test report. `work` leaves it out.
 - Summed job time is runner time. It is not how long anyone waited, and shortening a job off the critical path saves
   money, not time.
 
 Runner names and labels, a job's queue time and its attempt number exist only in REST, at one request per run.
-Choose the runs that matter, by filter or by ID, and add `--runners`. The command states the cost first:
+Choose the runs that matter, by filter or by ID, and use `--runners`, which includes the steps. It states the cost
+first, and reads about 10 runs per second, faster than `--steps` (about 10 jobs per second) while REST requests last:
 
 ```bash
 jq -r 'select(.path == ".github/workflows/ci.yml" and .conclusion == "success") | .id' runs.jsonl | head -100 \
