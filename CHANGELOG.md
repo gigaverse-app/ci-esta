@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.46.0](https://github.com/gigaverse-app/ci-esta/compare/v1.45.0...v1.46.0) (2026-12-21)
+
+
+### Features
+
+* **actions:** add release-scope action and untrack test-impact cache ([#363](https://github.com/gigaverse-app/ci-esta/issues/363)) ([1ce7ca9](https://github.com/gigaverse-app/ci-esta/commit/1ce7ca9d1444c89e67803f4ad3e8b1672a0b4c73))
+* **ci-observability:** render Shard balance and Runner sizing sticky sections ([#369](https://github.com/gigaverse-app/ci-esta/issues/369)) ([44a69a1](https://github.com/gigaverse-app/ci-esta/commit/44a69a1cc737af33f9ac763ea2905f72a7ccd324))
+* **ci:** skip regression and Quint on strict version-only releases ([#365](https://github.com/gigaverse-app/ci-esta/issues/365)) ([99571a5](https://github.com/gigaverse-app/ci-esta/commit/99571a539f45b430cb566e90a902708634647db9))
+* **evidence:** add bounded freshness, pre-filtered search, and per-lane decisions ([#364](https://github.com/gigaverse-app/ci-esta/issues/364)) ([f17516c](https://github.com/gigaverse-app/ci-esta/commit/f17516cb8da10470ea26b036367658f6cdffe23a))
+* **observability:** ingest native Jog step samples via generic evidence hooks ([#366](https://github.com/gigaverse-app/ci-esta/issues/366)) ([e2d937b](https://github.com/gigaverse-app/ci-esta/commit/e2d937b815bdb205021836135d6bb27c690c71b4))
+
 ## [1.45.0](https://github.com/gigaverse-app/ci-esta/compare/v1.44.1...v1.45.0) (2026-12-21)
 
 
