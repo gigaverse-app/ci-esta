@@ -382,6 +382,7 @@ async function verifyMergedSourcePr({
   gateJob,
   planJob,
   maxAgeHours,
+  recheckParent,
 }) {
   const baseInfo = inspectBaseCommit(cwd, baseSha);
   if (baseInfo.error) return failClosed(core, baseInfo.error);
@@ -417,21 +418,21 @@ async function verifyMergedSourcePr({
     return failClosed(core, `source PR #${sourcePr.number} has invalid head metadata`);
   }
 
-  // ENFORCEMENT (I6): Reject stale-base squash merges (e.g. a PR merged behind a newer default-branch commit).
-  if (sourcePr.base?.sha !== baseParentSha) {
-    return failClosed(
-      core,
-      `source PR #${sourcePr.number} base (${shortSha(sourcePr.base?.sha)}) differs from ${shortSha(baseSha)}^1 (${shortSha(baseParentSha)})`,
-    );
-  }
+  // A stale squash cannot prove the current base. Only an explicit request for a
+  // new comparison range warrants checking its run and then the actual parent.
+  const stale = sourcePr.base?.sha !== baseParentSha;
+  const mismatch = `source PR #${sourcePr.number} base (${shortSha(sourcePr.base?.sha)}) differs from ${shortSha(baseSha)}^1 (${shortSha(baseParentSha)})`;
+  if (stale && (recheckParent !== true || !SHA_RE.test(sourcePr.base?.sha || ''))) return failClosed(core, mismatch);
 
-  // ENFORCEMENT (I7): Verified source PR head tree must be byte-for-byte identical to the squash merge tree.
-  const sourceCommit = await search.read(`git-commit:${sourceHeadSha}`, () =>
-    search.request('git-commit', github.rest.git.getCommit, { commit_sha: sourceHeadSha }),
-  );
-  const sourceTreeSha = sourceCommit?.data?.tree?.sha;
-  if (!SHA_RE.test(sourceTreeSha || '') || sourceTreeSha !== baseTreeSha) {
-    return failClosed(core, `source PR #${sourcePr.number} head tree differs from release base ${shortSha(baseSha)}`);
+  if (!stale) {
+    // Only an identical source tree can justify skipping validation.
+    const sourceCommit = await search.read(`git-commit:${sourceHeadSha}`, () =>
+      search.request('git-commit', github.rest.git.getCommit, { commit_sha: sourceHeadSha }),
+    );
+    const sourceTreeSha = sourceCommit?.data?.tree?.sha;
+    if (!SHA_RE.test(sourceTreeSha || '') || sourceTreeSha !== baseTreeSha) {
+      return failClosed(core, `source PR #${sourcePr.number} head tree differs from release base ${shortSha(baseSha)}`);
+    }
   }
 
   const sourceRuns = await search.runs({ workflow_id: workflowId, head_sha: sourceHeadSha, event: 'pull_request' });
@@ -471,7 +472,7 @@ async function verifyMergedSourcePr({
   }
 
   const runCreatedMs = parseIsoTimestampMs(latestSource.created_at);
-  if (runCreatedMs === null || runCreatedMs < baseParentTimeMs) {
+  if (runCreatedMs === null || (!stale && runCreatedMs < baseParentTimeMs)) {
     return failClosed(
       core,
       `source PR #${sourcePr.number} run ${latestSource.id} predates parent commit ${shortSha(baseParentSha)}`,
@@ -490,11 +491,25 @@ async function verifyMergedSourcePr({
     return failClosed(core, `source PR #${sourcePr.number} ${freshnessError}`);
   }
 
+  if (stale) {
+    return { ...failClosed(core, mismatch), candidateParent: baseParentSha };
+  }
+
   const reason = sanitizeReason(
     `source PR #${sourcePr.number} run ${latestSource.id} validated ${shortSha(baseSha)} ('${planJob}' and '${gateJob}')`,
   );
-  core?.info?.(`Release base validation proven: ${reason}`);
+  core?.info?.(`Validation proven: ${reason}`);
   return { proven: true, proofRunId: String(latestSource.id), reason };
+}
+
+async function verifyCommit(inputs) {
+  const { search, context, workflowId, core } = inputs;
+  const direct = await verifyDirectBaseRun(search, context, workflowId, inputs);
+  if (!direct.decided) return verifyMergedSourcePr(inputs);
+  if (!direct.proven) return failClosed(core, direct.reason);
+  const reason = sanitizeReason(direct.reason);
+  core?.info?.(`Validation proven: ${reason}`);
+  return { proven: true, proofRunId: direct.proofRunId, reason };
 }
 
 async function verifyReleaseBase({
@@ -510,6 +525,7 @@ async function verifyReleaseBase({
   attempt = '',
   cwd = process.cwd(),
   nowMs = Date.now(),
+  recheckParent = false,
   evidenceCache = new Map(),
 }) {
   let search = null;
@@ -549,39 +565,31 @@ async function verifyReleaseBase({
     );
     if (headContradiction) return failClosed(core, headContradiction);
 
-    const direct = await verifyDirectBaseRun(search, context, workflowId, {
-      baseSha,
-      repository: config.repository,
-      expectedBaseBranch: config.expectedBaseBranch,
-      gateJob: config.gateJob,
-      planJob: config.planJob,
-      maxAgeHours: config.maxAgeHours,
-    });
-    if (direct.decided) {
-      if (direct.proven) {
-        const clean = sanitizeReason(direct.reason);
-        core?.info?.(`Release base validation proven: ${clean}`);
-        return { proven: true, proofRunId: direct.proofRunId, reason: clean };
-      }
-      return failClosed(core, direct.reason);
-    }
-
-    return await verifyMergedSourcePr({
-      github,
-      context,
-      core,
-      cwd,
-      search,
-      evidenceCache,
-      workflowId,
-      baseSha,
+    const inputs = {
+      github, context, core, cwd, search, evidenceCache, workflowId,
       repository: config.repository,
       expectedBaseBranch: config.expectedBaseBranch,
       excludedReleaseBranches: config.excludedReleaseBranches,
       gateJob: config.gateJob,
       planJob: config.planJob,
       maxAgeHours: config.maxAgeHours,
-    });
+    };
+    const result = await verifyCommit({ ...inputs, baseSha, recheckParent });
+    if (!result.candidateParent) return result;
+
+    // A caller that tests the PR head must have the same base and tree as the
+    // classified merge. Never search past the immediate parent or mint proof
+    // for the stale squash from its parent's success.
+    const lineage = runGit(cwd, ['rev-list', '--parents', '-n', '1', prHeadSha]);
+    if (lineage !== `${prHeadSha} ${baseSha}` ||
+        runGit(cwd, ['rev-parse', 'HEAD^{tree}']) !== runGit(cwd, ['rev-parse', `${prHeadSha}^{tree}`])) {
+      return failClosed(core, 'release head must directly follow its base and match the merge tree for revalidation');
+    }
+    const parent = await verifyCommit({ ...inputs, baseSha: result.candidateParent, recheckParent: false });
+    if (!parent.proven) return failClosed(core, `${result.reason}. Parent unverified: ${parent.reason}`);
+    const reason = `${result.reason}. Recheck changes since ${result.candidateParent} (run ${parent.proofRunId})`;
+    core?.info?.(reason);
+    return { proven: false, proofRunId: '', recheckBase: result.candidateParent, reason };
   } catch (error) {
     return failClosed(core, `base validation proof unavailable (${error.message})`, true);
   } finally {
