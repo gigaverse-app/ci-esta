@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.49.0](https://github.com/gigaverse-app/ci-esta/compare/v1.48.0...v1.49.0) (2026-12-21)
+
+
+### Features
+
+* **release-scope:** add python-workspace release classifier profile ([#382](https://github.com/gigaverse-app/ci-esta/issues/382)) ([e8295e3](https://github.com/gigaverse-app/ci-esta/commit/e8295e340879a1c04af1b713bcc620e8b3eacb65))
+
 ## [1.48.0](https://github.com/gigaverse-app/ci-esta/compare/v1.47.0...v1.48.0) (2026-12-21)
 
 
