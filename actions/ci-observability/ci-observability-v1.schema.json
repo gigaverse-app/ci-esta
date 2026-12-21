@@ -437,6 +437,27 @@
       "title": "CollectionStatus",
       "type": "string"
     },
+    "CpuScope": {
+      "enum": [
+        "job",
+        "step",
+        "unknown"
+      ],
+      "title": "CpuScope",
+      "type": "string"
+    },
+    "CpuSource": {
+      "enum": [
+        "provider_telemetry",
+        "job_counter",
+        "resource_log",
+        "prometheus",
+        "mixed",
+        "unknown"
+      ],
+      "title": "CpuSource",
+      "type": "string"
+    },
     "CriticalPathResult": {
       "additionalProperties": false,
       "properties": {
@@ -1385,6 +1406,90 @@
         "slack_seconds": {
           "title": "Slack Seconds",
           "type": "number"
+        },
+        "observed_slack_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed Slack Seconds"
+        },
+        "ready_offset_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ready Offset Seconds"
+        },
+        "start_offset_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Offset Seconds"
+        },
+        "finish_offset_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finish Offset Seconds"
+        },
+        "blocking_prerequisite": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Blocking Prerequisite"
+        },
+        "handoff_delay_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Handoff Delay Seconds"
+        },
+        "queue_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Seconds"
         }
       },
       "required": [
@@ -1756,6 +1861,82 @@
           ],
           "default": null,
           "title": "Peak Sampled Cores"
+        },
+        "coverage_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "peak_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "peak_step_number": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peak Step Number"
+        },
+        "peak_step_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peak Step Name"
+        },
+        "peak_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CpuSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/StepCpuAllocation"
+          },
+          "title": "Steps",
+          "type": "array"
         }
       },
       "required": [
@@ -2001,6 +2182,70 @@
         "shards"
       ],
       "title": "ShardPoolMeasurement",
+      "type": "object"
+    },
+    "StepCpuAllocation": {
+      "additionalProperties": false,
+      "description": "Measured CPU usage scoped to one observed step.",
+      "properties": {
+        "step_number": {
+          "minimum": 1,
+          "title": "Step Number",
+          "type": "integer"
+        },
+        "step_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step Name"
+        },
+        "covered_seconds": {
+          "default": 0.0,
+          "minimum": 0,
+          "title": "Covered Seconds",
+          "type": "number"
+        },
+        "used_core_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Used Core Seconds"
+        },
+        "peak_sampled_cores": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peak Sampled Cores"
+        },
+        "source": {
+          "$ref": "#/$defs/CpuSource",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "step_number"
+      ],
+      "title": "StepCpuAllocation",
       "type": "object"
     },
     "TimingStatus": {

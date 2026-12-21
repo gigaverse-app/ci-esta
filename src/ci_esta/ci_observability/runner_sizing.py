@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.providers import evidence_jobs, read_evidence
-from ci_esta.ci_observability.workload import JobWorkload, interpret_workloads
+from ci_esta.ci_observability.workload import JobWorkload, workload_jobs
 from ci_esta.measurements import WorkloadActivity
 
 if TYPE_CHECKING:
@@ -798,13 +798,7 @@ def render_runner_sizing(
     # Select detail rows only after sizing. Two highlighted steps must never
     # replace a job's full duration in coverage or savings calculations.
     jobs_by_id = {job.job_id: job for job in collected.latest_jobs}
-    workloads: dict[int, JobWorkload] = {}
-    if report is not None and collected.provider_jobs:
-        try:
-            workloads = interpret_workloads(report).jobs
-        except ValidationError:
-            # A partial report may lack the identity required for workload attribution.
-            pass
+    workloads = workload_jobs(report) if report is not None and collected.provider_jobs else {}
     display_rows = []
     for phase in collected.phases:
         job_id = phase.job_id

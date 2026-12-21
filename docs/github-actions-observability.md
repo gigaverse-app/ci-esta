@@ -340,6 +340,20 @@ with the job or run. The runner table preserves the step name and can add
 a proven activity, for example `Compile (includes pytest)`. CPU measurements
 cover the step. A mixed step keeps its original label.
 
+### Diagnose a saved run
+
+Run `ci-esta diagnose report.json --output diagnostics.json` to inspect a saved
+report offline. The result separates time waiting on prerequisites, dispatch,
+runner queue, execution and overlapping work. Missing timestamps stay unknown.
+An observed path can include idle time, so a faster step may have no effect on
+the gate if another prerequisite finishes later.
+
+Each measured phase records its evidence source. A job-wide CPU counter cannot
+establish which step peaked. Step names provide hints only. When a workflow
+owner knows the purpose of a custom step, they can supply an explicit mapping
+such as `--phase-override "Prepare environment=setup"`. Mixed or partially
+observed steps retain their own classification.
+
 For a report inside the original workflow instead:
 
 Run this after your existing aggregate gate. Replace `Validation gate` with its exact display name. Use the published `@v1` action.
