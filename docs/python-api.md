@@ -38,7 +38,8 @@ rather than re-implementing the reader scan; see
 
 | Module | Names |
 | --- | --- |
-| `ci_esta.testing.gha_expressions` | `Context`, `evaluate`, `evaluate_value`, `pull_request_event`, `schedule_event`, `workflow_dispatch_event` |
+| `ci_esta.testing.gha_expressions` | `Context`, `evaluate`, `evaluate_value`, `pull_request_event`, `schedule_event`, `status_functions`, `unwrap_expression`, `workflow_dispatch_event` |
+| `ci_esta.testing.workflow_helpers` | `find_step`, `gate_requires`, `job_admitted` |
 | `ci_esta.testing.test_policy` | `plan_workflow` |
 | `ci_esta.testing.workflow_policy` | `assert_no_cancel_immune_jobs`, `assert_no_implicit_success_on_skipped_ancestors`, `assert_pr_triggers_ignore_base_branch`, `assert_release_scope_wiring` |
 | `ci_esta.testing.import_boundary_config` | `ImportBoundaryConfig`, `discover_services`, `load_import_boundary_layout` |
