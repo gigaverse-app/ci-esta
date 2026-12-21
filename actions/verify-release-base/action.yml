@@ -27,6 +27,9 @@ inputs:
       and reject as a chained source PR. When omitted, the current PR head ref
       is still excluded as a chained source PR.
     default: ''
+  recheck-parent:
+    description: On a stale squash, look up one independently validated parent for selective revalidation. Never waives the gate.
+    default: 'false'
   max-age-hours:
     description: >-
       Maximum age in hours of the proving run's required jobs, bounded between 1
@@ -41,6 +44,9 @@ outputs:
   proof-run-id:
     description: Numeric workflow run ID of the proving run when proven is 'true'; empty otherwise.
     value: ${{ steps.verify.outputs.proof-run-id }}
+  recheck-base:
+    description: Verified first parent of an unproven base. Revalidate the full delta from this SHA. Empty unless requested and proven.
+    value: ${{ steps.verify.outputs.recheck-base }}
   reason:
     description: Single-line explanation of the proving source or fail-closed fallback reason.
     value: ${{ steps.verify.outputs.reason }}
@@ -50,6 +56,7 @@ runs:
     - id: verify
       uses: actions/github-script@v9.0.0
       env:
+        VERIFY_RECHECK_PARENT: ${{ inputs.recheck-parent }}
         VERIFY_GATE_JOB: ${{ inputs.gate-job }}
         VERIFY_PLAN_JOB: ${{ inputs.plan-job }}
         VERIFY_BASE_BRANCH: ${{ inputs.base-branch }}
@@ -64,6 +71,7 @@ runs:
             github,
             context,
             core,
+            recheckParent: process.env.VERIFY_RECHECK_PARENT === 'true',
             gateJob: process.env.VERIFY_GATE_JOB,
             planJob: process.env.VERIFY_PLAN_JOB,
             baseBranch: process.env.VERIFY_BASE_BRANCH,
@@ -74,4 +82,5 @@ runs:
           });
           core.setOutput('proven', result.proven ? 'true' : 'false');
           core.setOutput('proof-run-id', result.proofRunId || '');
+          core.setOutput('recheck-base', result.recheckBase || '');
           core.setOutput('reason', result.reason);

@@ -253,6 +253,7 @@ def _run_action(
     max_age_hours: str = "168",
     sha: str | None = None,
     attempt: str = "1",
+    recheck_parent: str = "false",
     now_ms: int = NOW_MS,
 ) -> dict[str, str]:
     action = yaml.safe_load(ACTION_FILE.read_text(encoding="utf-8"))
@@ -348,6 +349,7 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', process.env
             "STRICT_FAKE": str(STRICT_FAKE),
             "ACTION_SCRIPT": script,
             "GITHUB_ACTION_PATH": str(ACTION_DIR),
+            "VERIFY_RECHECK_PARENT": recheck_parent,
             "VERIFY_GATE_JOB": gate_job,
             "VERIFY_PLAN_JOB": plan_job,
             "VERIFY_BASE_BRANCH": base_branch,
@@ -430,7 +432,7 @@ def test_stale_base_squash_behind_intervening_pr_fails_while_updated_pr_passes(t
 
     # Intervening PR #200 lands on main first.
     write(repo, "intervening.txt", "from-200\n")
-    _commit_at(repo, "intervening PR #200", BASE_TIME + timedelta(minutes=10))
+    intervening = _commit_at(repo, "intervening PR #200", BASE_TIME + timedelta(minutes=10))
 
     # Stale PR #199 was branched from c0 (before #200) and squash-merged onto c_200.
     git(repo, "checkout", "-q", "-b", "feat/stale-199", c0)
@@ -469,6 +471,55 @@ def test_stale_base_squash_behind_intervening_pr_fails_while_updated_pr_passes(t
     )
     assert stale_out["proven"] == "false"
     assert stale_out["proof-run-id"] == ""
+
+    # The stale squash remains unproven even if its real parent is independently proven.
+    assert stale_out["recheck-base"] == ""
+    source = _merged_pr_state(stale_shas, source_pr_number=199, source_head_sha=head_199, source_branch="feat/stale-199")
+    parent = _merged_pr_state(
+        {**stale_shas, "base_sha": intervening, "base_tree": git(repo, "rev-parse", f"{intervening}^{{tree}}")},
+        source_pr_number=200,
+        source_run_id=7702,
+    )
+    for key in ("runsByHead", "jobsByRun", "pullsByCommit", "pullsByNumber", "gitCommits"):
+        source[key].update(parent[key])
+
+    def recheck() -> dict[str, str]:
+        result = _run_action(repo, context=_base_context(stale_shas), api_state=source, recheck_parent="true")
+        assert result["proven"] == "false"
+        assert result["proof-run-id"] == ""
+        return result
+
+    assert _run_action(repo, context=_base_context(stale_shas), api_state=source)["recheck-base"] == ""
+    verified = recheck()
+    assert verified["recheck-base"] == intervening
+    assert "7702" in verified["reason"]
+    # A merge resolution that changed the reviewed tree cannot supply a range
+    # to a workflow whose workers check out the PR head.
+    other_tree = git(repo, "rev-parse", f"{squash_199}^{{tree}}")
+    other_merge = git(repo, "commit-tree", other_tree, "-p", squash_199, "-p", rel_head_stale, "-m", "resolution")
+    git(repo, "checkout", "-q", "--detach", other_merge)
+    divergent = _run_action(
+        repo, context=_base_context({**stale_shas, "merge_sha": other_merge}), api_state=source, recheck_parent="true"
+    )
+    assert divergent["proven"] == "false" and divergent["recheck-base"] == ""
+    assert "match the merge tree" in divergent["reason"]
+    git(repo, "checkout", "-q", "main")
+
+    source["errors"]["git.getCommit"] = {"status": 429}
+    assert recheck()["recheck-base"] == ""
+    source["errors"].clear()
+    marker = source["jobsByRun"]["7702"][0]["steps"].pop()
+    assert recheck()["recheck-base"] == ""
+    source["jobsByRun"]["7702"][0]["steps"].append(marker)
+    source["runsByHead"][head_199][1]["conclusion"] = "failure"
+    assert recheck()["recheck-base"] == ""
+    source["runsByHead"][head_199][1]["conclusion"] = "success"
+    active = source["runsByHead"][head_199][1]
+    active["run_attempt"] = 2
+    assert recheck()["recheck-base"] == ""
+    active["run_attempt"] = 1
+    source["pullsByNumber"]["200"]["base"]["sha"] = "f" * 40
+    assert recheck()["recheck-base"] == ""  # two stale squashes cannot chain
 
     # Fresh PR #201 is based on squash_199, so its checked head tree equals its squash tree.
     git(repo, "checkout", "-q", "main")

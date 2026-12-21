@@ -452,3 +452,20 @@ Every ambiguity, stale base, tree divergence, missing ownership marker, fork,
 rerun, expired run, or GitHub API error fails closed (`proven: 'false'`, empty
 `proof-run-id`) so callers execute normal validation. Callers still own version
 and lockfile consistency checks, required gate enforcement, and publication checks.
+
+### Revalidate one stale squash
+
+Set `recheck-parent: 'true'` and use checkout depth 4 or full history to recover
+a comparison base when the source PR passed against an older branch tip. This
+adds no searches on an ordinary exact match. Only a fresh successful first
+attempt with ownership evidence is eligible. The release head must directly
+follow the current base and have the merge tree. The action independently checks
+the immediate parent of the squash using the same direct or merged-PR rules.
+It never continues to a second ancestor.
+
+Even on success, `proven` remains `'false'` and `proof-run-id` stays empty.
+`recheck-base` is the earlier validated SHA, **never a skip signal**. Plan the
+whole change from that SHA, including the unverified squash, and require the
+selected checks to pass on the current code. Only omit release metadata already
+verified independently. On empty output or a range the caller cannot validate,
+retain normal fallback checks.
