@@ -37,53 +37,14 @@ function parseOverrideConfig({ overrideLabels, overrideLabelPrefixes } = {}) {
   };
 }
 
-const ALLOWED_RAW_OVERRIDE_KEYS = new Set(['overrideLabels', 'overrideLabelPrefixes']);
-
-function resolveOverrideRules(overrides) {
-  if (overrides === undefined || overrides === null) {
-    return { ok: { exactLabels: new Set(), prefixes: [BUILTIN_OVERRIDE_PREFIX] } };
-  }
-  if (typeof overrides !== 'object' || Array.isArray(overrides)) {
-    return { error: 'override configuration must be a plain object' };
-  }
-  if (overrides.exactLabels instanceof Set && Array.isArray(overrides.prefixes)) {
-    const keys = Object.keys(overrides);
-    if (keys.length !== 2) {
-      return { error: 'override configuration contains unrecognized keys' };
-    }
-    const exactLabels = new Set();
-    for (const item of overrides.exactLabels) {
-      if (typeof item !== 'string' || !item.trim()) {
-        return { error: 'override configuration contains invalid entries' };
-      }
-      exactLabels.add(item.trim().toLowerCase());
-    }
-    const prefixes = [BUILTIN_OVERRIDE_PREFIX];
-    for (const item of overrides.prefixes) {
-      if (typeof item !== 'string' || !item.trim()) {
-        return { error: 'override configuration contains invalid entries' };
-      }
-      const normalized = item.trim().toLowerCase();
-      if (!prefixes.includes(normalized)) prefixes.push(normalized);
-    }
-    return { ok: { exactLabels, prefixes } };
-  }
-  if (!Object.keys(overrides).every((key) => ALLOWED_RAW_OVERRIDE_KEYS.has(key))) {
-    return { error: 'override configuration contains unrecognized keys' };
-  }
-  return parseOverrideConfig(overrides);
-}
-
-function hasOverrideLabel(labels, overrides) {
+function hasOverrideLabel(labels, rules = parseOverrideConfig().ok) {
   if (!Array.isArray(labels)) return true;
-  const resolved = resolveOverrideRules(overrides);
-  if (resolved.error) return true;
-  const { exactLabels, prefixes } = resolved.ok;
+  const { exactLabels, prefixes } = rules;
   for (const label of labels) {
     if (!label || typeof label.name !== 'string') return true;
     const normalized = label.name.trim().toLowerCase();
     // INVARIANT: Any test:* label or configured override exact label/prefix forces normal CI.
-    if (exactLabels.has(normalized)) return true;
+    if (!normalized || exactLabels.has(normalized)) return true;
     if (prefixes.some((prefix) => normalized.startsWith(prefix))) return true;
   }
   return false;

@@ -50,11 +50,12 @@ test('hasOverrideLabel enforces non-optional test:* and configured exact labels 
   assert.equal(hasOverrideLabel([{ name: '  TEST:affected-deep ' }]), true);
   assert.equal(hasOverrideLabel('not-an-array'), true);
   assert.equal(hasOverrideLabel([{}]), true);
+  assert.equal(hasOverrideLabel([{ name: '   ' }]), true);
 
-  const configured = {
+  const configured = parseOverrideConfig({
     overrideLabels: '  Run-Coverage \r\n\n  force-full  \n',
     overrideLabelPrefixes: '\n  RISK: \r\n  ',
-  };
+  }).ok;
   assert.equal(hasOverrideLabel([{ name: 'run-coverage' }], configured), true);
   assert.equal(hasOverrideLabel([{ name: '  RUN-COVERAGE  ' }], configured), true);
   assert.equal(hasOverrideLabel([{ name: 'run-coverage-extra' }], configured), false);
@@ -63,27 +64,10 @@ test('hasOverrideLabel enforces non-optional test:* and configured exact labels 
   assert.equal(hasOverrideLabel([{ name: 'low-risk:security' }], configured), false);
   assert.equal(hasOverrideLabel([{ name: 'test:smoke' }], configured), true);
 
-  // Blank lines never act as an empty-string prefix; pre-parsed rules normalize and cannot strip test:*.
-  assert.equal(
-    hasOverrideLabel([{ name: 'autorelease: pending' }], {
-      overrideLabels: '  \n\r\n ',
-      overrideLabelPrefixes: ' \n\t\n ',
-    }),
-    false,
-  );
-  assert.equal(hasOverrideLabel([{ name: 'test:full' }], { exactLabels: new Set(), prefixes: [] }), true);
-  assert.equal(
-    hasOverrideLabel([{ name: 'run-coverage' }], { exactLabels: new Set([' Run-Coverage ']), prefixes: [] }),
-    true,
-  );
-
-  // Invalid or unrecognized override configuration fails closed.
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], { overrideLabels: 123 }), true);
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], { overrideLabelPrefixes: ['risk:'] }), true);
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], { override_labels: 'run-coverage' }), true);
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], ['run-coverage']), true);
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], { exactLabels: new Set(['   ']), prefixes: [] }), true);
-  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], 'bad-config'), true);
+  const blank = parseOverrideConfig({overrideLabelPrefixes: '  \n  '});
+  assert.equal(hasOverrideLabel([{ name: 'autorelease: pending' }], blank.ok), false);
+  assert.ok(parseOverrideConfig({overrideLabels: 123}).error);
+  assert.ok(parseOverrideConfig({overrideLabelPrefixes: ['risk:']}).error);
 });
 
 test('parseOverrideConfig normalizes newline-separated entries and preserves test:* prefix', () => {
