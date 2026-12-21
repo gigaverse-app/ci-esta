@@ -89,6 +89,7 @@ jobs:
           execution-context: ${{ steps.files.outputs.mode }} ${{ steps.files.outputs.test_roots_json }}
           reuse-after-merge: 'true'
           reuse-version-only-release: 'true'
+          max-age-hours: '168'
           input-paths: ${{ steps.validation-inputs.outputs.paths }}
       - name: Record admission
         env:
