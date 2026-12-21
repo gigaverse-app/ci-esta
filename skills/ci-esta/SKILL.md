@@ -80,7 +80,7 @@ per request, finished runs cached, so ask about the full period and all workflow
 
 ```bash
 export GH_TOKEN="$(gh auth token)"
-ci-esta runs --repository "$REPO" --since 7d --steps > runs.jsonl    # one line per run: {repository, run, jobs}
+ci-esta runs --repository "$REPO" --since 7d > runs.jsonl    # one line per run: {repository, run, jobs}
 cat > ci.jq <<'EOF'
 def secs(a; b): (b | fromdate) - (a | fromdate);
 def pct(p): sort | .[((length - 1) * p) | round];
@@ -92,12 +92,14 @@ EOF
 ask() { jq -rs -L . "include \"ci\"; [$1] | rank" "${2:-runs.jsonl}"; }
 ```
 
-Each question prints total seconds, count, median, p90 and name, largest total first:
+Each question prints total seconds, count, median, p90 and name, largest total first. The two about steps need
+`--steps`, which reads about 10 jobs per second: add it with `--workflow FILE` for the workflows that matter, or leave
+it running over the whole period.
 
 ```bash
 # Which jobs use the most runner time?
 ask '.[] | work | {k: "\(.path) \(.name)", s: secs(.started_at; .completed_at)}'
-# Which steps?
+# Which steps? (--steps)
 ask '.[] | work | .name as $job | .steps[] | select(.started_at and .completed_at)
   | {k: "\($job) / \(.name)", s: secs(.started_at; .completed_at)}'
 # How long does a workflow take from start to finish?
@@ -109,7 +111,7 @@ ask '.[] | .run.conclusion as $end | select($end == "cancelled" or $end == "fail
 ask 'map(.run | select(.event == "pull_request")) | group_by([.path, .head_branch])[] | sort_by(.created_at) | . as $r
   | range(length - 1) | select($r[. + 1].created_at < $r[.].updated_at)
   | {k: $r[.].path, s: secs($r[. + 1].created_at; $r[.].updated_at)}'
-# Which steps fail repeatedly? The count is the number of failures.
+# Which steps fail repeatedly? The count is the number of failures. (--steps)
 ask '.[] | work | select(.conclusion == "failure") | .name as $job | .steps[] | select(.conclusion == "failure")
   | {k: "\($job) / \(.name)", s: 1}'
 ```
@@ -131,7 +133,7 @@ What the fields mean:
 
 Runner names and labels, a job's queue time and its attempt number exist only in REST, at one request per run.
 Choose the runs that matter, by filter or by ID, and use `--runners`, which includes the steps. It states the cost
-first, and reads about 10 runs per second, faster than `--steps` (about 10 jobs per second) while REST requests last:
+first, and reads about 10 runs per second, so it is also the faster way to steps for a few hundred runs:
 
 ```bash
 jq -r '.run | select(.path == ".github/workflows/ci.yml" and .conclusion == "success") | .id' runs.jsonl | head -100 \
