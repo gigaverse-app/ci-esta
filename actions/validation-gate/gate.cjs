@@ -54,8 +54,8 @@ function parseReleaseWaiver(needs, rawJob = '', rawOnly = 'false', rawWaive = '[
   const onlyTrue = rawOnly === 'true';
 
   if (!rawJob && !waive.length) {
-    if (onlyTrue) {
-      throw new Error('release-only cannot be true without release-job and release-waive.');
+    if (rawOnly !== '' && rawOnly !== 'false') {
+      throw new Error('release-only requires release-job and release-waive when set to a non-false value.');
     }
     return { configured: false, job: '', jobResult: '', onlyTrue: false, waive: [], waiveSet, eligible: false };
   }
@@ -257,12 +257,15 @@ function run(env, core) {
   }
 
   const succeeded = keys.filter(key => needs[key]?.result === 'success');
-  const waivedSkipped = releaseWaiver.eligible
-    ? releaseWaiver.waive.filter(key => needs[key]?.result === 'skipped')
+  const waivedRequired = releaseWaiver.eligible
+    ? releaseWaiver.waive.filter(key => required[key] === true && needs[key]?.result === 'skipped')
     : [];
   // ENFORCEMENT (I4): Emit release-only='true' only when the gate passed with an
-  // accepted release waiver that actually waived at least one skipped job.
-  const waiverAccepted = releaseWaiver.eligible && waivedSkipped.length > 0;
+  // accepted release waiver that actually waived at least one required skipped job.
+  const waiverAccepted = releaseWaiver.eligible && waivedRequired.length > 0;
+  const waivedSkipped = waiverAccepted
+    ? releaseWaiver.waive.filter(key => needs[key]?.result === 'skipped')
+    : [];
   core.setOutput?.('release-only', waiverAccepted ? 'true' : 'false');
 
   if (waiverAccepted) {

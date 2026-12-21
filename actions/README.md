@@ -429,5 +429,5 @@ The waiver activates only when `release-job` is a direct need with result
 `success` and exact `release-only: 'true'`, waives only listed `skipped` jobs
 (never failed, cancelled, missing, classifier, or unlisted jobs), appends a
 truthful step summary, and sets `outputs.release-only` to `'true'` only when a
-passing gate actually waived at least one skipped job. See
+passing gate actually waived at least one required skipped job. See
 [Release-only waiver](../docs/selected-gates.md#release-only-waiver).

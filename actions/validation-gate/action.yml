@@ -40,8 +40,8 @@ outputs:
   release-only:
     description: >-
       'true' only when the gate passed with an accepted release waiver (release-job
-      succeeded with exact release-only 'true' and waived at least one skipped job in
-      release-waive); otherwise 'false'.
+      succeeded with exact release-only 'true' and waived at least one required
+      skipped job in release-waive); otherwise 'false'.
     value: ${{ steps.gate.outputs.release-only }}
 runs:
   using: composite

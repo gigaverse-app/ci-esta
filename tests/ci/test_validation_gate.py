@@ -316,16 +316,16 @@ def test_release_waiver_never_waives_unrelated_required_jobs(tmp_path: Path) -> 
     assert "### Validation gate: release-only waiver not accepted" in calls["summary"]
 
 
-def test_release_only_output_is_false_when_no_waived_job_was_actually_skipped(tmp_path: Path) -> None:
-    """INVARIANT (I4): If normal validation ran and succeeded, output release-only stays 'false' and no waiver summary is written."""
+def test_release_only_output_is_false_when_no_required_waived_job_was_skipped(tmp_path: Path) -> None:
+    """INVARIANT (I4): If normal validation ran (or already proved a zero-work skip), output release-only stays 'false'."""
     summary = tmp_path / "summary.md"
-    needs = {
+    ran_all_needs = {
         RELEASE_JOB: {"result": "success"},
         "plan": {"result": "success"},
         "test": {"result": "success"},
     }
     calls = _run_action(
-        needs,
+        ran_all_needs,
         summary_path=summary,
         release_job=RELEASE_JOB,
         release_only="true",
@@ -334,6 +334,78 @@ def test_release_only_output_is_false_when_no_waived_job_was_actually_skipped(tm
     assert calls["failed"] == []
     assert calls["outputs"] == {"release-only": "false"}
     assert calls["summary"] == ""
+
+    # Normal planner ran and proved unit lane false (required.tests=false): release waiver waived nothing.
+    normal_lane_skip = _run_action(
+        {
+            RELEASE_JOB: {"result": "success"},
+            "select-tests": {"result": "success"},
+            "tests": {"result": "skipped"},
+            "metadata": {"result": "success"},
+        },
+        summary_path=summary,
+        planner="select-tests",
+        lanes='{"unit": false}',
+        lane_jobs='{"tests": ["unit"]}',
+        release_job=RELEASE_JOB,
+        release_only="true",
+        release_waive='["select-tests", "tests"]',
+    )
+    assert normal_lane_skip["failed"] == []
+    assert normal_lane_skip["outputs"] == {"release-only": "false"}
+    assert normal_lane_skip["summary"] == ""
+
+    # Plain gate regular PR: early classifier skipped, normal required jobs succeeded.
+    plain_regular = _run_action(
+        {RELEASE_JOB: {"result": "skipped"}, "plan": {"result": "success"}, "test": {"result": "success"}},
+        summary_path=summary,
+        release_job=RELEASE_JOB,
+        release_only="",
+        release_waive=SHARED_WAIVE,
+    )
+    assert plain_regular["failed"] == []
+    assert plain_regular["outputs"] == {"release-only": "false"}
+    assert plain_regular["summary"] == ""
+
+
+def test_release_waiver_accepts_when_required_planner_is_waived_and_downstream_required_is_false(tmp_path: Path) -> None:
+    """INVARIANT (I4): When a required planner is release-waived, skipped downstream jobs in release-waive are included."""
+    summary = tmp_path / "summary.md"
+    needs = {
+        RELEASE_JOB: {"result": "success"},
+        "plan": {"result": "skipped"},
+        "test": {"result": "skipped"},
+        "metadata": {"result": "success"},
+    }
+    calls = _run_action(
+        needs,
+        summary_path=summary,
+        required=json.dumps({RELEASE_JOB: False, "plan": True, "test": False, "metadata": True}),
+        release_job=RELEASE_JOB,
+        release_only="true",
+        release_waive=SHARED_WAIVE,
+    )
+    assert calls["failed"] == []
+    assert calls["outputs"] == {"release-only": "true"}
+    assert "- Waived skipped jobs: `plan`, `test`" in calls["summary"]
+
+
+def test_legacy_core_without_set_output_remains_compatible() -> None:
+    """INVARIANT: Direct callers passing a legacy core object without setOutput continue to work."""
+    script = r"""
+    const { run } = require(process.argv[1]);
+    const calls = { failed: [], info: [] };
+    run({ VALIDATION_NEEDS: JSON.stringify({ tests: { result: 'success' } }) }, {
+      setFailed: m => calls.failed.push(m),
+      info: m => calls.info.push(m),
+    });
+    console.log(JSON.stringify(calls));
+    """
+    result = subprocess.run(["node", "-e", script, str(GATE)], capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == {
+        "failed": [],
+        "info": ["Validation gate passed: 1 prerequisite jobs succeeded."],
+    }
 
 
 def test_release_waiver_summary_reports_only_actually_skipped_waived_jobs(tmp_path: Path) -> None:
@@ -456,7 +528,22 @@ def test_release_waiver_works_with_lane_jobs_for_both_release_and_regular_prs(tm
     assert regular["outputs"] == {"release-only": "false"}
     assert regular["summary"] == ""
 
-    # Classifier inside the planner itself: planner remains mandatory and cannot be skipped.
+    # Classifier inside the planner itself: accepted when planner succeeds with release-only='true',
+    # and mandatory (cannot be skipped) when planner is skipped.
+    planner_as_classifier_accepted = _run_action(
+        {"select-tests": {"result": "success"}, "tests": {"result": "skipped"}},
+        summary_path=tmp_path / "planner-classifier.md",
+        planner="select-tests",
+        lanes="{}",
+        lane_jobs='{"tests": ["unit"]}',
+        release_job="select-tests",
+        release_only="true",
+        release_waive='["tests"]',
+    )
+    assert planner_as_classifier_accepted["failed"] == []
+    assert planner_as_classifier_accepted["outputs"] == {"release-only": "true"}
+    assert "- Waived skipped jobs: `tests`" in planner_as_classifier_accepted["summary"]
+
     planner_as_classifier_skipped = _run_action(
         {"select-tests": {"result": "skipped"}, "tests": {"result": "success"}},
         planner="select-tests",
@@ -478,8 +565,14 @@ def test_release_waiver_works_with_lane_jobs_for_both_release_and_regular_prs(tm
         pytest.param(
             {"plan": {"result": "success"}},
             {"release_only": "true"},
-            "release-only cannot be true without release-job and release-waive",
+            "release-only requires release-job and release-waive",
             id="release-only-true-without-config",
+        ),
+        pytest.param(
+            {"plan": {"result": "success"}},
+            {"release_only": "unknown"},
+            "release-only requires release-job and release-waive",
+            id="release-only-unknown-without-config",
         ),
         pytest.param(
             {"plan": {"result": "skipped"}},
@@ -652,18 +745,20 @@ def test_real_release_scope_to_validation_gate_shared_positive_case(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    "control",
+    ("control", "expected_producer", "expected_failure"),
     [
-        "extra-code-change",
-        "api-proof-failed",
-        "stale-base-tip",
-        "rerun-attempt",
-        "failed-test-job",
-        "failed-metadata-job",
-        "missing-waive-job",
+        ("extra-code-change", "false", "plan was skipped but is required; test was skipped but is required"),
+        ("api-proof-failed", "false", "plan was skipped but is required; test was skipped but is required"),
+        ("stale-base-tip", "false", "plan was skipped but is required; test was skipped but is required"),
+        ("rerun-attempt", "false", "plan was skipped but is required; test was skipped but is required"),
+        ("failed-test-job", "true", "test failed"),
+        ("failed-metadata-job", "true", "metadata failed"),
+        ("missing-waive-job", "true", "Validation gate configuration error: release-waive references jobs not in needs: nonexistent"),
     ],
 )
-def test_real_release_scope_to_validation_gate_negative_controls_block_bypass(tmp_path: Path, control: str) -> None:
+def test_real_release_scope_to_validation_gate_negative_controls_block_bypass(
+    tmp_path: Path, control: str, expected_producer: str, expected_failure: str
+) -> None:
     """Negative controls: failed proof, stale base, reruns, code edits, missing jobs, or failed checks cannot bypass required work."""
     repo = tmp_path / "repo"
     base, pr_head, merge_sha = release_scope_tests._make_python_release_repo(
@@ -701,7 +796,7 @@ def test_real_release_scope_to_validation_gate_negative_controls_block_bypass(tm
         metadata_result=metadata_result,
         release_waive=release_waive,
     )
-    expected_producer = "true" if control in {"failed-test-job", "failed-metadata-job", "missing-waive-job"} else "false"
     assert producer_outputs == {"release-only": expected_producer}
     assert gate_calls["outputs"] == {"release-only": "false"}
     assert len(gate_calls["failed"]) == 1
+    assert expected_failure in gate_calls["failed"][0]

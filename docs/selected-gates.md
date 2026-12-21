@@ -78,9 +78,10 @@ and fails closed on every unsafe configuration:
   cancelled, missing, or unknown job results, the classifier job itself, and
   required prerequisites outside `release-waive` are never waived.
 - `steps.gate.outputs.release-only` is `'true'` only when the gate passes with
-  an accepted release waiver that actually waived at least one skipped job;
-  otherwise it is `'false'`. Downstream status publishers can read that output to
-  publish a truthful non-reusable skip description instead of reusable test proof.
+  an accepted release waiver that actually waived at least one required skipped
+  job in `release-waive`; otherwise it is `'false'`. Downstream status publishers
+  can read that output to publish a truthful non-reusable skip description instead
+  of reusable test proof.
 - When a release waiver is accepted, the action appends a truthful step summary
   listing the classifier, waived skipped jobs, and succeeded prerequisites, and
   noting that skipped jobs do not prove test or scan execution.
