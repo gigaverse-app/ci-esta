@@ -5,29 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from tests.testing.git_repo import commit, write
+from tests.testing.git_repo import commit, git, merge_pr, write
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "actions/resolve-lane-evidence/release_version.py"
 PYTHON = sys.executable
 
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "core.hooksPath=",
-            *args,
-        ],
-        text=True,
-    ).strip()
+BASE_SERVICES_MANIFEST = {
+    ".releases/alpha_service": "1.1.0",
+    ".releases/beta-worker": "0.1.0",
+    ".releases/gamma.api": "2.0.0",
+}
 
 
 def _init_repo(root: Path) -> None:
@@ -39,21 +27,11 @@ def _commit_tree_with_entry(repo: Path, path: str, mode: str, blob_bytes: bytes,
         ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
         input=blob_bytes,
     ).decode("utf-8").strip()
-    _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{path}")
-    tree = _git(repo, "write-tree")
-    new_head = _git(repo, "commit-tree", tree, "-p", parent, "-m", f"update {path}")
-    _git(repo, "reset", "--hard", "-q", new_head)
+    git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{path}")
+    tree = git(repo, "write-tree")
+    new_head = git(repo, "commit-tree", tree, "-p", parent, "-m", f"update {path}")
+    git(repo, "reset", "--hard", "-q", new_head)
     return new_head
-
-
-def _create_pr_merge(repo: Path, base: str, mutate) -> tuple[str, str]:
-    _git(repo, "checkout", "-q", "-b", "release-please--branches--main", base)
-    mutate()
-    pr_head = commit(repo, "chore(main): release")
-    _git(repo, "checkout", "-q", "main")
-    _git(repo, "merge", "--no-ff", "--no-edit", "-q", pr_head)
-    merge_sha = _git(repo, "rev-parse", "HEAD")
-    return pr_head, merge_sha
 
 
 def _run_classifier(repo: Path, base: str, head: str, *extra: str) -> dict:
@@ -65,6 +43,27 @@ def _run_classifier(repo: Path, base: str, head: str, *extra: str) -> dict:
         text=True,
     )
     return json.loads(result.stdout)
+
+
+def _setup_services_repo(root: Path) -> tuple[str, dict[str, str]]:
+    _init_repo(root)
+    write(root, ".release-please-manifest.json", json.dumps(BASE_SERVICES_MANIFEST, indent=2) + "\n")
+    write(root, "release-please-config.json", '{"packages": {}}\n')
+    write(root, ".releases/alpha_service/version.txt", "1.1.0\n")
+    write(root, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.1.0\n")
+    write(root, ".releases/beta-worker/version.txt", "0.1.0\n")
+    write(root, ".releases/gamma.api/version.txt", "2.0.0\n")
+    write(root, ".releases/gamma.api/CHANGELOG.md", "# Changelog\n\n## 2.0.0\n")
+    base = commit(root, "base")
+    head_manifest = dict(BASE_SERVICES_MANIFEST)
+    head_manifest[".releases/alpha_service"] = "1.2.0"
+    return base, head_manifest
+
+
+def _write_alpha_bump(root: Path, head_manifest: dict[str, str]) -> None:
+    write(root, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
+    write(root, ".releases/alpha_service/version.txt", "1.2.0\n")
+    write(root, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.2.0\n* feat: bump\n")
 
 
 @pytest.mark.parametrize("root_source", ["editable", "virtual"])
@@ -240,8 +239,8 @@ def test_tracked_cache_mutation_breaks_classification_and_untracked_ignored_cach
     assert _run_classifier(tmp_path, base, head) == {"version_only": False}
 
     # Fix: untrack .test-impact/cache.sqlite3 and ignore .test-impact/ in .gitignore.
-    _git(tmp_path, "checkout", "--", ".test-impact/cache.sqlite3")
-    _git(tmp_path, "rm", "--cached", "-q", ".test-impact/cache.sqlite3")
+    git(tmp_path, "checkout", "--", ".test-impact/cache.sqlite3")
+    git(tmp_path, "rm", "--cached", "-q", ".test-impact/cache.sqlite3")
     write(tmp_path, ".gitignore", ".venv/\n.test-impact/\n")
     fixed_base = commit(tmp_path, "fix: untrack and ignore .test-impact cache")
 
@@ -252,7 +251,7 @@ def test_tracked_cache_mutation_breaks_classification_and_untracked_ignored_cach
     fixed_head = commit(tmp_path, "chore(main): release 1.46.0")
 
     (tmp_path / ".test-impact/cache.sqlite3").write_bytes(b"SQLite format 3\x00mutated-again")
-    assert _git(tmp_path, "status", "--porcelain", "--untracked-files=no") == ""
+    assert git(tmp_path, "status", "--porcelain", "--untracked-files=no") == ""
     assert _run_classifier(tmp_path, fixed_base, fixed_head) == {"version_only": True, "version": "1.46.0"}
 
 
@@ -290,31 +289,27 @@ def test_pr_merge_verification_requires_exact_two_parent_merge_and_supports_dept
         write(origin, ".release-please-manifest.json", '{".": "1.1.0"}\n')
         write(origin, "CHANGELOG.md", "# Changelog\n## 1.1.0\n")
 
-    pr_head, merge_sha = _create_pr_merge(origin, base, bump)
+    pr_head, merge_sha = merge_pr(origin, base=base, mutate=bump)
 
     assert _run_classifier(origin, base, merge_sha, "--profile", "python", "--pr-head", pr_head) == {
         "version_only": True,
         "version": "1.1.0",
     }
-    # Wrong pr-head fails closed.
     assert _run_classifier(origin, base, merge_sha, "--profile", "python", "--pr-head", base) == {
         "version_only": False,
     }
-    # Direct checkout of PR head (single parent) fails closed when --pr-head is enforced.
-    _git(origin, "checkout", "-q", pr_head)
+    git(origin, "checkout", "-q", pr_head)
     assert _run_classifier(origin, base, pr_head, "--profile", "python", "--pr-head", pr_head) == {
         "version_only": False,
     }
-    _git(origin, "checkout", "-q", "main")
+    git(origin, "checkout", "-q", "main")
 
-    # Shallow depth-1 clone lacks merge parents and must fail closed.
     depth1 = tmp_path / "depth1"
     subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin.as_posix()}", str(depth1)], check=True)
     assert _run_classifier(depth1, base, merge_sha, "--profile", "python", "--pr-head", pr_head) == {
         "version_only": False,
     }
 
-    # Shallow depth-2 clone includes both merge parents and classifies cleanly.
     depth2 = tmp_path / "depth2"
     subprocess.run(["git", "clone", "-q", "--depth", "2", f"file://{origin.as_posix()}", str(depth2)], check=True)
     assert _run_classifier(depth2, base, merge_sha, "--profile", "python", "--pr-head", pr_head) == {
@@ -324,108 +319,97 @@ def test_pr_merge_verification_requires_exact_two_parent_merge_and_supports_dept
 
 
 @pytest.mark.parametrize(
-    "case, expected",
+    "case, expected_versions",
     [
-        ("single-service", True),
-        ("multi-service-with-first-changelog", True),
-        ("no-trailing-newline-version", True),
-        ("add-new-service", False),
-        ("remove-service", False),
-        ("config-change", False),
-        ("extra-file-under-service", False),
-        ("delete-changelog", False),
-        ("unbumped-service-changelog", False),
-        ("unbumped-service-version", False),
-        ("missing-version-file-update", False),
-        ("mismatched-version-file", False),
-        ("version-file-extra-comment", False),
-        ("version-file-leading-space", False),
-        ("version-decrease", False),
-        ("mixed-increase-and-decrease", False),
-        ("unchanged-manifest", False),
-        ("prerelease-version", False),
-        ("leading-zero-version", False),
-        ("root-manifest-key", False),
-        ("nested-manifest-key", False),
-        ("duplicate-manifest-key", False),
-        ("source-change", False),
-        ("pyproject-change", False),
-        ("workflow-change", False),
-        ("executable-version-file", False),
-        ("executable-changelog", False),
-        ("symlink-changelog", False),
-        ("binary-modified-changelog", False),
-        ("binary-added-changelog", False),
+        ("single-service", {".releases/alpha_service": "1.2.0"}),
+        (
+            "multi-service-with-first-changelog",
+            {".releases/alpha_service": "1.2.0", ".releases/beta-worker": "0.2.0"},
+        ),
+        ("no-trailing-newline-version", {".releases/alpha_service": "1.2.0"}),
     ],
 )
-def test_services_profile_accepts_only_strict_service_release_transitions(tmp_path, case, expected):
-    """INVARIANT: services profile accepts only manifest + version.txt + CHANGELOG.md bumps for existing services."""
-    _init_repo(tmp_path)
-    base_manifest = {
-        ".releases/alpha_service": "1.1.0",
-        ".releases/beta-worker": "0.1.0",
-        ".releases/gamma.api": "2.0.0",
-    }
-    write(tmp_path, ".release-please-manifest.json", json.dumps(base_manifest, indent=2) + "\n")
-    write(tmp_path, "release-please-config.json", '{"packages": {}}\n')
-    write(tmp_path, ".releases/alpha_service/version.txt", "1.1.0\n")
-    write(tmp_path, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.1.0\n")
-    write(tmp_path, ".releases/beta-worker/version.txt", "0.1.0\n")
-    write(tmp_path, ".releases/gamma.api/version.txt", "2.0.0\n")
-    write(tmp_path, ".releases/gamma.api/CHANGELOG.md", "# Changelog\n\n## 2.0.0\n")
-    base = commit(tmp_path, "base")
-
-    head_manifest = dict(base_manifest)
-    head_manifest[".releases/alpha_service"] = "1.2.0"
-
-    def write_default_alpha():
-        write(tmp_path, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
-        write(tmp_path, ".releases/alpha_service/version.txt", "1.2.0\n")
-        write(tmp_path, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.2.0\n* feat: bump\n")
-
+def test_services_profile_accepts_valid_service_release_transitions(tmp_path, case, expected_versions):
+    """INVARIANT: services profile accepts manifest + version.txt + M/A CHANGELOG.md bumps for existing services."""
+    base, head_manifest = _setup_services_repo(tmp_path)
     if case == "single-service":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
     elif case == "multi-service-with-first-changelog":
         head_manifest[".releases/beta-worker"] = "0.2.0"
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/beta-worker/version.txt", "0.2.0\n")
         write(tmp_path, ".releases/beta-worker/CHANGELOG.md", "# Changelog\n\n## 0.2.0\n* feat: initial\n")
     elif case == "no-trailing-newline-version":
         write(tmp_path, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
         write(tmp_path, ".releases/alpha_service/version.txt", "1.2.0")
-    elif case == "add-new-service":
+    head = commit(tmp_path, f"case {case}")
+    value = _run_classifier(tmp_path, base, head, "--profile", "services")
+    assert value == {"version_only": True, "versions": expected_versions}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "add-new-service",
+        "remove-service",
+        "config-change",
+        "extra-file-under-service",
+        "delete-changelog",
+        "unbumped-service-changelog",
+        "unbumped-service-version",
+        "missing-version-file-update",
+        "mismatched-version-file",
+        "version-file-extra-comment",
+        "version-file-leading-space",
+        "version-decrease",
+        "mixed-increase-and-decrease",
+        "unchanged-manifest",
+        "prerelease-version",
+        "leading-zero-version",
+        "root-manifest-key",
+        "nested-manifest-key",
+        "duplicate-manifest-key",
+        "source-change",
+        "pyproject-change",
+        "workflow-change",
+    ],
+)
+def test_services_profile_rejects_structural_content_and_version_violations(tmp_path, case):
+    """INVARIANT: Any structural, config, unbumped-service, non-semver, or extra-content edit fails closed."""
+    base, head_manifest = _setup_services_repo(tmp_path)
+    if case == "add-new-service":
         head_manifest[".releases/delta_service"] = "0.1.0"
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/delta_service/version.txt", "0.1.0\n")
     elif case == "remove-service":
         del head_manifest[".releases/gamma.api"]
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
     elif case == "config-change":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, "release-please-config.json", '{"packages": {".releases/alpha_service": {}}}\n')
     elif case == "extra-file-under-service":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/alpha_service/notes.md", "extra\n")
     elif case == "delete-changelog":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         (tmp_path / ".releases/alpha_service/CHANGELOG.md").unlink()
     elif case == "unbumped-service-changelog":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/gamma.api/CHANGELOG.md", "# Changelog\n## 2.0.0\nedit\n")
     elif case == "unbumped-service-version":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/gamma.api/version.txt", "2.0.1\n")
     elif case == "missing-version-file-update":
         write(tmp_path, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
         write(tmp_path, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.2.0\n")
     elif case == "mismatched-version-file":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/alpha_service/version.txt", "1.3.0\n")
     elif case == "version-file-extra-comment":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/alpha_service/version.txt", "1.2.0\n# extra\n")
     elif case == "version-file-leading-space":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/alpha_service/version.txt", " 1.2.0\n")
     elif case == "version-decrease":
         head_manifest[".releases/alpha_service"] = "1.0.0"
@@ -433,7 +417,7 @@ def test_services_profile_accepts_only_strict_service_release_transitions(tmp_pa
         write(tmp_path, ".releases/alpha_service/version.txt", "1.0.0\n")
     elif case == "mixed-increase-and-decrease":
         head_manifest[".releases/gamma.api"] = "1.9.0"
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".releases/gamma.api/version.txt", "1.9.0\n")
     elif case == "unchanged-manifest":
         write(tmp_path, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.1.0\nedit\n")
@@ -447,12 +431,12 @@ def test_services_profile_accepts_only_strict_service_release_transitions(tmp_pa
         write(tmp_path, ".releases/alpha_service/version.txt", "01.2.0\n")
     elif case == "root-manifest-key":
         head_manifest["."] = "1.0.0"
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
     elif case == "nested-manifest-key":
         head_manifest[".releases/a/b"] = "1.0.0"
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
     elif case == "duplicate-manifest-key":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(
             tmp_path,
             ".release-please-manifest.json",
@@ -460,18 +444,35 @@ def test_services_profile_accepts_only_strict_service_release_transitions(tmp_pa
             '  ".releases/beta-worker": "0.1.0",\n  ".releases/gamma.api": "2.0.0"\n}\n',
         )
     elif case == "source-change":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, "src/app.py", "x = 1\n")
     elif case == "pyproject-change":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, "pyproject.toml", '[project]\nname = "example"\nversion = "1.2.0"\n')
     elif case == "workflow-change":
-        write_default_alpha()
+        _write_alpha_bump(tmp_path, head_manifest)
         write(tmp_path, ".github/workflows/ci.yml", "name: CI\n")
-    else:
-        write_default_alpha()
 
     head = commit(tmp_path, f"case {case}")
+    assert _run_classifier(tmp_path, base, head, "--profile", "services") == {"version_only": False}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "executable-version-file",
+        "executable-changelog",
+        "symlink-changelog",
+        "binary-modified-changelog",
+        "binary-added-changelog",
+    ],
+)
+def test_services_profile_rejects_file_mode_symlink_and_binary_changes(tmp_path, case):
+    """INVARIANT: File mode, symlink, or binary edits in service release metadata fail closed."""
+    base, head_manifest = _setup_services_repo(tmp_path)
+    _write_alpha_bump(tmp_path, head_manifest)
+    commit(tmp_path, "valid alpha bump")
+
     if case == "executable-version-file":
         head = _commit_tree_with_entry(tmp_path, ".releases/alpha_service/version.txt", "100755", b"1.2.0\n", base)
     elif case == "executable-changelog":
@@ -484,22 +485,16 @@ def test_services_profile_accepts_only_strict_service_release_transitions(tmp_pa
         head = _commit_tree_with_entry(
             tmp_path, ".releases/alpha_service/CHANGELOG.md", "100644", b"# Changelog\x00\n", base
         )
-    elif case == "binary-added-changelog":
+    else:
         head_manifest[".releases/beta-worker"] = "0.2.0"
         write(tmp_path, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
         write(tmp_path, ".releases/beta-worker/version.txt", "0.2.0\n")
-        _git(tmp_path, "add", "-A")
+        git(tmp_path, "add", "-A")
         head = _commit_tree_with_entry(
             tmp_path, ".releases/beta-worker/CHANGELOG.md", "100644", b"# Changelog\x00\n", base
         )
 
-    value = _run_classifier(tmp_path, base, head, "--profile", "services")
-    assert value["version_only"] is expected
-    if expected and case == "multi-service-with-first-changelog":
-        assert value["versions"] == {
-            ".releases/alpha_service": "1.2.0",
-            ".releases/beta-worker": "0.2.0",
-        }
+    assert _run_classifier(tmp_path, base, head, "--profile", "services") == {"version_only": False}
 
 
 def test_release_normalization_keeps_every_non_version_tool_input(tmp_path):

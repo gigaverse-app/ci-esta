@@ -11,6 +11,7 @@ const BRANCH = 'release-please--branches--main';
 function baseContext() {
   return {
     eventName: 'pull_request',
+    ref: 'refs/pull/42/merge',
     sha: MERGE_SHA,
     repo: { owner: 'org', repo: 'project' },
     payload: {
@@ -18,6 +19,7 @@ function baseContext() {
       pull_request: {
         number: 42,
         state: 'open',
+        merged: false,
         mergeable: true,
         merge_commit_sha: MERGE_SHA,
         labels: [{ name: 'autorelease: pending' }],
@@ -58,7 +60,7 @@ test('isSameRepository enforces matching full_name and repository id', () => {
   );
 });
 
-test('pre-API rejection avoids GitHub calls on retries, forks, and overrides', async () => {
+test('pre-API rejection avoids GitHub calls on retries, forks, wrong ref, and overrides', async () => {
   let called = false;
   const github = strictGithub({
     repos: {
@@ -75,6 +77,13 @@ test('pre-API rejection avoids GitHub calls on retries, forks, and overrides', a
     github, context: baseContext(), core, profile: 'python', branch: BRANCH, sha: MERGE_SHA, attempt: '2',
   });
   assert.equal(retry.releaseOnly, false);
+
+  const wrongRefCtx = baseContext();
+  wrongRefCtx.ref = `refs/heads/${BRANCH}`;
+  const wrongRef = await classifyReleaseScope({
+    github, context: wrongRefCtx, core, profile: 'python', branch: BRANCH, sha: MERGE_SHA, attempt: '1',
+  });
+  assert.equal(wrongRef.releaseOnly, false);
 
   const forkCtx = baseContext();
   forkCtx.payload.pull_request.head.repo.full_name = 'other/project';

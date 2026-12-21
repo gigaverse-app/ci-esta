@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.testing.git_repo import commit, write
+from tests.testing.git_repo import commit, git, merge_pr, write
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION_DIR = ROOT / "actions/release-scope"
@@ -18,27 +18,12 @@ RELEASE_BRANCH = "release-please--branches--main"
 OWNER = "example-org"
 REPO = "example-repo"
 FULL_REPO = f"{OWNER}/{REPO}"
+PR_NUMBER = 361
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "core.hooksPath=",
-            *args,
-        ],
-        text=True,
-    ).strip()
-
-
-def _make_python_release_repo(root: Path, *, default_branch: str = "main", extra_change: bool = False) -> tuple[str, str, str]:
+def _make_python_release_repo(
+    root: Path, *, default_branch: str = "main", extra_change: bool = False
+) -> tuple[str, str, str]:
     subprocess.run(["git", "init", "-q", "-b", default_branch, str(root)], check=True)
     project = '[project]\nname = "example-pkg"\nversion = "1.44.1"\n'
     lock = 'version = 1\n[[package]]\nname = "example-pkg"\nversion = "1.44.1"\nsource = { editable = "." }\n'
@@ -48,18 +33,22 @@ def _make_python_release_repo(root: Path, *, default_branch: str = "main", extra
     write(root, "CHANGELOG.md", "# Changelog\n")
     base = commit(root, "base")
 
-    _git(root, "checkout", "-q", "-b", RELEASE_BRANCH, base)
-    write(root, "pyproject.toml", project.replace("1.44.1", "1.45.0"))
-    write(root, "uv.lock", lock.replace("1.44.1", "1.45.0"))
-    write(root, ".release-please-manifest.json", '{".": "1.45.0"}\n')
-    write(root, "CHANGELOG.md", "# Changelog\n## 1.45.0\n")
-    if extra_change:
-        write(root, "src/feature.py", "changed = True\n")
-    pr_head = commit(root, "chore(main): release 1.45.0")
+    def mutate() -> None:
+        write(root, "pyproject.toml", project.replace("1.44.1", "1.45.0"))
+        write(root, "uv.lock", lock.replace("1.44.1", "1.45.0"))
+        write(root, ".release-please-manifest.json", '{".": "1.45.0"}\n')
+        write(root, "CHANGELOG.md", "# Changelog\n## 1.45.0\n")
+        if extra_change:
+            write(root, "src/feature.py", "changed = True\n")
 
-    _git(root, "checkout", "-q", default_branch)
-    _git(root, "merge", "--no-ff", "--no-edit", "-q", pr_head)
-    merge_sha = _git(root, "rev-parse", "HEAD")
+    pr_head, merge_sha = merge_pr(
+        root,
+        base=base,
+        mutate=mutate,
+        base_branch=default_branch,
+        head_branch=RELEASE_BRANCH,
+        message="chore(main): release 1.45.0",
+    )
     return base, pr_head, merge_sha
 
 
@@ -75,23 +64,27 @@ def _make_services_release_repo(root: Path, *, extra_change: bool = False) -> tu
     write(root, ".releases/beta_worker/version.txt", "0.1.0\n")
     base = commit(root, "base")
 
-    _git(root, "checkout", "-q", "-b", RELEASE_BRANCH, base)
-    head_manifest = {
-        ".releases/alpha_service": "1.1.0",
-        ".releases/beta_worker": "0.2.0",
-    }
-    write(root, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
-    write(root, ".releases/alpha_service/version.txt", "1.1.0\n")
-    write(root, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.1.0\n")
-    write(root, ".releases/beta_worker/version.txt", "0.2.0\n")
-    write(root, ".releases/beta_worker/CHANGELOG.md", "# Changelog\n\n## 0.2.0\n")
-    if extra_change:
-        write(root, "release-please-config.json", '{"packages": {}}\n')
-    pr_head = commit(root, "chore: release main")
+    def mutate() -> None:
+        head_manifest = {
+            ".releases/alpha_service": "1.1.0",
+            ".releases/beta_worker": "0.2.0",
+        }
+        write(root, ".release-please-manifest.json", json.dumps(head_manifest, indent=2) + "\n")
+        write(root, ".releases/alpha_service/version.txt", "1.1.0\n")
+        write(root, ".releases/alpha_service/CHANGELOG.md", "# Changelog\n\n## 1.1.0\n")
+        write(root, ".releases/beta_worker/version.txt", "0.2.0\n")
+        write(root, ".releases/beta_worker/CHANGELOG.md", "# Changelog\n\n## 0.2.0\n")
+        if extra_change:
+            write(root, "release-please-config.json", '{"packages": {}}\n')
 
-    _git(root, "checkout", "-q", "main")
-    _git(root, "merge", "--no-ff", "--no-edit", "-q", pr_head)
-    merge_sha = _git(root, "rev-parse", "HEAD")
+    pr_head, merge_sha = merge_pr(
+        root,
+        base=base,
+        mutate=mutate,
+        base_branch="main",
+        head_branch=RELEASE_BRANCH,
+        message="chore: release main",
+    )
     return base, pr_head, merge_sha
 
 
@@ -167,10 +160,18 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', process.env
     return json.loads(completed.stdout)
 
 
-def _valid_fixture(base: str, pr_head: str, merge_sha: str, *, default_branch: str = "main", head_branch: str = RELEASE_BRANCH):
+def _valid_fixture(
+    base: str,
+    pr_head: str,
+    merge_sha: str,
+    *,
+    default_branch: str = "main",
+    head_branch: str = RELEASE_BRANCH,
+):
     pr = {
-        "number": 361,
+        "number": PR_NUMBER,
         "state": "open",
+        "merged": False,
         "mergeable": True,
         "merge_commit_sha": merge_sha,
         "labels": [{"name": "autorelease: pending"}],
@@ -179,6 +180,7 @@ def _valid_fixture(base: str, pr_head: str, merge_sha: str, *, default_branch: s
     }
     context = {
         "eventName": "pull_request",
+        "ref": f"refs/pull/{PR_NUMBER}/merge",
         "sha": merge_sha,
         "repo": {"owner": OWNER, "repo": REPO},
         "payload": {
@@ -231,6 +233,28 @@ def test_release_scope_action_honors_non_main_default_branch(tmp_path: Path) -> 
     assert outputs == {"release-only": "true"}
 
 
+@pytest.mark.parametrize("depth, expected", [("1", "false"), ("2", "true")])
+def test_release_scope_action_requires_both_merge_parents_in_shallow_checkouts(
+    tmp_path: Path, depth: str, expected: str
+) -> None:
+    """INVARIANT: End-to-end action fails closed on fetch-depth: 1 and succeeds on fetch-depth: 2."""
+    origin = tmp_path / "origin"
+    base, pr_head, merge_sha = _make_python_release_repo(origin)
+    clone = tmp_path / f"depth-{depth}"
+    subprocess.run(["git", "clone", "-q", "--depth", depth, f"file://{origin.as_posix()}", str(clone)], check=True)
+    context, live = _valid_fixture(base, pr_head, merge_sha)
+    outputs = _run_action(
+        clone,
+        profile="python",
+        branch=RELEASE_BRANCH,
+        sha=merge_sha,
+        attempt="1",
+        context=context,
+        live=live,
+    )
+    assert outputs == {"release-only": expected}
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -241,6 +265,7 @@ def test_release_scope_action_honors_non_main_default_branch(tmp_path: Path) -> 
         "event-push",
         "event-workflow-dispatch",
         "event-schedule",
+        "wrong-workflow-ref",
         "retry-attempt-2",
         "payload-fork",
         "payload-deleted-fork",
@@ -258,6 +283,7 @@ def test_release_scope_action_honors_non_main_default_branch(tmp_path: Path) -> 
         "stale-default-branch-tip",
         "default-branch-renamed",
         "closed-pr",
+        "merged-pr",
         "api-error-pulls",
         "api-error-branch",
         "api-error-repo",
@@ -289,6 +315,8 @@ def test_release_scope_action_fails_closed_on_every_unsafe_or_uncertain_conditio
         context["eventName"] = "workflow_dispatch"
     elif scenario == "event-schedule":
         context["eventName"] = "schedule"
+    elif scenario == "wrong-workflow-ref":
+        context["ref"] = f"refs/heads/{RELEASE_BRANCH}"
     elif scenario == "retry-attempt-2":
         attempt = "2"
     elif scenario == "payload-fork":
@@ -325,6 +353,8 @@ def test_release_scope_action_fails_closed_on_every_unsafe_or_uncertain_conditio
         live["repo"]["default_branch"] = "develop"
     elif scenario == "closed-pr":
         live["pull"]["state"] = "closed"
+    elif scenario == "merged-pr":
+        live["pull"]["merged"] = True
     elif scenario == "api-error-pulls":
         live["apiError"] = "pulls.get"
     elif scenario == "api-error-branch":
@@ -332,7 +362,7 @@ def test_release_scope_action_fails_closed_on_every_unsafe_or_uncertain_conditio
     elif scenario == "api-error-repo":
         live["apiError"] = "repos.get"
     elif scenario == "checked-out-head-not-merge":
-        _git(tmp_path, "checkout", "-q", pr_head)
+        git(tmp_path, "checkout", "-q", pr_head)
     elif scenario == "dirty-tracked-checkout":
         write(tmp_path, "CHANGELOG.md", "# mutated in working tree\n")
 

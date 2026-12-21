@@ -34,6 +34,161 @@ function reject(core, reason, warn = false) {
   return { releaseOnly: false, reason };
 }
 
+function validateEventPayload({ context, profile, branch, sha, attempt }) {
+  if (typeof profile !== 'string' || !VALID_PROFILES.has(profile)) {
+    return { error: `unsupported profile ${JSON.stringify(profile)}` };
+  }
+  if (typeof branch !== 'string' || !BRANCH_RE.test(branch)) {
+    return { error: 'expected branch input must be a non-empty exact branch ref' };
+  }
+  // INVARIANT: Only first-attempt pull_request runs are eligible; reruns and non-PR triggers run normal CI.
+  if (context?.eventName !== 'pull_request') {
+    return { error: `event ${JSON.stringify(context?.eventName)} is not pull_request` };
+  }
+  if (String(attempt) !== '1') {
+    return { error: `run attempt ${JSON.stringify(attempt)} is not first attempt` };
+  }
+
+  const owner = context?.repo?.owner;
+  const repo = context?.repo?.repo;
+  if (typeof owner !== 'string' || !owner || typeof repo !== 'string' || !repo) {
+    return { error: 'missing repository context' };
+  }
+  const repository = `${owner}/${repo}`;
+  const payloadPr = context?.payload?.pull_request;
+  const prNumber = payloadPr?.number;
+  if (!Number.isInteger(prNumber) || prNumber <= 0) {
+    return { error: 'missing pull request number' };
+  }
+
+  const expectedRef = `refs/pull/${prNumber}/merge`;
+  if (context?.ref !== expectedRef) {
+    return { error: `workflow ref ${JSON.stringify(context?.ref)} is not ${expectedRef}` };
+  }
+
+  const mergeSha = sha || context?.sha;
+  const expectedBaseSha = payloadPr?.base?.sha;
+  const expectedHeadSha = payloadPr?.head?.sha;
+  const payloadDefaultBranch = context?.payload?.repository?.default_branch;
+  if (!SHA_RE.test(mergeSha || '') || !SHA_RE.test(expectedBaseSha || '') || !SHA_RE.test(expectedHeadSha || '')) {
+    return { error: 'missing or invalid base/merge/head SHA' };
+  }
+  if (typeof payloadDefaultBranch !== 'string' || !BRANCH_RE.test(payloadDefaultBranch)) {
+    return { error: 'missing default branch in repository payload' };
+  }
+
+  // INVARIANT: Reject forks, wrong head/base refs, and full-override labels before querying GitHub.
+  if (!isSameRepository(payloadPr, repository)) {
+    return { error: 'pull request is not same-repository' };
+  }
+  if (payloadPr.base?.ref !== payloadDefaultBranch) {
+    return { error: `pull request targets ${payloadPr.base?.ref}, not default branch ${payloadDefaultBranch}` };
+  }
+  if (payloadPr.head?.ref !== branch) {
+    return { error: `pull request head ref ${payloadPr.head?.ref} does not match ${branch}` };
+  }
+  if (hasOverrideLabel(payloadPr.labels) || (context?.payload?.label && hasOverrideLabel([context.payload.label]))) {
+    return { error: 'pull request payload carries a test override label' };
+  }
+
+  return {
+    ok: {
+      owner,
+      repo,
+      repository,
+      prNumber,
+      mergeSha,
+      expectedBaseSha,
+      expectedHeadSha,
+      payloadDefaultBranch,
+    },
+  };
+}
+
+async function verifyLivePullRequest({
+  github,
+  owner,
+  repo,
+  repository,
+  prNumber,
+  mergeSha,
+  expectedBaseSha,
+  expectedHeadSha,
+  payloadDefaultBranch,
+  branch,
+}) {
+  // INVARIANT: Re-verify live repository, PR, and default-branch tip against exact event SHAs to block stale runs.
+  let repoData;
+  let pull;
+  let branchData;
+  try {
+    const [repoResp, pullResp, branchResp] = await Promise.all([
+      github.rest.repos.get({ owner, repo }),
+      github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
+      github.rest.repos.getBranch({ owner, repo, branch: payloadDefaultBranch }),
+    ]);
+    repoData = repoResp?.data;
+    pull = pullResp?.data;
+    branchData = branchResp?.data;
+  } catch (error) {
+    return { error: `GitHub verification unavailable (${error.message})`, warn: true };
+  }
+
+  if (repoData?.default_branch !== payloadDefaultBranch) {
+    return { error: 'live default branch does not match event payload' };
+  }
+  if (pull?.state !== 'open' || pull?.merged === true) {
+    return { error: `live pull request state is ${JSON.stringify(pull?.state)}` };
+  }
+  if (!isSameRepository(pull, repository)) {
+    return { error: 'live pull request is not same-repository' };
+  }
+  if (pull.base?.ref !== repoData.default_branch) {
+    return { error: 'live pull request does not target the default branch' };
+  }
+  if (pull.head?.ref !== branch) {
+    return { error: 'live pull request head ref changed' };
+  }
+  if (pull.head?.sha !== expectedHeadSha) {
+    return { error: 'pull request head SHA is stale' };
+  }
+  if (pull.base?.sha !== expectedBaseSha) {
+    return { error: 'pull request base SHA is stale' };
+  }
+  if (pull.merge_commit_sha !== mergeSha) {
+    return { error: 'pull request merge commit SHA is stale or unavailable' };
+  }
+  if (pull.mergeable === false) {
+    return { error: 'pull request is not cleanly mergeable' };
+  }
+  if (branchData?.commit?.sha !== expectedBaseSha) {
+    return { error: 'default branch advanced past pull request merge base' };
+  }
+  if (hasOverrideLabel(pull.labels)) {
+    return { error: 'live pull request carries a test override label' };
+  }
+  return { ok: true };
+}
+
+function runReleaseClassifier({ actionPath, pythonCommand, cwd, baseSha, mergeSha, prHeadSha, profile }) {
+  // INVARIANT: Reuse release_version.py for the checked-out merge tree without duplicating classification logic.
+  const classifier = path.resolve(actionPath, '../resolve-lane-evidence/release_version.py');
+  try {
+    const stdout = execFileSync(
+      pythonCommand,
+      [classifier, baseSha, mergeSha, '--profile', profile, '--pr-head', prHeadSha],
+      { encoding: 'utf8', cwd, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const parsed = JSON.parse(stdout);
+    if (parsed?.version_only !== true) {
+      return { error: `git diff did not match strict ${profile} release-only rules` };
+    }
+    return { ok: true };
+  } catch (error) {
+    return { error: `release classifier failed (${error.message})`, warn: true };
+  }
+}
+
 async function classifyReleaseScope({
   github,
   context,
@@ -47,127 +202,24 @@ async function classifyReleaseScope({
   cwd = process.cwd(),
 }) {
   try {
-    if (typeof profile !== 'string' || !VALID_PROFILES.has(profile)) {
-      return reject(core, `unsupported profile ${JSON.stringify(profile)}`);
-    }
-    if (typeof branch !== 'string' || !BRANCH_RE.test(branch)) {
-      return reject(core, 'expected branch input must be a non-empty exact branch ref');
-    }
-    // INVARIANT: Only first-attempt pull_request runs are eligible; reruns and non-PR triggers run normal CI.
-    if (context?.eventName !== 'pull_request') {
-      return reject(core, `event ${JSON.stringify(context?.eventName)} is not pull_request`);
-    }
-    if (String(attempt) !== '1') {
-      return reject(core, `run attempt ${JSON.stringify(attempt)} is not first attempt`);
-    }
+    const checked = validateEventPayload({ context, profile, branch, sha, attempt });
+    if (checked.error) return reject(core, checked.error);
 
-    const owner = context?.repo?.owner;
-    const repo = context?.repo?.repo;
-    if (typeof owner !== 'string' || !owner || typeof repo !== 'string' || !repo) {
-      return reject(core, 'missing repository context');
-    }
-    const repository = `${owner}/${repo}`;
-    const payloadPr = context?.payload?.pull_request;
-    const prNumber = payloadPr?.number;
-    if (!Number.isInteger(prNumber) || prNumber <= 0) {
-      return reject(core, 'missing pull request number');
-    }
+    const live = await verifyLivePullRequest({ github, ...checked.ok, branch });
+    if (live.error) return reject(core, live.error, live.warn);
 
-    const mergeSha = sha || context?.sha;
-    const expectedBaseSha = payloadPr?.base?.sha;
-    const expectedHeadSha = payloadPr?.head?.sha;
-    const payloadDefaultBranch = context?.payload?.repository?.default_branch;
-    if (!SHA_RE.test(mergeSha || '') || !SHA_RE.test(expectedBaseSha || '') || !SHA_RE.test(expectedHeadSha || '')) {
-      return reject(core, 'missing or invalid base/merge/head SHA');
-    }
-    if (typeof payloadDefaultBranch !== 'string' || !BRANCH_RE.test(payloadDefaultBranch)) {
-      return reject(core, 'missing default branch in repository payload');
-    }
+    const classified = runReleaseClassifier({
+      actionPath,
+      pythonCommand,
+      cwd,
+      baseSha: checked.ok.expectedBaseSha,
+      mergeSha: checked.ok.mergeSha,
+      prHeadSha: checked.ok.expectedHeadSha,
+      profile,
+    });
+    if (classified.error) return reject(core, classified.error, classified.warn);
 
-    // INVARIANT: Reject forks, wrong head/base refs, and full-override labels before querying GitHub.
-    if (!isSameRepository(payloadPr, repository)) {
-      return reject(core, 'pull request is not same-repository');
-    }
-    if (payloadPr.base?.ref !== payloadDefaultBranch) {
-      return reject(core, `pull request targets ${payloadPr.base?.ref}, not default branch ${payloadDefaultBranch}`);
-    }
-    if (payloadPr.head?.ref !== branch) {
-      return reject(core, `pull request head ref ${payloadPr.head?.ref} does not match ${branch}`);
-    }
-    if (hasOverrideLabel(payloadPr.labels) || (context?.payload?.label && hasOverrideLabel([context.payload.label]))) {
-      return reject(core, 'pull request payload carries a test override label');
-    }
-
-    // INVARIANT: Re-verify live repository, PR, and default-branch tip against exact event SHAs to block stale runs.
-    let repoData;
-    let pull;
-    let branchData;
-    try {
-      const [repoResp, pullResp, branchResp] = await Promise.all([
-        github.rest.repos.get({ owner, repo }),
-        github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
-        github.rest.repos.getBranch({ owner, repo, branch: payloadDefaultBranch }),
-      ]);
-      repoData = repoResp?.data;
-      pull = pullResp?.data;
-      branchData = branchResp?.data;
-    } catch (error) {
-      return reject(core, `GitHub verification unavailable (${error.message})`, true);
-    }
-
-    if (repoData?.default_branch !== payloadDefaultBranch) {
-      return reject(core, 'live default branch does not match event payload');
-    }
-    if (pull?.state !== 'open') {
-      return reject(core, `live pull request state is ${JSON.stringify(pull?.state)}`);
-    }
-    if (!isSameRepository(pull, repository)) {
-      return reject(core, 'live pull request is not same-repository');
-    }
-    if (pull.base?.ref !== repoData.default_branch) {
-      return reject(core, 'live pull request does not target the default branch');
-    }
-    if (pull.head?.ref !== branch) {
-      return reject(core, 'live pull request head ref changed');
-    }
-    if (pull.head?.sha !== expectedHeadSha) {
-      return reject(core, 'pull request head SHA is stale');
-    }
-    if (pull.base?.sha !== expectedBaseSha) {
-      return reject(core, 'pull request base SHA is stale');
-    }
-    if (pull.merge_commit_sha !== mergeSha) {
-      return reject(core, 'pull request merge commit SHA is stale or unavailable');
-    }
-    if (pull.mergeable === false) {
-      return reject(core, 'pull request is not cleanly mergeable');
-    }
-    if (branchData?.commit?.sha !== expectedBaseSha) {
-      return reject(core, 'default branch advanced past pull request merge base');
-    }
-    if (hasOverrideLabel(pull.labels)) {
-      return reject(core, 'live pull request carries a test override label');
-    }
-
-    // INVARIANT: Reuse release_version.py for the checked-out merge tree without duplicating classification logic.
-    const classifier = path.resolve(actionPath, '../resolve-lane-evidence/release_version.py');
-    let parsed;
-    try {
-      const stdout = execFileSync(
-        pythonCommand,
-        [classifier, expectedBaseSha, mergeSha, '--profile', profile, '--pr-head', expectedHeadSha],
-        { encoding: 'utf8', cwd, stdio: ['ignore', 'pipe', 'pipe'] },
-      );
-      parsed = JSON.parse(stdout);
-    } catch (error) {
-      return reject(core, `release classifier failed (${error.message})`, true);
-    }
-
-    if (parsed?.version_only !== true) {
-      return reject(core, `git diff did not match strict ${profile} release-only rules`);
-    }
-
-    core?.info?.(`Verified ${profile} release-only pull request #${prNumber} on ${branch}`);
+    core?.info?.(`Verified ${profile} release-only pull request #${checked.ok.prNumber} on ${branch}`);
     return { releaseOnly: true, reason: `verified ${profile} release-only pull request` };
   } catch (error) {
     return reject(core, `unexpected error (${error.message})`, true);
