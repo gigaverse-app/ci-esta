@@ -10,11 +10,11 @@ from itertools import pairwise
 import httpx
 from pydantic import BaseModel
 
-from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.models import ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
+from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
 from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
 from ci_esta.ci_observability.providers import PluginRate
 from ci_esta.ci_observability.providers.base import JobEvidence
+from ci_esta.ci_observability.runner_sizing import RunnerSizingEvidenceV1, render_runner_sizing
 
 
 class CounterSeries(BaseModel):
@@ -202,27 +202,13 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
             return list(executor.map(read, jobs))
 
 
-def section(jobs: list[ObservedJobV1]) -> list[str]:
-    rows = [(j, j.cpu_allocation) for j in jobs if j.cpu_allocation]
-    if not rows:
-        return []
-    rows.sort(key=lambda pair: (pair[1].used_core_seconds is not None, pair[1].unused_core_seconds or 0), reverse=True)
-    total = sum(a.allocated_core_seconds for _, a in rows)
-    covered = sum(a.covered_seconds * a.cores for _, a in rows)
-    unused = sum(a.unused_core_seconds for _, a in rows if a.unused_core_seconds is not None)
-    details = ["Unused = covered reservation minus measured CPU time. Bursts above reservation appear as negative values. "
-               "Peak is the fastest sampled interval. Missing intervals are excluded.", "",
-               "| Job (attempt) | Pool | Reserved cores | Coverage | Used / unused core-s | Peak cores | Queue |",
-               "|---|---|---:|---:|---:|---:|---:|"]
-    for j, a in rows[:15]:
-        usage = f"{a.used_core_seconds:.0f} / {a.unused_core_seconds:.0f}" if a.covered_seconds else "unknown"
-        peak = f"{a.peak_sampled_cores:.1f}" if a.peak_sampled_cores is not None else "unknown"
-        queue = f"{j.queue_seconds:.0f} s" if j.queue_seconds is not None else "unknown"
-        details.append(f"| {markdown.cell(j.name)} ({j.run_attempt}) | {markdown.cell(a.pool)} | {a.cores:g} | "
-                       f"{a.covered_seconds/a.occupied_seconds:.0%} | {usage} | {peak} | {queue} |")
-    headline = (f"{unused:,.0f} unused core-s over {covered:,.0f} measured core-s" if covered else "CPU usage unavailable")
-    return [markdown.report_section("Runner CPU allocation", [headline, f"{covered/total:.0%} coverage of "
-                                    f"{total:,.0f} reserved core-s across {len(rows)} jobs"], details)]
+def section(
+    jobs: list[ObservedJobV1],
+    *,
+    report: CiObservabilityReportV1 | None = None,
+    sizing: RunnerSizingEvidenceV1 | None = None,
+) -> list[str]:
+    return render_runner_sizing(jobs, report=report, sizing=sizing)
 
 
 def metrics(jobs: list[ObservedJobV1]) -> list[str]:

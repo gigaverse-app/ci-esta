@@ -105,9 +105,11 @@ critical-path diagnostics are always collapsed, including reports with no tests.
   2 proven lanes reused · about 1m 33s runner time avoided (estimated)
   Environment cache hits and verified image reuse, when measured
 --------------------------------------------------------------------
-> Sharding & runner efficiency
-  Measured shards / pools · visible CPUs per pool
-  Observed pool wall time · slot occupancy
+> Shard balance · 🟢 Even finish
+  3 shards on 8 CPUs · 31s elapsed · 2.3s between first and last finish
+--------------------------------------------------------------------
+> Runner sizing · 🟡 Pytest · up to 24% lower cost
+  Tests averaged 3.2 of 8 CPUs · setup peaked at 7.9
 --------------------------------------------------------------------
 > CI time and cost
   merge-ready in 2m 9s · 17 rounded runner-min

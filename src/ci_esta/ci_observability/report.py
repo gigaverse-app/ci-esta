@@ -654,10 +654,10 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
                     "The runner badge includes all attempts; CI gates passed describes the latest attempt.", ""]
     sharding = render_sharding(report)
     from ci_esta.ci_observability import allocation
-    sections += allocation.section(report.billing_jobs)
+    runner_sizing = allocation.section(report.billing_jobs, report=report)
     for data in read_evidence(report):
         sections += data.section(report.billing_jobs)
-    sections += [render_avoided_work(report), *([sharding] if sharding else []),
+    sections += [render_avoided_work(report), *([sharding] if sharding else []), *runner_sizing,
                  markdown.report_section("CI time and cost", [],
                                          ["Configured CI gates only. Reviews, draft status, conflicts and deployment decisions are not assessed.", "",
                                           ("Runner time is elapsed usage. Estimates follow each provider’s billing rules."

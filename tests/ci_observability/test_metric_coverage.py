@@ -163,6 +163,7 @@ def test_execution_falls_back_to_started_jobs_with_an_explicit_unit_and_scope():
     sticky = render_markdown(measured)
     assert "![executed: 1 job]" in sticky
     assert "includes setup, checks and reporting" in sticky
+    assert "Shard balance" not in sticky
     assert "Sharding &amp; runner efficiency" not in sticky
     assert "publish-shard-measurements" not in sticky
 

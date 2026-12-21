@@ -632,3 +632,6 @@ class JogEvidence(ProviderEvidence):
 
     def metrics(self) -> list[str]:
         return render_jog_prometheus(self.jobs)
+
+    def memory_kills(self) -> dict[int, int]:
+        return {job_id: row.memory_kills for job_id, row in self.jobs.items() if row.memory_kills > 0}

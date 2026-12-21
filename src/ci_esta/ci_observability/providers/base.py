@@ -39,6 +39,9 @@ class ProviderEvidence(BaseModel, ABC):
     def metrics(self) -> list[str]:
         return []
 
+    def memory_kills(self) -> Mapping[int, int]:
+        return {}
+
 
 class PluginRate(RunnerSkuRateV1, ABC):
     """A resolved list rate. Plugins own eligibility, billing granularity and price provenance."""

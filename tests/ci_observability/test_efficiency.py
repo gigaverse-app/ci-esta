@@ -15,9 +15,9 @@ from tests.ci_observability.efficiency_builders import pool, report
 def test_observed_intervals_define_occupancy_and_all_the_detail_sections_survive():
     measured = report().model_copy(update={"measurements": [pool()]})
     sticky = render_markdown(measured)
-    assert "Sharding &amp; runner efficiency" in sticky
-    assert "75%</strong> slot occupancy" in sticky
-    assert "16" in sticky
+    assert "Shard balance · 🟢 Even finish" in sticky
+    assert "2 shards on 16 CPUs · 10s elapsed · 5s between first and last finish" in sticky
+    assert "| 75% |" in sticky
     assert "5s idle slot-time" in sticky
     assert "CPU utilization" in sticky
     assert "What else avoided work?" in sticky
@@ -31,8 +31,9 @@ def test_junit_aggregate_cannot_claim_pool_occupancy():
     measured = report().model_copy(update={"extensions": {
         "pytest": {"shard_count": 4, "wall_seconds": 10, "total_test_seconds": 30}}})
     sticky = render_markdown(measured)
-    assert "4 shards" in sticky
-    assert "unavailable</strong> slot occupancy" in sticky
+    assert "Shard balance · ⚪ Intervals not recorded" in sticky
+    assert "4 shards · 10s wall" in sticky
+    assert "cannot establish finish spread or pool occupancy" in sticky
     assert "75%" not in sticky
 
 
