@@ -311,3 +311,26 @@ publication checks. Callers remain responsible for base-branch evidence or
 freshness policies, mandatory package/release checks, and gating on any
 non-label workflow override inputs.
 
+### Guarding caller workflows
+
+Two common wiring mistakes silently break early release classification or normal
+pull-request execution:
+
+1. **Missing `release-scope` prerequisites:** omitting `pull-requests: read` or
+   `contents: read` (including via a job-level `permissions:` override), leaving
+   `actions/checkout` at its default `fetch-depth: 1`, or checking out the PR
+   head ref directly causes `actions/release-scope` to fail closed to
+   `release-only: 'false'` on every run.
+2. **Implicit `success()` behind a skipped classifier:** placing a conditional
+   classifier job ahead of a skip-tolerant planner (`!cancelled()`) breaks any
+   downstream job whose `if:` omits a status check function (`!cancelled()`,
+   `always()`, `failure()`, `success()`), because GitHub Actions implicitly
+   prepends `success()` across **all transitive ancestors** and skips the job
+   whenever the classifier was skipped on ordinary PRs.
+
+Pin both invariants across `.github/workflows` in your CI policy tests using
+`assert_release_scope_wiring` and
+`assert_no_implicit_success_on_skipped_ancestors` from
+`ci_esta.testing.workflow_policy` (also checked automatically by
+`ci-esta check-workflow`).
+
