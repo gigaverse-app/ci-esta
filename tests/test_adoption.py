@@ -402,19 +402,23 @@ ON_PUSH = "  push:\n    branches: [main]"
 AFTER_CI = "  workflow_run:\n    workflows: [CI]\n    branches: [main]\n    types: [completed]"
 
 
-def release_suggestions(tmp_path: Path, trigger: str, version_only: bool = True) -> set[str]:
+def release_suggestions(
+    tmp_path: Path, trigger: str, version_only: bool = True, action: str = "googleapis/release-please-action@v4"
+) -> set[str]:
     planner = REUSE_PLANNER % (MARKER, RECEIPT)
     if version_only:
         planner = planner.replace("reuse-after-merge: 'true'", "reuse-after-merge: 'true'\n          reuse-version-only-release: 'true'")
     write(tmp_path, ".github/workflows/ci.yml", planner)
-    write(tmp_path, ".github/workflows/release-please.yml", RELEASE_PLEASE % trigger)
+    write(tmp_path, ".github/workflows/release-please.yml",
+          (RELEASE_PLEASE % trigger).replace("googleapis/release-please-action@v4", action))
     return {item["id"] for item in audit(tmp_path)["suggestions"]}
 
 
-def test_version_only_reuse_with_release_please_on_push_is_flagged(tmp_path):
+@pytest.mark.parametrize("action", ["googleapis/release-please-action@v4", "gigaverse-app/ci-esta/actions/release-please@v1"])
+def test_version_only_reuse_with_release_please_on_push_is_flagged(tmp_path, action):
     # pytest-quint-connect #36 refreshed the release PR on every push to main. Its CI then raced main's CI on the
     # same code, found no receipt, and the 1.2.1 release PR reran all seven test jobs that main proved minutes later.
-    assert "release-refresh-timing" in release_suggestions(tmp_path, ON_PUSH)
+    assert "release-refresh-timing" in release_suggestions(tmp_path, ON_PUSH, action=action)
 
 
 def test_release_please_after_main_ci_needs_nothing(tmp_path):

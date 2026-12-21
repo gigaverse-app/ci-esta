@@ -1,0 +1,73 @@
+name: Release Please without REST history reads
+description: >-
+  Run Release Please with the inputs and outputs of googleapis/release-please-action, reading changed
+  files, repository contents and tags from Git, which uses no REST API quota. Writes still use the API.
+inputs:
+  token:
+    description: GitHub token for release PRs and releases.
+    default: ${{ github.token }}
+  release-type:
+    description: Release type when no config file is used, such as python or node.
+    default: ''
+  path:
+    description: Release from this path instead of the repository root.
+    default: ''
+  target-branch:
+    description: Branch to release from. Defaults to the repository's default branch.
+    default: ''
+  config-file:
+    description: Path of the Release Please config.
+    default: release-please-config.json
+  manifest-file:
+    description: Path of the Release Please version manifest.
+    default: .release-please-manifest.json
+  repo-url:
+    description: Repository to release, as owner/name.
+    default: ${{ github.repository }}
+  github-api-url:
+    description: GitHub REST API URL.
+    default: ${{ github.api_url }}
+  github-graphql-url:
+    description: GitHub GraphQL API URL.
+    default: ${{ github.graphql_url }}
+  fork:
+    description: Open the release PR from a fork.
+    default: 'false'
+  include-component-in-tag:
+    description: Prefix tags and branches with the component name.
+    default: 'false'
+  proxy-server:
+    description: Proxy for API and Git requests, as host:port.
+    default: ''
+  skip-github-release:
+    description: Do not create GitHub releases.
+    default: 'false'
+  skip-github-pull-request:
+    description: Do not open or update release PRs.
+    default: 'false'
+  skip-labeling:
+    description: Do not label release PRs.
+    default: 'false'
+  changelog-host:
+    description: Host used in changelog links.
+    default: ${{ github.server_url }}
+  versioning-strategy:
+    description: Versioning strategy when no config file is used.
+    default: default
+  release-as:
+    description: Release as this version when no config file is used.
+    default: ''
+  additional-paths-file:
+    description: >-
+      Workspace JSON file mapping a package path from the config to other repository paths that also
+      release it. Values are exact files, or directories written as `dir/` or `dir/**`.
+    default: ''
+  dry-run:
+    description: Log the releases and release PRs this run would write, and write nothing.
+    default: 'false'
+# Release outputs are named after the released paths, so they cannot be declared here:
+# release_created, tag_name, `<path>--tag_name`, paths_released, pr, prs and the others that
+# googleapis/release-please-action documents. This is also why the action is not composite.
+runs:
+  using: node24
+  main: index.cjs

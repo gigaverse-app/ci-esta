@@ -497,7 +497,7 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     if after_merge and not any(marker.search(name) for _, name in job_steps):
         advise("reuse-ownership-marker", "Reuse after a merge is enabled, but no top-level job step is named 'PR evidence #<number> head <sha>'. GitHub often omits a run's pull request, and without the marker the push after a merge rejects every PR run and reruns all lanes.", [item.source for item in after_merge])
     version_only = [item for item in evidence if str(item.inputs.get("reuse-version-only-release", "")).lower() == "true"]
-    releasers = {item.source for item in uses("googleapis/release-please-action")}
+    releasers = {item.source for item in [*uses("googleapis/release-please-action"), *ci("release-please")]}
     on_push = sorted(flow.source for flow in report.workflows
                      if flow.source in releasers and "push" in flow.triggers and "workflow_run" not in flow.triggers)
     if version_only and on_push:

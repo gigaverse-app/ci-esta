@@ -18,3 +18,6 @@ ci-observability.prom
 /.venv-contracts/
 **/.artifacts/
 /_apalache-out/
+
+# Installed beside JavaScript actions at run time
+node_modules/
