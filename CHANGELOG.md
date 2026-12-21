@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.50.0](https://github.com/gigaverse-app/ci-esta/compare/v1.49.0...v1.50.0) (2026-12-21)
+
+
+### Features
+
+* **actions:** recover a verified comparison base for stale squash merges ([#384](https://github.com/gigaverse-app/ci-esta/issues/384)) ([fa72a70](https://github.com/gigaverse-app/ci-esta/commit/fa72a7019c7c19e4f1d1a9c16f5b6722a35ae2ce))
+
+
+### Bug fixes
+
+* **release-scope:** verify bot approvals before first execution ([#386](https://github.com/gigaverse-app/ci-esta/issues/386)) ([6ff44c0](https://github.com/gigaverse-app/ci-esta/commit/6ff44c053895559baeef93ef1a0ffa18126151f0))
+
 ## [1.49.0](https://github.com/gigaverse-app/ci-esta/compare/v1.48.0...v1.49.0) (2026-12-21)
 
 
