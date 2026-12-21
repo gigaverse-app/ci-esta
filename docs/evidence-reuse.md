@@ -245,7 +245,7 @@ when anything is uncertain.
 
 ### Inputs and outputs
 
-- **`profile`** (required): `python`, `python-module`, `simple` or `services`.
+- **`profile`** (required): `python`, `python-module`, `python-workspace`, `simple` or `services`.
 - **`branch`** (required): exact expected Release Please PR head ref.
 - **`override-labels`** (optional, default `''`): newline-separated exact PR
   label names that force normal CI (`release-only: 'false'`). Blank lines are
@@ -275,6 +275,16 @@ when anything is uncertain.
   top-level `__version__` string literal update in `src/<package>/__init__.py`.
   The package directory uses the normalized project name with underscores.
   Any other source edit forces normal CI.
+- **`python-workspace`** requires a synchronized canonical SemVer (`X.Y.Z`)
+  increase across root `pyproject.toml`, every explicit unique canonical
+  relative member declared in unchanged `[tool.uv.workspace].members`
+  (`<member>/pyproject.toml`, no globs, path traversal, exclusions, or nested
+  workspaces), the matching unique editable/virtual `[[package]]` entries for
+  root and every member in `uv.lock` (plus `[manifest].members` when present),
+  the sole `.` entry in `.release-please-manifest.json`, and optional modified
+  regular UTF-8 `CHANGELOG.md`. Every other byte of root/member
+  `pyproject.toml` files and `uv.lock`, and any other file or ambiguity, forces
+  normal CI.
 - **`simple`** requires a stable version increase in the sole root manifest
   entry (`.`). Only the optional creation or update of a regular UTF-8
   `CHANGELOG.md` may accompany it.

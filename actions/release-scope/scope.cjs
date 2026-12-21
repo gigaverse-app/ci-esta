@@ -1,7 +1,7 @@
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 
-const VALID_PROFILES = new Set(['python', 'python-module', 'simple', 'services']);
+const VALID_PROFILES = new Set(['python', 'python-module', 'python-workspace', 'simple', 'services']);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const BRANCH_RE = /^[^\s\x00-\x1f\x7f]+$/;
 const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;

@@ -15,12 +15,13 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SERVICE_KEY_RE = re.compile(r"^\.releases/([A-Za-z0-9][A-Za-z0-9._-]*)$")
 SERVICE_FILE_RE = re.compile(r"^\.releases/([A-Za-z0-9][A-Za-z0-9._-]*)/(version\.txt|CHANGELOG\.md)$")
+WORKSPACE_MEMBER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 REGULAR_MODE = "100644"
 ABSENT_MODE = "000000"
 PYTHON_REQUIRED = frozenset({"pyproject.toml", "uv.lock", ".release-please-manifest.json"})
 PYTHON_ALLOWED = PYTHON_REQUIRED | frozenset({"CHANGELOG.md"})
 SIMPLE_ALLOWED = frozenset({".release-please-manifest.json", "CHANGELOG.md"})
-VALID_PROFILES = frozenset({"python", "python-module", "simple", "services"})
+VALID_PROFILES = frozenset({"python", "python-module", "python-workspace", "simple", "services"})
 
 
 @dataclass(frozen=True)
@@ -140,23 +141,96 @@ def normalized_name(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def lock_text(text, name, version):
-    root_name = normalized_name(name)
+def _workspace_members(doc: dict[str, object]) -> tuple[str, ...]:
+    # INVARIANT: python-workspace requires a non-empty list of explicit, unique,
+    # canonical relative member paths in [tool.uv.workspace].members with no globs,
+    # path traversal, or workspace exclusions.
+    tool = doc.get("tool")
+    if not isinstance(tool, dict):
+        raise ValueError("Missing [tool.uv.workspace]")
+    uv = tool.get("uv")
+    if not isinstance(uv, dict):
+        raise ValueError("Missing [tool.uv.workspace]")
+    workspace = uv.get("workspace")
+    if not isinstance(workspace, dict):
+        raise ValueError("Missing [tool.uv.workspace]")
+    exclude = workspace.get("exclude")
+    if exclude is not None and exclude != []:
+        raise ValueError("Workspace exclude is not supported")
+    raw_members = workspace.get("members")
+    if not isinstance(raw_members, list) or not raw_members:
+        raise ValueError("Workspace members must be a non-empty list")
+    members: list[str] = []
+    seen_lower: set[str] = set()
+    for member in raw_members:
+        if not isinstance(member, str) or not member:
+            raise ValueError("Workspace member must be a non-empty string")
+        segments = member.split("/")
+        if any(not WORKSPACE_MEMBER_SEGMENT_RE.fullmatch(seg) or ".." in seg for seg in segments):
+            raise ValueError("Workspace member must be an explicit canonical relative path")
+        lowered = member.lower()
+        if lowered in seen_lower:
+            raise ValueError("Duplicate workspace member")
+        seen_lower.add(lowered)
+        members.append(member)
+    return tuple(members)
+
+
+def _lock_packages_text(text: str, expected_packages: dict[str, str], version: str) -> str:
+    # INVARIANT: Every expected package (root and workspace members) must appear once in uv.lock
+    # with an exact editable/virtual source path and matching version; no other package may share
+    # an expected name or expected local source path, and [manifest].members (when present anywhere
+    # in uv.lock for a workspace) must match the exact expected package set.
     parts = re.split(r"(?m)(?=^\[\[package\]\])", text)
-    found = 0
-    for index, part in enumerate(parts[1:], 1):
-        packages = tomllib.loads(part).get("package")
-        if not isinstance(packages, list) or len(packages) != 1 or not isinstance(packages[0], dict):
+    # The parsed array is authoritative. Refuse to mask versions if the text
+    # boundaries do not account for every package, including alternate TOML headers.
+    full_doc = tomllib.loads(text)
+    packages = full_doc.get("package")
+    if not isinstance(packages, list) or len(packages) != len(parts) - 1:
+        raise ValueError("Unrecognized lockfile package boundaries")
+    if len(expected_packages) > 1:
+        manifest_section = full_doc.get("manifest")
+        if manifest_section is not None:
+            if not isinstance(manifest_section, dict):
+                raise ValueError("Malformed lockfile manifest section")
+            manifest_members = manifest_section.get("members")
+            if manifest_members is not None:
+                if not isinstance(manifest_members, list) or not all(isinstance(m, str) for m in manifest_members):
+                    raise ValueError("Malformed lockfile manifest members")
+                normalized_members = [normalized_name(m) for m in manifest_members]
+                if len(set(normalized_members)) != len(normalized_members) or set(normalized_members) != set(
+                    expected_packages
+                ):
+                    raise ValueError("Lockfile manifest members do not match workspace packages")
+
+    expected_paths = set(expected_packages.values())
+    seen: set[str] = set()
+    for index, package in enumerate(packages, 1):
+        if not isinstance(package, dict):
             raise ValueError("Malformed lockfile package entry")
-        package = packages[0]
-        if normalized_name(package.get("name")) == root_name:
-            if package.get("source") not in ({"editable": "."}, {"virtual": "."}) or package.get("version") != version:
-                raise ValueError("Ambiguous root package")
-            parts[index] = version_line(part, version)
-            found += 1
-    if found != 1:
-        raise ValueError("Missing or duplicate root package")
+        pkg_name = normalized_name(package.get("name"))
+        pkg_source = package.get("source")
+        if pkg_name in expected_packages:
+            expected_path = expected_packages[pkg_name]
+            if (
+                pkg_name in seen
+                or pkg_source not in ({"editable": expected_path}, {"virtual": expected_path})
+                or package.get("version") != version
+            ):
+                raise ValueError("Ambiguous workspace or root package")
+            parts[index] = version_line(parts[index], version)
+            seen.add(pkg_name)
+        elif isinstance(pkg_source, dict) and any(
+            isinstance(source_val, str) and source_val in expected_paths for source_val in pkg_source.values()
+        ):
+            raise ValueError("Unexpected package sharing workspace or root source path")
+    if seen != set(expected_packages):
+        raise ValueError("Missing or duplicate workspace or root package")
     return "".join(parts)
+
+
+def lock_text(text, name, version):
+    return _lock_packages_text(text, {normalized_name(name): "."}, version)
 
 
 def _verify_checkout(base: str, head: str, pr_head: str | None = None) -> bool:
@@ -254,18 +328,64 @@ def _module_init_bytes(raw: bytes, version: str) -> bytes:
     return raw[:start] + b'"<project-version>"' + raw[end:]
 
 
-def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = False) -> dict[str, object]:
+def _normalize_workspace_members(
+    root_doc: dict[str, object],
+    extra_entries: dict[str, DiffEntry],
+    root_name: str,
+    version: str,
+    *,
+    is_head: bool,
+) -> tuple[dict[str, str], tuple[tuple[str, str], ...]] | None:
+    # INVARIANT: python-workspace requires exact synchronized version bumps across root and every
+    # explicit unique relative member from unchanged [tool.uv.workspace].members, with unique
+    # normalized package names and no extra files outside <member>/pyproject.toml.
+    members = _workspace_members(root_doc)
+    expected_member_paths = {f"{member}/pyproject.toml" for member in members}
+    if set(extra_entries) != expected_member_paths:
+        return None
+    expected_packages: dict[str, str] = {root_name: "."}
+    normalized_members: list[tuple[str, str]] = []
+    for member in members:
+        member_entry = extra_entries[f"{member}/pyproject.toml"]
+        member_raw = _read_utf8_blob(member_entry.dst_sha if is_head else member_entry.src_sha)
+        member_doc = tomllib.loads(member_raw)
+        member_tool = member_doc.get("tool")
+        if (
+            isinstance(member_tool, dict)
+            and isinstance(member_tool.get("uv"), dict)
+            and "workspace" in member_tool["uv"]
+        ):
+            return None
+        member_project = member_doc.get("project")
+        if not isinstance(member_project, dict) or member_project.get("version") != version:
+            return None
+        member_name = normalized_name(member_project.get("name"))
+        if member_name in expected_packages:
+            return None
+        expected_packages[member_name] = member
+        normalized_members.append((member, project_text(member_raw, version)))
+    return expected_packages, tuple(normalized_members)
+
+
+def _classify_python(
+    changes: list[DiffEntry],
+    *,
+    require_module_init: bool = False,
+    require_workspace_members: bool = False,
+) -> dict[str, object]:
+    if require_module_init and require_workspace_members:
+        return {"version_only": False}
     if not changes:
         return {"version_only": False}
     by_path: dict[str, DiffEntry] = {}
-    extra_entries: list[DiffEntry] = []
+    extra_entries: dict[str, DiffEntry] = {}
     for entry in changes:
         if entry.status != "M" or entry.src_mode != REGULAR_MODE or entry.dst_mode != REGULAR_MODE:
             return {"version_only": False}
         if entry.path in PYTHON_ALLOWED:
             by_path[entry.path] = entry
-        elif require_module_init:
-            extra_entries.append(entry)
+        elif require_module_init or require_workspace_members:
+            extra_entries[entry.path] = entry
         else:
             return {"version_only": False}
     if not PYTHON_REQUIRED.issubset(by_path):
@@ -276,7 +396,7 @@ def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = Fa
         # matching src/<normalized_root_name_with_underscores>/__init__.py.
         if len(extra_entries) != 1:
             return {"version_only": False}
-        module_init_entry = extra_entries[0]
+        module_init_entry = next(iter(extra_entries.values()))
     if "CHANGELOG.md" in by_path and not _validate_changelog_entry(by_path["CHANGELOG.md"], allow_add=False):
         return {"version_only": False}
     values = []
@@ -285,12 +405,16 @@ def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = Fa
             name: _read_utf8_blob(by_path[name].dst_sha if is_head else by_path[name].src_sha)
             for name in PYTHON_REQUIRED
         }
-        project = tomllib.loads(files["pyproject.toml"]).get("project")
+        root_doc = tomllib.loads(files["pyproject.toml"])
+        project = root_doc.get("project")
         if not isinstance(project, dict):
             return {"version_only": False}
         version = project.get("version")
         semver = _semver_key(version)
+        root_name = normalized_name(project.get("name"))
         manifest = _load_strict_json_object(files[".release-please-manifest.json"])
+        if require_workspace_members and set(manifest) != {"."}:
+            return {"version_only": False}
         if manifest.get(".") != version:
             return {"version_only": False}
         manifest["."] = "<project-version>"
@@ -300,13 +424,23 @@ def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = Fa
                 return {"version_only": False}
             module_sha = module_init_entry.dst_sha if is_head else module_init_entry.src_sha
             module_init_normalized = _module_init_bytes(_read_blob_bytes(module_sha), version)
+        expected_packages: dict[str, str] = {root_name: "."}
+        workspace_members_normalized: tuple[tuple[str, str], ...] = ()
+        if require_workspace_members:
+            workspace_result = _normalize_workspace_members(
+                root_doc, extra_entries, root_name, version, is_head=is_head
+            )
+            if workspace_result is None:
+                return {"version_only": False}
+            expected_packages, workspace_members_normalized = workspace_result
         values.append((
             semver,
             version,
             project_text(files["pyproject.toml"], version),
-            lock_text(files["uv.lock"], project.get("name"), version),
+            _lock_packages_text(files["uv.lock"], expected_packages, version),
             manifest,
             module_init_normalized,
+            workspace_members_normalized,
         ))
     old, new = values
     if new[0] <= old[0] or old[2:] != new[2:]:
@@ -413,6 +547,8 @@ def classify(base, head, *, profile="python", pr_head=None):
         return _classify_python(changes)
     if profile == "python-module":
         return _classify_python(changes, require_module_init=True)
+    if profile == "python-workspace":
+        return _classify_python(changes, require_workspace_members=True)
     if profile == "simple":
         return _classify_simple(changes)
     return _classify_services(changes)

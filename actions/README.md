@@ -48,7 +48,7 @@ Each piece is matched to the shape of the shared work:
 | `pytest-failure-canary` | composite action | bounded whole-file retries from prior JUnit failures |
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
-| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `simple` or `services`) |
+| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `python-workspace`, `simple` or `services`) |
 | [`verify-release-base`](../docs/evidence-reuse.md#early-release-base-validation-proof) | composite action | early fail-closed base validation proof for Release Please PRs (`HEAD^1` direct run or unique identical-tree merged PR) |
 | [`verify-release-lock`](verify-release-lock/README.md) | composite action | explicit Python + `uv` provisioning and offline `uv lock --locked --offline` verification without package caching or installs |
 | [`publish-pytest-evidence`](publish-pytest-evidence/README.md) | composite action | publish a run-bound status and distinguish release skips from reusable validation |
@@ -399,7 +399,7 @@ no heavyweight installs or extra jobs.
 - uses: gigaverse-app/ci-esta/actions/release-scope@v1
   id: release
   with:
-    profile: python # or python-module, simple, services
+    profile: python # or python-module, python-workspace, simple, services
     branch: release-please--branches--main
     # Optional newline-separated extra override labels/prefixes (trimmed, case-insensitive).
     # test:* labels always override regardless of these inputs.
