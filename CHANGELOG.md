@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.50.1](https://github.com/gigaverse-app/ci-esta/compare/v1.50.0...v1.50.1) (2026-12-21)
+
+
+### Performance
+
+* **bun:** keep CI test and post-gate edits out of full-suite fallback ([#388](https://github.com/gigaverse-app/ci-esta/issues/388)) ([47fad79](https://github.com/gigaverse-app/ci-esta/commit/47fad79f351246e0919059edd847a1769211581b))
+
 ## [1.50.0](https://github.com/gigaverse-app/ci-esta/compare/v1.49.0...v1.50.0) (2026-12-21)
 
 
