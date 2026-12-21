@@ -9,6 +9,46 @@ record the source run ID, attempt, head SHA and exact gate names. Fix one measur
 cost at a time. Use the [action reference](actions.md) to choose the component
 that addresses the bottleneck you measured.
 
+## Investigate many runs
+
+One report explains one run. To find what is slow, wasted or failing across a week, read every run:
+
+```bash
+export GH_TOKEN="$(gh auth token)"
+ci-esta runs --repository OWNER/NAME --since 7d --steps > runs.jsonl
+```
+
+Each output line is one run with its jobs: `{"repository": ..., "run": {...}, "jobs": [...]}`, in the vocabulary of
+GitHub's REST API. The [agent skill](../skills/ci-esta/SKILL.md#investigate-ci-efficiency-across-many-runs)
+has ready queries for the slowest jobs and steps, cancelled and superseded work, repeated failures and queue time.
+
+| Read | Adds | Cost |
+| --- | --- | --- |
+| `--no-jobs` | The runs: workflow, event, branch, commit, result, times | 1 REST request per 100 runs |
+| Default | Every job of every attempt: result, start and end | 1 GraphQL point per 100 runs |
+| `--steps` | Every step: result, start and end | 1 GraphQL point per 50 jobs that ran |
+| `--runners` | Steps, runner name and labels, queue time (`created_at`) and attempt of each job | At least 1 REST request per run, stated before it starts |
+
+`--steps` is the slow one, at about 0.1 seconds per job: GitHub limits how much GraphQL work an account may cause per
+minute, so step queries run one at a time. `--runners` also returns every step and reads about 10 runs per second, so
+it is the faster choice for a few hundred runs. `--steps` is the choice for thousands, or when REST requests are scarce.
+
+REST and GraphQL each have their own hourly allowance, 5,000 for a personal token, shared by everything signed in as
+the same user. GitHub's API reports runner names, labels, queue time and attempt numbers only through REST.
+
+Choose runs with `--since` and `--until` (`24h`, `7d`, or an ISO date or time in UTC), `--workflow ci.yml`, `--event`,
+`--branch`, `--status` and `--limit`. Or name them: `--run-ids FILE` reads one ID per line, and `-` reads standard
+input. More than 1,000 runs, where one GitHub listing stops, need nothing special.
+
+Finished runs are cached under `~/.cache/ci-esta/runs` (`--cache-dir`), including job and step names, so a second
+question about the same runs costs only the listing. A rerun is noticed and read again. A field that was not read is
+absent from the output, and `null` is a value GitHub does not have. A job with an empty `steps` list never ran: it was
+skipped, cancelled while queued, or is a check that an action added, such as a test report.
+
+The last lines on standard error report requests, points and what is left. When GitHub asks for a pause, the command
+waits and continues. When the hourly allowance is used up, it stops, names the reset time and prints no partial
+output; the same command then continues from the cache.
+
 ## Read the timeline before changing parallelism
 
 The report's job Gantt shows when jobs actually ran. The step table identifies

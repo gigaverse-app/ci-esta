@@ -1,6 +1,6 @@
 ---
 name: ci-esta
-description: Adopt CI-esta in GitHub Actions with affected-test selection enabled by default. For full adoption, implement and verify all applicable capabilities, including reuse, caching, learned scheduling, reports, telemetry and full checkpoints. Measure completed runs, preserve the complete test inventory, prove selection with same-head controls, and open a pull request. Works for any application language.
+description: Adopt CI-esta in GitHub Actions with affected-test selection enabled by default. For full adoption, implement and verify all applicable capabilities, including reuse, caching, learned scheduling, reports, telemetry and full checkpoints. Measure completed runs, preserve the complete test inventory, prove selection with same-head controls, and open a pull request. Works for any application language. Also use it to investigate CI efficiency across many runs: slow jobs and steps, queueing, cancelled or superseded work, repeated failures and cost.
 license: Apache-2.0
 ---
 
@@ -69,11 +69,90 @@ human keeps merging, required-check settings, runner groups and secrets.
   pull request in step 3. Then either fix it in a separate commit that the pull request names and that the
   BEFORE/AFTER comparison leaves out, or leave it failing and report it. Never fold such a fix silently into the
   measured change.
-- **Waiting for runs.** Every `gh run watch` or `gh run list` call spends GitHub API requests, and the limit (5,000
-  an hour) is per token, shared with any other session using it. Poll every 30 to 60 seconds:
-  `gh run watch RUN_ID --repo "$REPO" --interval 30 --exit-status`. A run of a few minutes needs a few checks, not
-  hundreds. If `gh` reports a rate limit, read the reset time with `gh api rate_limit --jq .resources.core` and wait
-  until then instead of retrying.
+- **Waiting for runs.** For a pull request, use `gh pr checks NUMBER --repo "$REPO" --watch --interval 30`: it reads
+  every check through GraphQL, whose allowance is separate from REST. For any other run, poll it with one request
+  every 30 seconds:
+  `until [ "$(gh api "repos/$REPO/actions/runs/RUN_ID" --jq .status)" = completed ]; do sleep 30; done`, then read
+  `.conclusion` the same way. `gh run watch` spends several REST requests on every refresh, from the 5,000 an hour
+  shared by every session signed in as the same user. If `gh` reports a rate limit, read `x-ratelimit-remaining` and `x-ratelimit-reset` from a real response, `gh api -i user`,
+  and wait until then instead of retrying. Do not trust `gh api rate_limit`: it can show a different counter from the
+  one that refuses calls. GraphQL has its own headers: `gh api graphql -i -f query='{viewer{login}}'`. Its answers can
+  alternate between two counters; go by the lower.
+
+## Investigate CI efficiency across many runs
+
+For "why is CI slow or expensive", start here rather than with one run. `ci-esta runs` reads whole weeks: 100 runs
+per request, finished runs cached, so ask about the full period and all workflows instead of a small sample.
+
+```bash
+export GH_TOKEN="$(gh auth token)"
+ci-esta runs --repository "$REPO" --since 7d > runs.jsonl    # one line per run: {repository, run, jobs}
+cat > ci.jq <<'EOF'
+def secs(a; b): (b | fromdate) - (a | fromdate);
+def pct(p): sort | .[((length - 1) * p) | round];
+def work: .run.path as $path | .jobs | unique_by([.name, .started_at, .completed_at])[]
+  | select(.conclusion != "skipped" and .steps != [] and .started_at and .completed_at) | . + {path: $path};
+def rank: group_by(.k) | map({k: .[0].k, n: length, s: map(.s)}) | sort_by(-(.s | add))[:20][]
+  | [(.s | add), .n, (.s | pct(.5)), (.s | pct(.9)), .k] | @tsv;
+EOF
+ask() { jq -rs -L . "include \"ci\"; [$1] | rank" "${2:-runs.jsonl}"; }
+```
+
+Each question prints total seconds, count, median, p90 and name, largest total first. The two about steps need
+`--steps`, which reads about 10 jobs per second: add it with `--workflow FILE` for the workflows that matter, or leave
+it running over the whole period.
+
+```bash
+# Which jobs use the most runner time?
+ask '.[] | work | {k: "\(.path) \(.name)", s: secs(.started_at; .completed_at)}'
+# Which steps? (--steps)
+ask '.[] | work | .name as $job | .steps[] | select(.started_at and .completed_at)
+  | {k: "\($job) / \(.name)", s: secs(.started_at; .completed_at)}'
+# How long does a workflow take from start to finish?
+ask '.[].run | select(.run_attempt == 1 and .conclusion == "success") | {k: .path, s: secs(.run_started_at; .updated_at)}'
+# How much runner time went to cancelled and failed runs?
+ask '.[] | .run.conclusion as $end | select($end == "cancelled" or $end == "failure") | work
+  | {k: "\($end) \(.path)", s: secs(.started_at; .completed_at)}'
+# Which pull request runs kept going after a newer push, and for how long?
+ask 'map(.run | select(.event == "pull_request")) | group_by([.path, .head_branch])[] | sort_by(.created_at) | . as $r
+  | range(length - 1) | select($r[. + 1].created_at < $r[.].updated_at)
+  | {k: $r[.].path, s: secs($r[. + 1].created_at; $r[.].updated_at)}'
+# Which steps fail repeatedly? The count is the number of failures. (--steps)
+ask '.[] | work | select(.conclusion == "failure") | .name as $job | .steps[] | select(.conclusion == "failure")
+  | {k: "\($job) / \(.name)", s: 1}'
+```
+
+Which jobs decide the wait: take a run near the median and run `ci-esta report --critical-path` as in
+[step 3](#3-measure).
+
+What the fields mean:
+
+- `run.created_at` is when the run was triggered; `run.run_started_at` is when its latest attempt began. A job's
+  `created_at` is when it was queued, after the jobs it needs, so `started_at - created_at` is the wait for a runner.
+- Group workflows by `run.path`. `run.name` changes from run to run when a workflow sets `run-name`.
+- An absent field was not read; `null` means GitHub has no value. After "re-run failed jobs", the new attempt repeats
+  the jobs it kept, with the same times: `work` counts each once.
+- A job with `steps: []` never ran: it was skipped, cancelled while queued, or is a check that an action added, such as
+  a test report. `work` leaves it out.
+- Summed job time is runner time. It is not how long anyone waited, and shortening a job off the critical path saves
+  money, not time.
+
+Runner names and labels, a job's queue time and its attempt number exist only in REST, at one request per run.
+Choose the runs that matter, by filter or by ID, and use `--runners`, which includes the steps. It states the cost
+first, and reads about 10 runs per second, so it is also the faster way to steps for a few hundred runs:
+
+```bash
+jq -r '.run | select(.path == ".github/workflows/ci.yml" and .conclusion == "success") | .id' runs.jsonl | head -100 \
+  | ci-esta runs --repository "$REPO" --run-ids - --runners > runners.jsonl
+# How long do jobs wait for a runner, by runner label?
+ask '.[] | work | {k: (.labels | join(",")), s: secs(.created_at; .started_at)}' runners.jsonl
+```
+
+If GitHub pauses the command it continues by itself, and after an exhausted allowance the same command resumes from
+its cache. [All options and costs](https://ci-esta.readthedocs.io/en/latest/docs/ci-optimization.md#investigate-many-runs).
+
+Report each finding with its total, sample count and period, name runs that show it, and rank by what a fix could
+save. Then change one thing through the steps below and compare the same question before and after.
 
 ## 1. Preflight
 

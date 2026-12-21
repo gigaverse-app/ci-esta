@@ -9,9 +9,10 @@ import io
 import json
 import os
 import re
+import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import cached_property
 from time import perf_counter
 from typing import Any, Literal, Self, overload
@@ -107,6 +108,14 @@ STATUSES_ADAPTER = TypeAdapter(list[GitHubCommitStatusV1])
 SNAPSHOT_PATTERN = re.compile(r"<!-- ci-observability-snapshot (?P<snapshot>\{.*?\}) -->")
 
 
+# GitHub's listing returns at most this many runs for one query, however many match.
+RUN_LISTING_LIMIT = 1000
+
+
+class GitHubGraphQLError(RuntimeError):
+    """GitHub answered a query with errors other than an unknown node."""
+
+
 class GitHubActionsClient:
     """
     Minimal typed client for run/job/status collection and sticky upsert.
@@ -138,6 +147,8 @@ class GitHubActionsClient:
             timeout=20.0,
             transport=transport,
         )
+        # GitHub Enterprise Server serves REST at /api/v3 and GraphQL beside it at /api/graphql.
+        self._graphql_url = f"{api_url.rstrip('/').removesuffix('/v3')}/graphql"
 
     @classmethod
     @overload
@@ -334,6 +345,52 @@ class GitHubActionsClient:
                 return result
         raise ValueError("producer inventory exceeds GitHub's 1000-run query limit")
 
+    def runs_created_between(self, since: datetime, until: datetime, *, workflow: str | None = None,
+                             limit: int | None = None, concurrency: int = 1,
+                             **filters: str) -> list[GitHubRunV1]:
+        """
+        Every run created in a period, newest first, 100 per request.
+
+        One query returns at most RUN_LISTING_LIMIT runs, so a longer list continues from the oldest
+        run already seen. `until` is fixed, so runs that start meanwhile cannot shift the pages.
+        """
+        scope = f"workflows/{workflow}/" if workflow else ""
+        found: dict[int, GitHubRunV1] = {}
+
+        def page(number: int) -> GitHubRunsPageV1:
+            response = self._client.get(f"/repos/{self._repository}/actions/{scope}runs", params={
+                **filters, "created": f"{_utc(since)}..{_utc(until)}", "per_page": 100, "page": number,
+            })
+            response.raise_for_status()
+            return GitHubRunsPageV1.model_validate_json(response.content)
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            while True:
+                first = page(1)
+                wanted = min(first.total_count or 0, RUN_LISTING_LIMIT,
+                             RUN_LISTING_LIMIT if limit is None else limit - len(found))
+                batch = [run for listed in (first, *pool.map(page, range(2, (wanted + 99) // 100 + 1)))
+                         for run in listed.workflow_runs]
+                known = len(found)
+                found.update((run.id, run) for run in batch)
+                if (limit is not None and len(found) >= limit) or len(batch) < RUN_LISTING_LIMIT:
+                    break
+                if len(found) == known:
+                    raise ValueError(f"more than {RUN_LISTING_LIMIT} runs share one creation second; narrow the filters")
+                until = min(run.created_at for run in batch)
+        return sorted(found.values(), key=lambda run: (run.created_at, run.id), reverse=True)[:limit]
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """Run one query. An unknown node is a null in the data, not a failure."""
+        # Large batches take several seconds; GitHub itself stops a query after about ten.
+        response = self._client.post(self._graphql_url, json={"query": query, "variables": variables}, timeout=60.0)
+        response.raise_for_status()
+        payload = response.json()
+        errors = [error for error in payload.get("errors") or [] if error.get("type") != "NOT_FOUND"]
+        if errors or not payload.get("data"):
+            raise GitHubGraphQLError("; ".join(str(error.get("message")) for error in errors) or "empty response")
+        return payload["data"]
+
     def workflow_source(self, workflow: str, ref: str) -> dict[str | bool, Any]:
         return self._workflow_source(self._repository, ref, f".github/workflows/{workflow}")
 
@@ -517,6 +574,23 @@ class GitHubActionsClient:
             except ValidationError:
                 pass
         return None
+
+
+def token_from_environment(command: str) -> str | None:
+    """Credentials stay in environment/process memory; the CLI never accepts or prints a token."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not token:
+        print(f"{command}: no GitHub token. Set GH_TOKEN or GITHUB_TOKEN to a token that can read the repository's "
+              "Actions runs (actions: read, contents: read; checks: read for gates and jobs over GraphQL).\n"
+              "With the GitHub CLI signed in: export GH_TOKEN=\"$(gh auth token)\"\n"
+              "The token is read from the environment only; it is never accepted as an argument or printed.",
+              file=sys.stderr)
+        return None
+    return token
+
+
+def _utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def linked_worker_runs(client: GitHubActionsClient, parent: GitHubRunV1,
