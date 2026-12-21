@@ -57,16 +57,9 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
-    worker = _is_worker(session)
-    session.config.stash[_IS_WORKER] = worker
+    session.config.stash[_IS_WORKER] = _is_worker(session)
     session.config.stash[_START_MONO] = time.monotonic()
     session.config.stash[_START_UTC] = datetime.now(timezone.utc)
-    evidence_path = os.environ.get(SHARD_EVIDENCE_ENV)
-    if evidence_path and not session.config.option.collectonly and not worker:
-        try:
-            Path(evidence_path).unlink(missing_ok=True)
-        except OSError:
-            return
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -87,7 +80,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
                 "session_seconds": round(elapsed, 6),
                 "exit_code": int(exitstatus),
             })
-            write_atomic_text(payload + "\n", Path(evidence_path))
+            # Append JSONL so a shard wrapper running multiple pytest commands retains every session.
+            # local_shards.py removes any stale proof file before spawning each shard.
+            with Path(evidence_path).open("a", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
         except OSError:
             pass
     identity = session.config.stash.get(IDENTITY, None)

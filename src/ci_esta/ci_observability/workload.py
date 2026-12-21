@@ -31,6 +31,10 @@ _LOG_MARKER_LINE = re.compile(
     re.MULTILINE,
 )
 
+_MarkerKey = tuple[int, int, WorkloadActivity, str, str | None, datetime, datetime]
+_TimedWindow = tuple[float, float]
+_StepEntry = tuple["WorkloadOperation", _TimedWindow | None]
+
 
 class EvidenceScope(StrEnum):
     STEP = "step"
@@ -154,10 +158,8 @@ def _window_inside(
     end_ts = _utc(inner_end).timestamp()
     if not (low <= start_ts <= end_ts < high):
         return False
-    if logged_at is not None:
-        log_ts = _utc(logged_at).timestamp()
-        if not (low <= log_ts < high):
-            return False
+    if logged_at is not None and not (low <= _utc(logged_at).timestamp() < high):
+        return False
     return True
 
 
@@ -216,13 +218,11 @@ def _match_job_for_artifact(
         candidates = [job for job in same_attempt if job.name == job_name]
     else:
         return None
-    if started_at is not None and completed_at is not None and len(candidates) > 0:
-        bounded = [
-            job for job in candidates if _window_inside(job.started_at, job.completed_at, started_at, completed_at)
-        ]
-        # Narrow only when timestamps are present on the candidate jobs.
+    if started_at is not None and completed_at is not None and candidates:
         if any(job.started_at is not None and job.completed_at is not None for job in candidates):
-            candidates = bounded
+            candidates = [
+                job for job in candidates if _window_inside(job.started_at, job.completed_at, started_at, completed_at)
+            ]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -250,7 +250,7 @@ def _marker_dedup_key(
     scope: str | None,
     started_at: datetime | None,
     completed_at: datetime | None,
-) -> tuple[int, int, WorkloadActivity, str, str | None, datetime, datetime] | None:
+) -> _MarkerKey | None:
     if started_at is None or completed_at is None:
         return None
     return (run_id, run_attempt, activity, producer, scope, _utc(started_at), _utc(completed_at))
@@ -265,7 +265,7 @@ def _cache_operation_activity(item: CacheOperationMeasurement) -> WorkloadActivi
     return WorkloadActivity.CACHE_OPERATION
 
 
-def _merged_span_seconds(windows: list[tuple[float, float]]) -> float:
+def _merged_span_seconds(windows: list[_TimedWindow]) -> float:
     ordered = sorted(windows)
     total = 0.0
     current_start, current_end = ordered[0]
@@ -278,10 +278,7 @@ def _merged_span_seconds(windows: list[tuple[float, float]]) -> float:
     return total + (current_end - current_start)
 
 
-def _step_coverage(
-    step: ObservedStepV1,
-    entries: list[tuple[WorkloadOperation, tuple[float, float] | None]],
-) -> tuple[float | None, float | None]:
+def _step_coverage(step: ObservedStepV1, entries: list[_StepEntry]) -> tuple[float | None, float | None]:
     windows = [window for _, window in entries if window is not None]
     if windows and len(windows) == len(entries):
         covered = _merged_span_seconds(windows)
@@ -296,7 +293,7 @@ def _step_coverage(
     return covered_rounded, round(max(0.0, step.wall_seconds - covered), 1)
 
 
-def _window_pair(started_at: datetime | None, completed_at: datetime | None) -> tuple[float, float] | None:
+def _window_pair(started_at: datetime | None, completed_at: datetime | None) -> _TimedWindow | None:
     if started_at is None or completed_at is None:
         return None
     return (_utc(started_at).timestamp(), _utc(completed_at).timestamp())
@@ -312,85 +309,34 @@ def _sort_activities(activities: set[WorkloadActivity]) -> tuple[WorkloadActivit
     return tuple(sorted(activities, key=lambda item: item.value))
 
 
-def _record_scoped(
-    op: WorkloadOperation,
-    window: tuple[float, float] | None,
-    step_buckets: dict[int, dict[int, list[tuple[WorkloadOperation, tuple[float, float] | None]]]],
-    job_buckets: dict[int, list[WorkloadOperation]],
-    run_ops: list[WorkloadOperation],
-) -> None:
-    if op.scope == EvidenceScope.STEP and op.job_id is not None and op.step_number is not None:
-        step_buckets.setdefault(op.job_id, {}).setdefault(op.step_number, []).append((op, window))
-    elif op.scope == EvidenceScope.JOB and op.job_id is not None:
-        job_buckets.setdefault(op.job_id, []).append(op)
-    else:
-        run_ops.append(op)
+def _scope_for(job: ObservedJobV1 | None, step: ObservedStepV1 | None) -> EvidenceScope:
+    if step is not None:
+        return EvidenceScope.STEP
+    return EvidenceScope.JOB if job is not None else EvidenceScope.RUN
 
 
-def interpret_workloads(
-    report: CiObservabilityReportV1,
-    *,
-    job_logs: Mapping[int, str] | None = None,
-    include_all_attempts: bool = False,
-) -> RunWorkloadEvidence:
-    """Interpret explicit measurement artifacts, already-read job logs and test timings.
+class _ValidatedMarkerIndex:
+    """Validated job-log markers indexed for deduplication with measurement artifacts."""
 
-    Makes no network calls. Preserves unknown attribution at the narrowest known scope.
-    """
-    source = report.provenance
-    target_jobs = list(report.billing_jobs if include_all_attempts else report.latest_attempt_jobs)
-    step_buckets: dict[int, dict[int, list[tuple[WorkloadOperation, tuple[float, float] | None]]]] = {}
-    job_buckets: dict[int, list[WorkloadOperation]] = {}
-    run_ops: list[WorkloadOperation] = []
+    def __init__(self, entries: list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]]) -> None:
+        self.entries = entries
+        self._consumed: set[int] = set()
+        self._by_key: dict[_MarkerKey, list[int]] = {}
+        for idx, (_, _, marker) in enumerate(entries):
+            key = _marker_dedup_key(
+                run_id=marker.run_id,
+                run_attempt=marker.run_attempt,
+                activity=marker.activity,
+                producer=marker.producer,
+                scope=marker.scope,
+                started_at=marker.started_at,
+                completed_at=marker.completed_at,
+            )
+            if key is not None:
+                self._by_key.setdefault(key, []).append(idx)
 
-    # Step 1: validate markers from already-read logs directly against each job's exact identity.
-    validated_markers: list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]] = []
-    marker_index: dict[
-        tuple[int, int, WorkloadActivity, str, str | None, datetime, datetime],
-        list[int],
-    ] = {}
-    if job_logs:
-        for job in target_jobs:
-            log = job_logs.get(job.job_id)
-            if not log or job.conclusion == "skipped":
-                continue
-            expected_run_id = job.source_run_id if job.source_run_id is not None else source.run_id
-            for logged_at, marker in parse_operation_markers(log):
-                # INVARIANT: log markers must match the exact job's run, attempt, head SHA, runner and time span.
-                if (marker.run_id, marker.run_attempt, marker.head_sha) != (
-                    expected_run_id,
-                    job.run_attempt,
-                    source.head_sha,
-                ):
-                    continue
-                if marker.runner_name is not None and job.runner_name is not None and marker.runner_name != job.runner_name:
-                    continue
-                if (
-                    job.started_at is not None
-                    and job.completed_at is not None
-                    and not _window_inside(
-                        job.started_at, job.completed_at, marker.started_at, marker.completed_at, logged_at=logged_at
-                    )
-                ):
-                    continue
-                step = _match_step_by_window(job, marker.started_at, marker.completed_at, logged_at=logged_at)
-                idx = len(validated_markers)
-                validated_markers.append((job, step, marker))
-                key = _marker_dedup_key(
-                    run_id=marker.run_id,
-                    run_attempt=marker.run_attempt,
-                    activity=marker.activity,
-                    producer=marker.producer,
-                    scope=marker.scope,
-                    started_at=marker.started_at,
-                    completed_at=marker.completed_at,
-                )
-                if key is not None:
-                    marker_index.setdefault(key, []).append(idx)
-
-    consumed_markers: set[int] = set()
-
-    def _claim_marker(
+    def claim(
+        self,
         *,
         run_id: int,
         run_attempt: int,
@@ -411,165 +357,218 @@ def interpret_workloads(
         )
         if key is None:
             return None
-        matches = [idx for idx in marker_index.get(key, ()) if idx not in consumed_markers]
+        matches = [idx for idx in self._by_key.get(key, ()) if idx not in self._consumed]
         if len(matches) != 1:
             return None
-        consumed_markers.add(matches[0])
-        job, step, _ = validated_markers[matches[0]]
+        self._consumed.add(matches[0])
+        job, step, _ = self.entries[matches[0]]
         return job, step
 
-    # Step 2: interpret measurement artifacts already collected on the report.
-    target_run_attempts = {
-        (job.source_run_id if job.source_run_id is not None else source.run_id, job.run_attempt)
-        for job in target_jobs
-    }
-    for item in report.measurements:
-        if item.head_sha != source.head_sha:
+    def unconsumed(self) -> list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]]:
+        return [entry for idx, entry in enumerate(self.entries) if idx not in self._consumed]
+
+
+def _validate_log_markers(
+    target_jobs: list[ObservedJobV1],
+    report_run_id: int,
+    head_sha: str,
+    job_logs: Mapping[int, str] | None,
+) -> _ValidatedMarkerIndex:
+    entries: list[tuple[ObservedJobV1, ObservedStepV1 | None, OperationMarker]] = []
+    if not job_logs:
+        return _ValidatedMarkerIndex(entries)
+    for job in target_jobs:
+        log = job_logs.get(job.job_id)
+        if not log or job.conclusion == "skipped":
             continue
-        if item.run_id == source.run_id:
-            if not include_all_attempts and item.run_attempt != source.run_attempt:
+        expected_run_id = job.source_run_id if job.source_run_id is not None else report_run_id
+        for logged_at, marker in parse_operation_markers(log):
+            # INVARIANT: log markers must match the exact job's run, attempt, head SHA, runner and time span.
+            if (marker.run_id, marker.run_attempt, marker.head_sha) != (expected_run_id, job.run_attempt, head_sha):
                 continue
-        elif (item.run_id, item.run_attempt) not in target_run_attempts:
-            continue
-        if isinstance(item, ShardPoolMeasurement):
-            # INVARIANT: a shard pool proves pytest only when explicitly marked pytest; otherwise shard_processes.
-            activity = item.activity if item.activity == WorkloadActivity.PYTEST else WorkloadActivity.SHARD_PROCESSES
-            claimed = _claim_marker(
-                run_id=item.run_id,
-                run_attempt=item.run_attempt,
-                activity=activity,
-                producer="run-local",
-                scope=item.pool,
-                started_at=item.started_at,
-                completed_at=item.completed_at,
-            )
-            if claimed is not None:
-                job, step = claimed
-            else:
-                job = _match_job_for_artifact(
-                    target_jobs,
-                    source.run_id,
-                    run_id=item.run_id,
-                    run_attempt=item.run_attempt,
-                    runner_name=item.runner_name,
-                    job_name=item.job,
-                    started_at=item.started_at,
-                    completed_at=item.completed_at,
-                )
-                step = _match_step_by_window(job, item.started_at, item.completed_at) if job is not None else None
-            all_pytest = all(shard.pytest_seconds is not None for shard in item.shards)
-            pytest_session = (
-                round(sum(shard.pytest_seconds for shard in item.shards if shard.pytest_seconds is not None), 6)
-                if all_pytest
-                else None
-            )
-            op = WorkloadOperation(
-                activity=activity,
-                scope=EvidenceScope.STEP if step is not None else (EvidenceScope.JOB if job is not None else EvidenceScope.RUN),
-                source=EvidenceSource.SHARD_MEASUREMENT,
-                producer="run-local",
-                run_attempt=item.run_attempt,
-                job_id=job.job_id if job is not None else None,
-                job_name=job.name if job is not None else None,
-                step_number=step.number if step is not None else None,
-                step_name=step.name if step is not None else None,
-                duration_seconds=round(item.wall_seconds, 6),
-                shard_wall_seconds=round(item.wall_seconds, 6),
-                shard_active_seconds=round(item.active_seconds, 6),
-                shard_capacity_seconds=round(item.capacity_seconds, 6),
-                shard_count=len(item.shards),
-                configured_shards=item.configured_shards,
-                pytest_session_seconds=pytest_session,
-                outcome="passed" if all(shard.exit_code == 0 for shard in item.shards) else "failed",
-                detail=item.pool,
-            )
-            _record_scoped(op, _window_pair(item.started_at, item.completed_at), step_buckets, job_buckets, run_ops)
-        elif isinstance(item, CacheMeasurement):
-            activity = item.activity or WorkloadActivity.DEPENDENCY_SETUP
-            producer = item.producer or "setup-cached-uv"
-            claimed = _claim_marker(
-                run_id=item.run_id,
-                run_attempt=item.run_attempt,
-                activity=activity,
-                producer=producer,
-                scope=item.scope,
-                started_at=item.started_at,
-                completed_at=item.completed_at,
-            )
-            if claimed is not None:
-                job, step = claimed
-            else:
-                job = _match_job_for_artifact(
-                    target_jobs,
-                    source.run_id,
-                    run_id=item.run_id,
-                    run_attempt=item.run_attempt,
-                    runner_name=item.runner_name,
-                    job_name=item.job,
-                    started_at=item.started_at,
-                    completed_at=item.completed_at,
-                )
-                step = _match_step_by_window(job, item.started_at, item.completed_at) if job is not None else None
-            op = WorkloadOperation(
-                activity=activity,
-                scope=EvidenceScope.STEP if step is not None else (EvidenceScope.JOB if job is not None else EvidenceScope.RUN),
-                source=EvidenceSource.CACHE_MEASUREMENT,
-                producer=producer,
-                run_attempt=item.run_attempt,
-                job_id=job.job_id if job is not None else None,
-                job_name=job.name if job is not None else None,
-                step_number=step.number if step is not None else None,
-                step_name=step.name if step is not None else None,
-                duration_seconds=_elapsed(item.started_at, item.completed_at),
-                sync_seconds=round(item.sync_seconds, 6),
-                outcome=item.outcome,
-                detail=item.scope,
-            )
-            _record_scoped(op, _window_pair(item.started_at, item.completed_at), step_buckets, job_buckets, run_ops)
-        elif isinstance(item, CacheOperationMeasurement):
-            activity = _cache_operation_activity(item)
-            producer = item.producer or ("setup-cached-bun" if activity == WorkloadActivity.DEPENDENCY_SETUP else "report-cache")
-            claimed = _claim_marker(
-                run_id=item.run_id,
-                run_attempt=item.run_attempt,
-                activity=activity,
-                producer=producer,
-                scope=item.scope,
-                started_at=item.started_at,
-                completed_at=item.completed_at,
-            )
-            if claimed is not None:
-                job, step = claimed
-            else:
-                job = _match_job_for_artifact(
-                    target_jobs,
-                    source.run_id,
-                    run_id=item.run_id,
-                    run_attempt=item.run_attempt,
-                    runner_name=item.runner_name,
-                    job_name=item.job,
-                    started_at=item.started_at,
-                    completed_at=item.completed_at,
-                )
-                step = _match_step_by_window(job, item.started_at, item.completed_at) if job is not None else None
-            explicit_steps: list[tuple[ObservedStepV1, float | None, float | None, float | None]] = []
-            if job is not None and step is None and (item.restore_step or item.save_step):
-                restore_match = _match_step_by_exact_name(job, item.restore_step)
-                save_match = _match_step_by_exact_name(job, item.save_step)
-                if restore_match is not None and save_match is not None and restore_match.number == save_match.number:
-                    explicit_steps.append((restore_match, item.restore_seconds, item.save_seconds, restore_match.wall_seconds))
-                else:
-                    if restore_match is not None:
-                        explicit_steps.append(
-                            (restore_match, item.restore_seconds, None, item.restore_seconds if item.restore_seconds is not None else restore_match.wall_seconds)
-                        )
-                    if save_match is not None:
-                        explicit_steps.append(
-                            (save_match, None, item.save_seconds, item.save_seconds if item.save_seconds is not None else save_match.wall_seconds)
-                        )
-            if explicit_steps and job is not None:
-                for matched_step, restore_sec, save_sec, dur in explicit_steps:
-                    op = WorkloadOperation(
+            if marker.runner_name is not None and job.runner_name is not None and marker.runner_name != job.runner_name:
+                continue
+            if job.started_at is not None and job.completed_at is not None and not _window_inside(
+                job.started_at, job.completed_at, marker.started_at, marker.completed_at, logged_at=logged_at
+            ):
+                continue
+            step = _match_step_by_window(job, marker.started_at, marker.completed_at, logged_at=logged_at)
+            entries.append((job, step, marker))
+    return _ValidatedMarkerIndex(entries)
+
+
+def _resolve_artifact_target(
+    markers: _ValidatedMarkerIndex,
+    target_jobs: list[ObservedJobV1],
+    report_run_id: int,
+    *,
+    run_id: int,
+    run_attempt: int,
+    activity: WorkloadActivity,
+    producer: str,
+    scope: str | None,
+    runner_name: str | None,
+    job_name: str | None,
+    started_at: datetime | None,
+    completed_at: datetime | None,
+) -> tuple[ObservedJobV1 | None, ObservedStepV1 | None]:
+    claimed = markers.claim(
+        run_id=run_id,
+        run_attempt=run_attempt,
+        activity=activity,
+        producer=producer,
+        scope=scope,
+        started_at=started_at,
+        completed_at=completed_at,
+    )
+    if claimed is not None:
+        return claimed
+    job = _match_job_for_artifact(
+        target_jobs,
+        report_run_id,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        runner_name=runner_name,
+        job_name=job_name,
+        started_at=started_at,
+        completed_at=completed_at,
+    )
+    step = _match_step_by_window(job, started_at, completed_at) if job is not None else None
+    return job, step
+
+
+def _interpret_shard_pool(
+    item: ShardPoolMeasurement,
+    markers: _ValidatedMarkerIndex,
+    target_jobs: list[ObservedJobV1],
+    report_run_id: int,
+) -> tuple[WorkloadOperation, _TimedWindow | None]:
+    # INVARIANT: a shard pool proves pytest only when explicitly marked pytest; otherwise shard_processes.
+    activity = item.activity if item.activity == WorkloadActivity.PYTEST else WorkloadActivity.SHARD_PROCESSES
+    job, step = _resolve_artifact_target(
+        markers,
+        target_jobs,
+        report_run_id,
+        run_id=item.run_id,
+        run_attempt=item.run_attempt,
+        activity=activity,
+        producer="run-local",
+        scope=item.pool,
+        runner_name=item.runner_name,
+        job_name=item.job,
+        started_at=item.started_at,
+        completed_at=item.completed_at,
+    )
+    all_pytest = all(shard.pytest_seconds is not None for shard in item.shards)
+    pytest_session = (
+        round(sum(shard.pytest_seconds for shard in item.shards if shard.pytest_seconds is not None), 6)
+        if all_pytest
+        else None
+    )
+    op = WorkloadOperation(
+        activity=activity,
+        scope=_scope_for(job, step),
+        source=EvidenceSource.SHARD_MEASUREMENT,
+        producer="run-local",
+        run_attempt=item.run_attempt,
+        job_id=job.job_id if job is not None else None,
+        job_name=job.name if job is not None else None,
+        step_number=step.number if step is not None else None,
+        step_name=step.name if step is not None else None,
+        duration_seconds=round(item.wall_seconds, 6),
+        shard_wall_seconds=round(item.wall_seconds, 6),
+        shard_active_seconds=round(item.active_seconds, 6),
+        shard_capacity_seconds=round(item.capacity_seconds, 6),
+        shard_count=len(item.shards),
+        configured_shards=item.configured_shards,
+        pytest_session_seconds=pytest_session,
+        outcome="passed" if all(shard.exit_code == 0 for shard in item.shards) else "failed",
+        detail=item.pool,
+    )
+    return op, _window_pair(item.started_at, item.completed_at)
+
+
+def _interpret_cache(
+    item: CacheMeasurement,
+    markers: _ValidatedMarkerIndex,
+    target_jobs: list[ObservedJobV1],
+    report_run_id: int,
+) -> tuple[WorkloadOperation, _TimedWindow | None]:
+    activity = item.activity or WorkloadActivity.DEPENDENCY_SETUP
+    producer = item.producer or "setup-cached-uv"
+    job, step = _resolve_artifact_target(
+        markers,
+        target_jobs,
+        report_run_id,
+        run_id=item.run_id,
+        run_attempt=item.run_attempt,
+        activity=activity,
+        producer=producer,
+        scope=item.scope,
+        runner_name=item.runner_name,
+        job_name=item.job,
+        started_at=item.started_at,
+        completed_at=item.completed_at,
+    )
+    op = WorkloadOperation(
+        activity=activity,
+        scope=_scope_for(job, step),
+        source=EvidenceSource.CACHE_MEASUREMENT,
+        producer=producer,
+        run_attempt=item.run_attempt,
+        job_id=job.job_id if job is not None else None,
+        job_name=job.name if job is not None else None,
+        step_number=step.number if step is not None else None,
+        step_name=step.name if step is not None else None,
+        duration_seconds=_elapsed(item.started_at, item.completed_at),
+        sync_seconds=round(item.sync_seconds, 6),
+        outcome=item.outcome,
+        detail=item.scope,
+    )
+    return op, _window_pair(item.started_at, item.completed_at)
+
+
+def _interpret_cache_operation(
+    item: CacheOperationMeasurement,
+    markers: _ValidatedMarkerIndex,
+    target_jobs: list[ObservedJobV1],
+    report_run_id: int,
+) -> list[_StepEntry]:
+    activity = _cache_operation_activity(item)
+    producer = item.producer or (
+        "setup-cached-bun" if activity == WorkloadActivity.DEPENDENCY_SETUP else "report-cache"
+    )
+    job, step = _resolve_artifact_target(
+        markers,
+        target_jobs,
+        report_run_id,
+        run_id=item.run_id,
+        run_attempt=item.run_attempt,
+        activity=activity,
+        producer=producer,
+        scope=item.scope,
+        runner_name=item.runner_name,
+        job_name=item.job,
+        started_at=item.started_at,
+        completed_at=item.completed_at,
+    )
+    if job is not None and step is None and (item.restore_step or item.save_step):
+        restore_match = _match_step_by_exact_name(job, item.restore_step)
+        save_match = _match_step_by_exact_name(job, item.save_step)
+        explicit: list[tuple[ObservedStepV1, float | None, float | None, float | None]] = []
+        if restore_match is not None and save_match is not None and restore_match.number == save_match.number:
+            explicit.append((restore_match, item.restore_seconds, item.save_seconds, restore_match.wall_seconds))
+        else:
+            if restore_match is not None:
+                dur = item.restore_seconds if item.restore_seconds is not None else restore_match.wall_seconds
+                explicit.append((restore_match, item.restore_seconds, None, dur))
+            if save_match is not None:
+                dur = item.save_seconds if item.save_seconds is not None else save_match.wall_seconds
+                explicit.append((save_match, None, item.save_seconds, dur))
+        if explicit:
+            return [
+                (
+                    WorkloadOperation(
                         activity=activity,
                         scope=EvidenceScope.STEP,
                         source=EvidenceSource.CACHE_OPERATION_MEASUREMENT,
@@ -582,78 +581,85 @@ def interpret_workloads(
                         duration_seconds=round(dur, 6) if dur is not None else None,
                         restore_seconds=round(restore_sec, 6) if restore_sec is not None else None,
                         save_seconds=round(save_sec, 6) if save_sec is not None else None,
-                        sync_seconds=round(item.sync_seconds, 6) if item.sync_seconds is not None else None,
                         outcome=item.outcome,
                         detail=item.scope,
-                    )
-                    _record_scoped(op, None, step_buckets, job_buckets, run_ops)
-            else:
-                op = WorkloadOperation(
-                    activity=activity,
-                    scope=EvidenceScope.STEP if step is not None else (EvidenceScope.JOB if job is not None else EvidenceScope.RUN),
-                    source=EvidenceSource.CACHE_OPERATION_MEASUREMENT,
-                    producer=producer,
-                    run_attempt=item.run_attempt,
-                    job_id=job.job_id if job is not None else None,
-                    job_name=job.name if job is not None else None,
-                    step_number=step.number if step is not None else None,
-                    step_name=step.name if step is not None else None,
-                    duration_seconds=_elapsed(item.started_at, item.completed_at),
-                    restore_seconds=round(item.restore_seconds, 6) if item.restore_seconds is not None else None,
-                    save_seconds=round(item.save_seconds, 6) if item.save_seconds is not None else None,
-                    sync_seconds=round(item.sync_seconds, 6) if item.sync_seconds is not None else None,
-                    outcome=item.outcome,
-                    detail=item.scope,
+                    ),
+                    None,
                 )
-                _record_scoped(op, _window_pair(item.started_at, item.completed_at), step_buckets, job_buckets, run_ops)
+                for matched_step, restore_sec, save_sec, dur in explicit
+            ]
+    op = WorkloadOperation(
+        activity=activity,
+        scope=_scope_for(job, step),
+        source=EvidenceSource.CACHE_OPERATION_MEASUREMENT,
+        producer=producer,
+        run_attempt=item.run_attempt,
+        job_id=job.job_id if job is not None else None,
+        job_name=job.name if job is not None else None,
+        step_number=step.number if step is not None else None,
+        step_name=step.name if step is not None else None,
+        duration_seconds=_elapsed(item.started_at, item.completed_at),
+        restore_seconds=round(item.restore_seconds, 6) if item.restore_seconds is not None else None,
+        save_seconds=round(item.save_seconds, 6) if item.save_seconds is not None else None,
+        sync_seconds=round(item.sync_seconds, 6) if item.sync_seconds is not None else None,
+        outcome=item.outcome,
+        detail=item.scope,
+    )
+    return [(op, _window_pair(item.started_at, item.completed_at))]
 
-    # Step 3: emit any validated log markers not already represented by a richer artifact.
-    for idx, (job, step, marker) in enumerate(validated_markers):
-        if idx in consumed_markers:
-            continue
-        duration = marker.duration_seconds if marker.duration_seconds is not None else _elapsed(marker.started_at, marker.completed_at)
-        is_pool_marker = marker.producer == "run-local"
-        op = WorkloadOperation(
-            activity=marker.activity,
-            scope=EvidenceScope.STEP if step is not None else EvidenceScope.JOB,
-            source=EvidenceSource.JOB_LOG_MARKER,
-            producer=marker.producer,
-            run_attempt=marker.run_attempt,
-            job_id=job.job_id,
-            job_name=job.name,
-            step_number=step.number if step is not None else None,
-            step_name=step.name if step is not None else None,
-            duration_seconds=round(duration, 6) if duration is not None else None,
-            shard_wall_seconds=round(duration, 6) if is_pool_marker and duration is not None else None,
-            pytest_wall_seconds=round(marker.pytest_seconds, 6) if marker.pytest_seconds is not None else None,
-            outcome=marker.outcome,
-            detail=marker.scope,
-        )
-        _record_scoped(op, _window_pair(marker.started_at, marker.completed_at), step_buckets, job_buckets, run_ops)
 
-    # Step 4: include run-scoped JUnit/aggregated pytest timings without attributing to an arbitrary job.
-    timings = pytest_timings(report.extensions)
-    if timings is None and report.test_selection is not None and not isinstance(report.test_selection, dict):
-        timings = report.test_selection.pytest
-    if timings is not None:
-        run_ops.append(
-            WorkloadOperation(
-                activity=WorkloadActivity.PYTEST,
-                scope=EvidenceScope.RUN,
-                source=EvidenceSource.PYTEST_TIMINGS,
-                producer="pytest-timings",
-                run_attempt=source.run_attempt,
-                shard_count=timings.shard_count,
-                pytest_wall_seconds=round(timings.wall_seconds, 6) if timings.wall_seconds is not None else None,
-                pytest_total_test_seconds=(
-                    round(timings.total_test_seconds, 6) if timings.total_test_seconds is not None else None
-                ),
-            )
-        )
+def _marker_to_operation(
+    job: ObservedJobV1,
+    step: ObservedStepV1 | None,
+    marker: OperationMarker,
+) -> _StepEntry:
+    duration = (
+        marker.duration_seconds
+        if marker.duration_seconds is not None
+        else _elapsed(marker.started_at, marker.completed_at)
+    )
+    is_pool_marker = marker.producer == "run-local"
+    op = WorkloadOperation(
+        activity=marker.activity,
+        scope=_scope_for(job, step),
+        source=EvidenceSource.JOB_LOG_MARKER,
+        producer=marker.producer,
+        run_attempt=marker.run_attempt,
+        job_id=job.job_id,
+        job_name=job.name,
+        step_number=step.number if step is not None else None,
+        step_name=step.name if step is not None else None,
+        duration_seconds=round(duration, 6) if duration is not None else None,
+        shard_wall_seconds=round(duration, 6) if is_pool_marker and duration is not None else None,
+        pytest_wall_seconds=round(marker.pytest_seconds, 6) if marker.pytest_seconds is not None else None,
+        outcome=marker.outcome,
+        detail=marker.scope,
+    )
+    return op, _window_pair(marker.started_at, marker.completed_at)
 
-    # Step 5: assemble JobWorkload and RunWorkloadEvidence views.
+
+def _record_scoped(
+    op: WorkloadOperation,
+    window: _TimedWindow | None,
+    step_buckets: dict[int, dict[int, list[_StepEntry]]],
+    job_buckets: dict[int, list[WorkloadOperation]],
+    run_ops: list[WorkloadOperation],
+) -> None:
+    if op.scope == EvidenceScope.STEP and op.job_id is not None and op.step_number is not None:
+        step_buckets.setdefault(op.job_id, {}).setdefault(op.step_number, []).append((op, window))
+    elif op.scope == EvidenceScope.JOB and op.job_id is not None:
+        job_buckets.setdefault(op.job_id, []).append(op)
+    else:
+        run_ops.append(op)
+
+
+def _build_job_workloads(
+    target_jobs: list[ObservedJobV1],
+    step_buckets: dict[int, dict[int, list[_StepEntry]]],
+    job_buckets: dict[int, list[WorkloadOperation]],
+) -> tuple[dict[int, JobWorkload], set[WorkloadActivity]]:
     jobs_out: dict[int, JobWorkload] = {}
-    all_activities: set[WorkloadActivity] = {op.activity for op in run_ops}
+    all_activities: set[WorkloadActivity] = set()
     for job in target_jobs:
         steps_by_number = {step.number: step for step in job.steps}
         step_models: list[StepWorkload] = []
@@ -689,7 +695,73 @@ def interpret_workloads(
             job_scoped_operations=job_only,
             activities=_sort_activities(job_activities),
         )
+    return jobs_out, all_activities
 
+
+def interpret_workloads(
+    report: CiObservabilityReportV1,
+    *,
+    job_logs: Mapping[int, str] | None = None,
+    include_all_attempts: bool = False,
+) -> RunWorkloadEvidence:
+    """Interpret explicit measurement artifacts, already-read job logs and test timings.
+
+    Makes no network calls. Preserves unknown attribution at the narrowest known scope.
+    """
+    source = report.provenance
+    target_jobs = list(report.billing_jobs if include_all_attempts else report.latest_attempt_jobs)
+    markers = _validate_log_markers(target_jobs, source.run_id, source.head_sha, job_logs)
+    step_buckets: dict[int, dict[int, list[_StepEntry]]] = {}
+    job_buckets: dict[int, list[WorkloadOperation]] = {}
+    run_ops: list[WorkloadOperation] = []
+
+    target_run_attempts = {
+        (job.source_run_id if job.source_run_id is not None else source.run_id, job.run_attempt)
+        for job in target_jobs
+    }
+    for item in report.measurements:
+        if item.head_sha != source.head_sha:
+            continue
+        if item.run_id == source.run_id:
+            if not include_all_attempts and item.run_attempt != source.run_attempt:
+                continue
+        elif (item.run_id, item.run_attempt) not in target_run_attempts:
+            continue
+        if isinstance(item, ShardPoolMeasurement):
+            op, window = _interpret_shard_pool(item, markers, target_jobs, source.run_id)
+            _record_scoped(op, window, step_buckets, job_buckets, run_ops)
+        elif isinstance(item, CacheMeasurement):
+            op, window = _interpret_cache(item, markers, target_jobs, source.run_id)
+            _record_scoped(op, window, step_buckets, job_buckets, run_ops)
+        elif isinstance(item, CacheOperationMeasurement):
+            for op, window in _interpret_cache_operation(item, markers, target_jobs, source.run_id):
+                _record_scoped(op, window, step_buckets, job_buckets, run_ops)
+
+    for job, step, marker in markers.unconsumed():
+        op, window = _marker_to_operation(job, step, marker)
+        _record_scoped(op, window, step_buckets, job_buckets, run_ops)
+
+    timings = pytest_timings(report.extensions)
+    if timings is None and report.test_selection is not None and not isinstance(report.test_selection, dict):
+        timings = report.test_selection.pytest
+    if timings is not None:
+        run_ops.append(
+            WorkloadOperation(
+                activity=WorkloadActivity.PYTEST,
+                scope=EvidenceScope.RUN,
+                source=EvidenceSource.PYTEST_TIMINGS,
+                producer="pytest-timings",
+                run_attempt=source.run_attempt,
+                shard_count=timings.shard_count,
+                pytest_wall_seconds=round(timings.wall_seconds, 6) if timings.wall_seconds is not None else None,
+                pytest_total_test_seconds=(
+                    round(timings.total_test_seconds, 6) if timings.total_test_seconds is not None else None
+                ),
+            )
+        )
+
+    jobs_out, job_activities = _build_job_workloads(target_jobs, step_buckets, job_buckets)
+    all_activities = job_activities | {op.activity for op in run_ops}
     return RunWorkloadEvidence(
         run_id=source.run_id,
         run_attempt=source.run_attempt,

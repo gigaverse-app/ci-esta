@@ -937,6 +937,54 @@ def test_run_local_marker_and_artifact_deduplicate_without_double_counting(
     assert evidence.jobs[960].steps[0].operations[0].source == EvidenceSource.SHARD_MEASUREMENT
 
 
+def test_run_local_wrapper_accumulates_multiple_sequential_pytest_sessions_in_one_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """INVARIANT: a shard wrapper invoking pytest multiple times retains every session's duration."""
+    (tmp_path / "test_a.py").write_text("import time\ndef test_a(): time.sleep(0.12)\n", encoding="utf-8")
+    (tmp_path / "test_b.py").write_text("import time\ndef test_b(): time.sleep(0.12)\n", encoding="utf-8")
+    wrapper = tmp_path / "multi_pytest.py"
+    wrapper.write_text(
+        "\n".join(
+            (
+                "import os, subprocess, sys",
+                "env = {**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'}",
+                "for target in ('test_a.py', 'test_b.py'):",
+                "    rc = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'ci_esta.testing.pytest_provenance', '-q', target], cwd=os.environ['WORK_DIR'], env=env).returncode",
+                "    if rc != 0:",
+                "        raise SystemExit(rc)",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"head": {"sha": HEAD_SHA}}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_RUN_ID", str(RUN_ID))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(RUN_ATTEMPT))
+    monkeypatch.setenv("GITHUB_SHA", HEAD_SHA)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_JOB", "tests")
+    monkeypatch.setenv("RUNNER_NAME", "runner-multi")
+
+    log_dir = tmp_path / "multi-logs"
+    rc = run_local_shards(
+        LocalShardRunConfig(
+            shard_count=1,
+            command=[sys.executable, str(wrapper)],
+            log_dir=log_dir,
+            environment={"WORK_DIR": str(tmp_path), "PYTHONPATH": str(ROOT / "src")},
+        )
+    )
+    assert rc == 0
+    measurement = ShardPoolMeasurement.model_validate_json((log_dir / "ci-esta-shards.json").read_bytes())
+    assert measurement.activity == WorkloadActivity.PYTEST
+    assert measurement.shards[0].pytest_seconds is not None
+    # Both 0.12s test sessions must be accumulated (> 0.20s, not overwritten by the second 0.12s run).
+    assert measurement.shards[0].pytest_seconds >= 0.20
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

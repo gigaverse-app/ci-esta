@@ -104,7 +104,13 @@ def _consume_shard_pytest_seconds(path: Path) -> float | None:
     try:
         if not path.is_file():
             return None
-        return _ShardPytestProof.model_validate_json(path.read_bytes()).session_seconds
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not lines:
+            return None
+        total = 0.0
+        for line in lines:
+            total += _ShardPytestProof.model_validate_json(line).session_seconds
+        return round(total, 6)
     except (OSError, ValidationError):
         return None
     finally:
