@@ -11,11 +11,10 @@ const { pathToFileURL } = require('node:url');
 const { buildRepository, fakeGitHub, gitIn } = require('./release_please_fake.cjs');
 
 const ACTION = path.resolve(__dirname, '../../actions/release-please');
-const { countRequests, release } = require(path.join(ACTION, 'run.cjs'));
+const { countRequests, loadLibrary, release } = require(path.join(ACTION, 'run.cjs'));
 const { History, gitEnvironment, readFromGit } = require(path.join(ACTION, 'history.cjs'));
 // Installed by `npm ci --ignore-scripts --prefix actions/release-please`, as the action does itself.
-const libraryPath = path.join(ACTION, 'node_modules/release-please');
-const library = { ...require(libraryPath), ...require(path.join(libraryPath, 'build/src/local-github')) };
+const library = loadLibrary();
 library.setLogger({ error() {}, warn() {}, info() {}, debug() {}, trace() {} });
 
 const CONFIG = JSON.stringify({
@@ -169,6 +168,26 @@ test('files on another branch are readable: long release notes are stored on the
     assert.equal((await github.getFileContentsOnBranch('release-notes.md', branch)).parsedContent, 'long notes\n');
   } finally {
     await history.close();
+  }
+});
+
+test('commit titles that look like HTML do not merge the notes of several packages', async () => {
+  const titles = ['set code=&lt;CODE&gt; here', 'render `<code>` and `</details>` as text', 'plain R&D'];
+  const changes = titles.map(title => `* ${title}\n`).join('');
+  const section = (name, version) => `<details><summary>${name}: ${version}</summary>\n\n## ${version}\n\n${changes}* only ${name}\n</details>`;
+  const body = `Release\n---\n\n\n${section('a', '1.1.0')}\n\n${section('b', '2.1.0')}\n\n---\nend`;
+  const { directory, shas } = repository([
+    { message: 'docs: notes', files: { 'release-notes.md': body } },
+    { message: 'chore: release main (#3)', files: { 'release-please-config.json': JSON.stringify({ ...JSON.parse(CONFIG), 'separate-pull-requests': false }) } },
+  ]);
+  const branch = 'release-please--branches--main';
+  gitIn(directory)('update-ref', `refs/heads/${branch}--release-notes`, shas[1]);
+  const link = `https://github.com/org/project/blob/${branch}--release-notes/release-notes.md`;
+  for (const text of [body, `This release is too large to preview in the pull request body. View the full release notes here: ${link}`]) {
+    const { plan: { releases } } = await plan('git', directory, { pullRequests: [
+      { ...squash(3, shas[2], 'chore: release main', text), headRefName: branch, labels: ['autorelease: pending'] }] });
+    assert.deepEqual(releases.map(({ tag, notes }) => [tag, notes]), [['a-v1.1.0', 'a', '1.1.0'], ['b-v2.1.0', 'b', '2.1.0']]
+      .map(([tag, name, version]) => [tag, `## ${version}\n\n* set code=<CODE> here\n${changes.split('\n').slice(1).join('\n')}* only ${name}`]));
   }
 });
 
