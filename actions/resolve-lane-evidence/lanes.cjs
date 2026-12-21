@@ -78,6 +78,27 @@ async function resolveLanes({
           };
         }
       }
+      // A later workflow update cannot refresh a completed lane. All matching
+      // jobs must be fresh. Older jobs APIs can omit the per-job timestamp.
+      if (reused && proof) {
+        const runTime = proof.run.updated_at || proof.run.created_at;
+        const times = proof.jobs.map((job) => Date.parse(job.completed_at ?? runTime));
+        const oldest = Math.min(...times);
+        const invalid = !Number.isFinite(oldest) || Math.max(...times) > nowMs;
+        if (invalid || nowMs - oldest > maxAgeHours * 3600000) {
+          const diagnostic = {
+            checked: true,
+            reason_code: invalid ? 'invalid_completion_time' : 'expired_candidates',
+            detail: invalid ? 'unverified job completion time' : `job in run ${proof.run.id} exceeded ${maxAgeHours}h`,
+            run_id: proof.run.id,
+          };
+          if (proof.source === 'pull_request') prDiagnostic = diagnostic;
+          else trustedDiagnostic = diagnostic;
+          reused = false;
+        } else {
+          proof.completedAt = new Date(oldest).toISOString();
+        }
+      }
       verdicts.set(jobName, { reused, proof, prDiagnostic, trustedDiagnostic });
     }),
   );

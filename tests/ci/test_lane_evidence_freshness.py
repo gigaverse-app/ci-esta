@@ -430,7 +430,7 @@ def test_expiry_boundary_is_inclusive_at_limit_and_rejects_one_second_past(
         max_age_hours=limit_hours,
         payload=pr_payload,
         pr_runs=[pr_run],
-        jobs_by_run={"77": _lane_jobs(receipt)},
+        jobs_by_run={"77": [dict(job, completed_at=pr_run["updated_at"]) for job in _lane_jobs(receipt)]},
     )
     reused = json.loads(out["outputs"]["reused"])
     decisions = json.loads(out["outputs"]["decisions"])
@@ -762,7 +762,10 @@ def test_default_branch_search_prefilters_locally_and_caps_shallow_job_reads(tmp
         payload=pr_payload_old,
         push_runs=push_runs,
         # Run 1010 is target_old_sha; run 1011 has target_old_sha as its ^1 parent (checked for release-only safety).
-        jobs_by_run={"1010": _lane_jobs(old_receipt), "1011": []},
+        jobs_by_run={
+            "1010": [dict(job, completed_at=push_runs[9]["updated_at"]) for job in _lane_jobs(old_receipt)],
+            "1011": [],
+        },
     )
     assert json.loads(hit_out["outputs"]["reused"]) == {"tests": True, "compat": True, "contracts": True}
     job_reads = sorted({r for r in hit_out["reads"] if r.startswith("jobs:")})

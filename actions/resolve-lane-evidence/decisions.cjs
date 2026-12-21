@@ -152,7 +152,7 @@ function reasonRank(code) {
 }
 
 function buildReusedDecision({ jobName, proof, maxAgeHours, nowMs, prNumber, releaseOnly, defaultBranch }) {
-  const completedAt = proof.run.updated_at || proof.run.created_at || null;
+  const completedAt = proof.completedAt;
   const age = ageHours(completedAt, nowMs);
   const shaShort = (proof.run.head_sha || '').slice(0, 7);
   const ageText = age === null ? 'unknown age' : `age ${age}h <= ${maxAgeHours}h`;

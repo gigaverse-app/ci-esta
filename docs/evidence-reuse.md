@@ -93,6 +93,10 @@ structured decision and logs one summary line per lane without extra API calls:
   jobs were not fetched (for example expired candidates) are explicitly marked
   uninspected rather than claiming a receipt or ownership mismatch.
 
+The oldest matching job completion bounds reuse, so a later workflow update
+cannot renew an earlier result. If a job lacks its own timestamp the resolver
+uses the run timestamp. Invalid or future completion times require fresh work.
+
 `resolve-incremental-pr-base` is a separate lower-level action for scanners that accept a comparison base. It finds a proven successful ancestor of this PR, defaults to a 168-hour freshness window, and returns the supplied PR base when uncertain. It narrows a scan range; it does not justify skipping an entire test suite.
 
 ## Strict required checks

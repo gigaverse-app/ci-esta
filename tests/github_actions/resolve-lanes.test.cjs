@@ -19,6 +19,7 @@ test('resolveLanes resolves independent lanes concurrently and preserves lane de
     lanes,
     checkPr: true,
     checkTrusted: true,
+    nowMs: Date.parse('2026-09-01T11:00:00Z'),
     core: { warning: () => {} },
     resolvePr: async (jobName, onReuse) => {
       active += 1;
@@ -52,6 +53,7 @@ test('resolveLanes runs PR proof before trusted fallback per jobName and dedupli
     lanes: { a: 'Shared Job', b: 'Shared Job', c: 'Failing Trusted' },
     checkPr: true,
     checkTrusted: true,
+    nowMs: Date.parse('2026-09-01T11:00:00Z'),
     core: { warning: (msg) => warnings.push(msg) },
     resolvePr: async (jobName) => {
       if (jobName === 'Shared Job') prCalls += 1;
@@ -183,4 +185,23 @@ test('resolveLanes emits per-lane decisions with provenance and non-reuse diagno
   assert.equal(result.decisions.contracts.decision, 'execute');
   assert.equal(result.decisions.contracts.reason_code, 'expired_candidates');
   assert.equal(result.decisions.contracts.sources.default_branch.reason_code, 'inputs_mismatch_local');
+});
+
+test('a late workflow update cannot renew a stale job on a PR or default branch', async () => {
+  const nowMs = Date.parse('2026-12-21T14:00:00Z');
+  const completed = (offset) => new Date(nowMs + offset).toISOString();
+  const proof = {
+    run: { id: 7, updated_at: completed(-1000), run_attempt: 1 },
+    jobs: [{ completed_at: completed(-86400001) }, { completed_at: completed(-2000) }],
+  };
+  for (const checkPr of [true, false]) {
+    const result = await resolveLanes({
+      lanes: { tests: 'suite' }, checkPr, checkTrusted: !checkPr, nowMs,
+      resolvePr: async (_, accept) => { accept(proof); return { reused: true }; },
+      resolveTrusted: async () => proof,
+    });
+    assert.deepEqual(result.reused, {});
+    assert.equal(result.decisions.tests.reason_code, 'expired_candidates');
+    assert.deepEqual(result.measuredLanes, []);
+  }
 });
