@@ -208,14 +208,16 @@ def _align_step_number(
     """Validate provider step numbers against observed GitHub steps and their 1s-precision bounds."""
     if step_num is None or step_num < 1:
         return None, None, False
-    if observed_steps:
+    if observed_steps is not None:
         step = observed_steps.get(step_num)
         if step is None or step.conclusion == "skipped":
             return None, None, True
-        if step.started_at is not None and step.completed_at is not None:
-            # GitHub step timestamps have 1-second resolution; require interval overlap within +-1s.
-            if min(end_s, step.completed_at.timestamp() + 1.0) <= max(start_s, step.started_at.timestamp() - 1.0):
-                return None, None, True
+        # A boundary sample can span two steps. Keep it for job CPU only
+        # unless it fits the claimed step within GitHub's timestamp precision.
+        if step.started_at is None or step.completed_at is None:
+            return None, None, True
+        if start_s < step.started_at.timestamp() - 1 or end_s > step.completed_at.timestamp() + 1:
+            return None, None, True
         return step_num, step.name, False
     return step_num, (step_names or {}).get(step_num), False
 
@@ -405,7 +407,7 @@ def _parse_resource_steps(
             cpu_mc = _nonneg_float(entry.get("cpuMillicpus"))
             if number is None or number < 1 or measured_ms is None or cpu_mc is None or number in by_number:
                 continue
-            if observed_steps:
+            if observed_steps is not None:
                 observed = observed_steps.get(number)
                 if observed is None or observed.conclusion == "skipped":
                     continue
@@ -485,7 +487,7 @@ def parse_job_run_telemetry(
         if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and v >= 0
     ] if isinstance(raw_load, list) else []
 
-    steps_map = {step.number: step for step in observed_steps} if observed_steps else None
+    steps_map = {step.number: step for step in observed_steps} if observed_steps is not None else None
     resources = payload.get("resources") if isinstance(payload.get("resources"), dict) else None
     parsed_samples = _ParsedSamples()
     anon_peak_bytes: int | None = None

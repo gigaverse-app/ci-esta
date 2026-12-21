@@ -1305,6 +1305,21 @@ def test_step_number_alignment_rejects_unknown_skipped_and_time_misaligned_steps
             ],
         },
     }
+    # A sample that only grazes the end of setup cannot all belong to setup.
+    crossing = {"startMs": t0 + 9000, "endMs": t0 + 19_000, "stepNumber": 1, "cpuMillicpus": 8000}
+    crossed = parse_job_run_telemetry(
+        {**payload, "resources": {"samples": [payload["resources"]["samples"][0], crossing]}},
+        observed_steps=job.steps,
+    )
+    assert crossed.samples[1].step_number is None
+    assert crossed.peak_cores == 8.0
+    assert crossed.steps[0].peak_cores == 6.0
+
+    # A known empty job step list differs from an offline parse without GitHub context.
+    empty = parse_job_run_telemetry(payload, observed_steps=[])
+    assert empty.steps == []
+    assert empty.covered_seconds == pytest.approx(18.0)
+    assert all(sample.step_number is None for sample in empty.samples)
     telemetry = parse_job_run_telemetry(
         payload,
         observed_steps=job.steps,
