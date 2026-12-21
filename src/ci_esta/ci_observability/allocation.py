@@ -252,7 +252,7 @@ def measure_log(job: ObservedJobV1, step_names: Set[str], read_job_log: Callable
                                 )
                                 step_totals[step.number] = (step, prev[1] + covered, prev[2] + used, merged_peak)
                         break
-            if step_totals:
+            if step_totals and not allocation.steps:
                 allocation.steps = [
                     StepCpuAllocation(
                         step_number=step.number,
@@ -264,10 +264,86 @@ def measure_log(job: ObservedJobV1, step_names: Set[str], read_job_log: Callable
                     )
                     for _, (step, cov, used, peak) in sorted(step_totals.items())
                 ]
+            if allocation.peak_source == CpuSource.PROVIDER_TELEMETRY and allocation.source == CpuSource.RESOURCE_LOG:
+                allocation.source = CpuSource.MIXED
         measure_job_counter(job, step_names, log, allocation, job_cgroup=job_cgroup)
     except (httpx.HTTPError, ValueError, OverflowError):
         # Optional diagnostics must never stop an otherwise complete report.
         return
+
+
+def provider_identity_matches(
+    job: ObservedJobV1, sample: JobEvidence, run_id: int | None = None
+) -> bool:
+    """Verify a provider observation belongs to the exact same run, attempt, and job.
+
+    INVARIANT: Never attributes provider telemetry across runs, attempts, or mismatched job IDs.
+    """
+    expected_run_id = job.source_run_id if job.source_run_id is not None else run_id
+    return (
+        (sample.job_id is None or sample.job_id == job.job_id)
+        and (sample.run_attempt is None or sample.run_attempt == job.run_attempt)
+        and (
+            sample.source_run_id is None
+            or expected_run_id is None
+            or sample.source_run_id == expected_run_id
+        )
+    )
+
+
+def provider_step_allocations(
+    job: ObservedJobV1, sample: JobEvidence, run_id: int | None = None
+) -> list[StepCpuAllocation]:
+    """Convert provider StepResourceEvidence rows into StepCpuAllocation for exact matching steps."""
+    if not provider_identity_matches(job, sample, run_id):
+        return []
+    step_name_by_number = {step.number: step.name for step in job.steps}
+    return [
+        StepCpuAllocation(
+            step_number=row.step_number,
+            step_name=row.step_name or step_name_by_number.get(row.step_number),
+            covered_seconds=row.measured_seconds,
+            used_core_seconds=round(row.avg_cores * row.measured_seconds, 6),
+            peak_sampled_cores=row.peak_cores,
+            source=CpuSource.PROVIDER_TELEMETRY,
+        )
+        for row in sample.step_resources()
+        if row.measured_seconds > 0
+        and (not step_name_by_number or row.step_number in step_name_by_number)
+    ]
+
+
+def _apply_provider_evidence(
+    job: ObservedJobV1,
+    sample: JobEvidence,
+    allocation: RunnerCpuAllocation,
+    run_id: int | None,
+) -> bool:
+    """Apply matched provider telemetry; returns True when whole-job CPU coverage is supplied."""
+    if not provider_identity_matches(job, sample, run_id):
+        return False
+    step_rows = provider_step_allocations(job, sample, run_id)
+    if step_rows:
+        allocation.steps = step_rows
+    allocation.peak_sampled_cores = sample.peak_cores
+    if sample.peak_cores is not None:
+        allocation.peak_scope = CpuScope.JOB
+        allocation.peak_source = CpuSource.PROVIDER_TELEMETRY
+        peak_steps = [
+            row for row in allocation.steps
+            if row.peak_sampled_cores is not None and row.peak_sampled_cores == sample.peak_cores
+        ]
+        if len(peak_steps) == 1:
+            allocation.peak_step_number = peak_steps[0].step_number
+            allocation.peak_step_name = peak_steps[0].step_name
+    if sample.covered_seconds and sample.used_core_seconds is not None:
+        # The host interval can include startup outside the GitHub job window.
+        allocation.covered_seconds = min(sample.covered_seconds, allocation.occupied_seconds)
+        allocation.used_core_seconds = sample.used_core_seconds * allocation.covered_seconds / sample.covered_seconds
+        allocation.coverage_scope = CpuScope.JOB
+        allocation.source = CpuSource.PROVIDER_TELEMETRY
+        return True
+    return False
 
 
 def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | None, namespace: str,
@@ -297,51 +373,8 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
             allocation = RunnerCpuAllocation(pool=label, cores=cores, occupied_seconds=job.wall_seconds)
             allocated_job = job.model_copy(update={"cpu_allocation": allocation})
             if evidence and (sample := evidence.get(job.job_id)):
-                expected_run_id = job.source_run_id if job.source_run_id is not None else run_id
-                identity_matches = (
-                    (sample.job_id is None or sample.job_id == job.job_id)
-                    and (sample.run_attempt is None or sample.run_attempt == job.run_attempt)
-                    and (
-                        sample.source_run_id is None
-                        or expected_run_id is None
-                        or sample.source_run_id == expected_run_id
-                    )
-                )
-                if identity_matches:
-                    step_evidence = sample.step_resources()
-                    if step_evidence:
-                        step_name_by_number = {step.number: step.name for step in job.steps}
-                        allocation.steps = [
-                            StepCpuAllocation(
-                                step_number=row.step_number,
-                                step_name=row.step_name or step_name_by_number.get(row.step_number),
-                                covered_seconds=row.measured_seconds,
-                                used_core_seconds=round(row.avg_cores * row.measured_seconds, 6),
-                                peak_sampled_cores=row.peak_cores,
-                                source=CpuSource.PROVIDER_TELEMETRY,
-                            )
-                            for row in step_evidence
-                            if row.measured_seconds > 0
-                            and (not step_name_by_number or row.step_number in step_name_by_number)
-                        ]
-                    allocation.peak_sampled_cores = sample.peak_cores
-                    if sample.peak_cores is not None:
-                        allocation.peak_scope = CpuScope.JOB
-                        allocation.peak_source = CpuSource.PROVIDER_TELEMETRY
-                        peak_steps = [
-                            row for row in allocation.steps
-                            if row.peak_sampled_cores is not None and row.peak_sampled_cores == sample.peak_cores
-                        ]
-                        if len(peak_steps) == 1:
-                            allocation.peak_step_number = peak_steps[0].step_number
-                            allocation.peak_step_name = peak_steps[0].step_name
-                    if sample.covered_seconds and sample.used_core_seconds is not None:
-                        # The host interval can include startup outside the GitHub job window.
-                        allocation.covered_seconds = min(sample.covered_seconds, allocation.occupied_seconds)
-                        allocation.used_core_seconds = sample.used_core_seconds * allocation.covered_seconds / sample.covered_seconds
-                        allocation.coverage_scope = CpuScope.JOB
-                        allocation.source = CpuSource.PROVIDER_TELEMETRY
-                        return allocated_job
+                if _apply_provider_evidence(job, sample, allocation, run_id):
+                    return allocated_job
             sku = rate.sku if rate else STANDARD_LABEL_SKUS.get(label, "")
             dedicated_vm = (isinstance(resolved, PluginRate) and resolved.dedicated_vm
                             or standard_hosted and sku in {"actions_linux", "actions_linux_arm"}

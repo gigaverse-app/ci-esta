@@ -30,17 +30,10 @@ MICRODOLLAR = Decimal("0.000001")
 ACTIONABLE_ADVICE_KINDS = frozenset({"failing", "more-memory", "go-back", "smaller", "larger"})
 
 
-class JogStepResourcesV1(BaseModel):
+class JogStepResourcesV1(StepResourceEvidence):
     """Per-step host measurements from Jog's advice/runs?jobId API."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    step_number: int = Field(ge=1)
-    step_name: str | None = None
-    measured_seconds: float = Field(ge=0)
-    avg_cores: float = Field(ge=0)
-    memory_peak_bytes: int | None = Field(default=None, ge=0)
-    io_stall_seconds: float | None = Field(default=None, ge=0)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
 
 class JogJobTelemetryV1(JobEvidence):
@@ -73,18 +66,7 @@ class JogJobTelemetryV1(JobEvidence):
         return value
 
     def step_resources(self) -> tuple[StepResourceEvidence, ...]:
-        return tuple(
-            StepResourceEvidence(
-                step_number=step.step_number,
-                step_name=step.step_name,
-                measured_seconds=step.measured_seconds,
-                avg_cores=step.avg_cores,
-                memory_peak_bytes=step.memory_peak_bytes,
-                io_stall_seconds=step.io_stall_seconds,
-            )
-            for step in self.steps
-            if step.measured_seconds > 0
-        )
+        return tuple(self.steps)
 
 
 class JogJobAdviceV1(BaseModel):

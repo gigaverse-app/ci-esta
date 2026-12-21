@@ -463,9 +463,9 @@ def classify_step_phase(
         return StepPhase.TEARDOWN, ClassificationBasis.EXACT_LIFECYCLE, EvidenceConfidence.AUTHORITATIVE
     if stripped.startswith("Post ") and stripped[5:] in prior_step_names:
         return StepPhase.TEARDOWN, ClassificationBasis.EXACT_LIFECYCLE, EvidenceConfidence.AUTHORITATIVE
-    if name in cache_restore_steps and name not in cache_save_steps:
+    if stripped in cache_restore_steps and stripped not in cache_save_steps:
         return StepPhase.SETUP, ClassificationBasis.STRUCTURED_EVIDENCE, EvidenceConfidence.AUTHORITATIVE
-    if name in cache_save_steps and name not in cache_restore_steps:
+    if stripped in cache_save_steps and stripped not in cache_restore_steps:
         return StepPhase.TEARDOWN, ClassificationBasis.STRUCTURED_EVIDENCE, EvidenceConfidence.AUTHORITATIVE
     if (action_phase := _known_action_phase(stripped)) is not None:
         return action_phase, ClassificationBasis.KNOWN_ACTION, EvidenceConfidence.AUTHORITATIVE
@@ -548,9 +548,10 @@ def _resolve_step_cpu_map(
 def _extract_provider_step_cpu(report: CiObservabilityReportV1) -> dict[int, dict[int, StepCpuAllocation]]:
     """Recover provider-neutral per-step CPU from persisted ProviderEvidence during offline replay.
 
-    INVARIANT: Restricts step attribution to the exact same run/attempt/job and observed step_number.
+    Reuses ``allocation.provider_step_allocations`` so live collection and offline replay enforce
+    the exact same (run_id, run_attempt, job_id, step_number) identity guard.
     """
-    from ci_esta.ci_observability.models import StepCpuAllocation
+    from ci_esta.ci_observability.allocation import provider_step_allocations
     from ci_esta.ci_observability.providers import read_evidence
 
     jobs_by_id = {job.job_id: job for job in report.latest_attempt_jobs}
@@ -560,34 +561,12 @@ def _extract_provider_step_cpu(report: CiObservabilityReportV1) -> dict[int, dic
             job = jobs_by_id.get(job_id)
             if job is None:
                 continue
-            if sample.job_id is not None and sample.job_id != job.job_id:
-                continue
-            if sample.run_attempt is not None and sample.run_attempt != job.run_attempt:
-                continue
-            expected_run_id = job.source_run_id if job.source_run_id is not None else report.provenance.run_id
-            if sample.source_run_id is not None and sample.source_run_id != expected_run_id:
-                continue
-            rows = sample.step_resources()
+            rows = provider_step_allocations(job, sample, run_id=report.provenance.run_id)
             if not rows:
                 continue
-            valid_step_numbers = {step.number for step in job.steps}
             bucket = result.setdefault(job_id, {})
             for row in rows:
-                if row.measured_seconds <= 0:
-                    continue
-                if valid_step_numbers and row.step_number not in valid_step_numbers:
-                    continue
-                bucket.setdefault(
-                    row.step_number,
-                    StepCpuAllocation(
-                        step_number=row.step_number,
-                        step_name=row.step_name,
-                        covered_seconds=row.measured_seconds,
-                        used_core_seconds=round(row.avg_cores * row.measured_seconds, 6),
-                        peak_sampled_cores=row.peak_cores,
-                        source=CpuSource.PROVIDER_TELEMETRY,
-                    ),
-                )
+                bucket.setdefault(row.step_number, row)
     return result
 
 
@@ -606,9 +585,9 @@ def _cache_steps_for_job(
         if item.job != job.name or item.run_attempt != job.run_attempt:
             continue
         if item.restore_step:
-            restores.add(item.restore_step)
+            restores.add(item.restore_step.strip())
         if item.save_step:
-            saves.add(item.save_step)
+            saves.add(item.save_step.strip())
     return frozenset(restores), frozenset(saves)
 
 
@@ -1117,14 +1096,11 @@ def _build_critical_path_map(
     return EvidenceStatus.COMPLETE, "", by_name, list(cp.observed_path), list(cp.execution_path)
 
 
-def _timing_findings(
+def _delay_findings(
     job: JobDiagnosticsV1,
     required_gate_names: frozenset[str],
 ) -> list[BottleneckFindingV1]:
-    """Emit timing findings backed strictly by DAG, timestamps, or authoritative lifecycle steps.
-
-    INVARIANT: Low-confidence step name hints NEVER authorize timing or overhead findings.
-    """
+    """Emit upstream-wait, scheduling-handoff, and runner-queue findings from DAG/API timestamps."""
     assert job.wall_seconds is not None
     findings: list[BottleneckFindingV1] = []
     cp = job.critical_path
@@ -1158,40 +1134,25 @@ def _timing_findings(
                 )
             )
     if cp.handoff_delay_seconds is not None and cp.handoff_delay_seconds >= HANDOFF_DELAY_MIN_SECONDS:
-        if cp.blocking_prerequisite is not None:
-            findings.append(
-                BottleneckFindingV1(
-                    kind=BottleneckKind.PREREQUISITE_HANDOFF_DELAY,
-                    scope="job",
-                    job_id=job.job_id,
-                    job_name=job.name,
-                    phase=StepPhase.WAIT,
-                    on_observed_critical_path=on_cp,
-                    observed_slack_seconds=slack,
-                    impact_seconds=round(cp.handoff_delay_seconds, 3),
-                    summary=(
-                        f"{job.name} had {cp.handoff_delay_seconds:g}s scheduling handoff delay between "
-                        f"{cp.blocking_prerequisite} completion and job creation"
-                    ),
-                )
+        has_prereq = cp.blocking_prerequisite is not None
+        findings.append(
+            BottleneckFindingV1(
+                kind=BottleneckKind.PREREQUISITE_HANDOFF_DELAY if has_prereq else BottleneckKind.WORKFLOW_SCHEDULING_DELAY,
+                scope="job",
+                job_id=job.job_id,
+                job_name=job.name,
+                phase=StepPhase.WAIT,
+                on_observed_critical_path=on_cp,
+                observed_slack_seconds=slack,
+                impact_seconds=round(cp.handoff_delay_seconds, 3),
+                summary=(
+                    f"{job.name} had {cp.handoff_delay_seconds:g}s scheduling handoff delay between "
+                    f"{cp.blocking_prerequisite} completion and job creation"
+                    if has_prereq
+                    else f"{job.name} had {cp.handoff_delay_seconds:g}s workflow scheduling delay before job creation"
+                ),
             )
-        else:
-            findings.append(
-                BottleneckFindingV1(
-                    kind=BottleneckKind.WORKFLOW_SCHEDULING_DELAY,
-                    scope="job",
-                    job_id=job.job_id,
-                    job_name=job.name,
-                    phase=StepPhase.WAIT,
-                    on_observed_critical_path=on_cp,
-                    observed_slack_seconds=slack,
-                    impact_seconds=round(cp.handoff_delay_seconds, 3),
-                    summary=(
-                        f"{job.name} had {cp.handoff_delay_seconds:g}s workflow scheduling delay "
-                        f"before job creation"
-                    ),
-                )
-            )
+        )
     queue_s = cp.queue_seconds if cp.queue_seconds is not None else job.queue_seconds
     if queue_s is not None and queue_s >= RUNNER_QUEUE_MIN_SECONDS:
         findings.append(
@@ -1207,7 +1168,21 @@ def _timing_findings(
                 summary=f"{job.name} waited {queue_s:g}s in runner queue before starting",
             )
         )
-    # Only authoritative non-work lifecycle/structured steps + observed gaps authorize overhead findings.
+    return findings
+
+
+def _timing_findings(
+    job: JobDiagnosticsV1,
+    required_gate_names: frozenset[str],
+) -> list[BottleneckFindingV1]:
+    """Emit timing findings backed strictly by DAG, timestamps, or authoritative lifecycle steps.
+
+    INVARIANT: Low-confidence step name hints NEVER authorize timing or overhead findings.
+    """
+    assert job.wall_seconds is not None
+    findings = _delay_findings(job, required_gate_names)
+    on_cp, slack = job.critical_path.on_observed_critical_path, job.critical_path.observed_slack_seconds
+
     if job.authoritative_non_work_seconds is not None and job.wall_seconds > 0:
         non_work_total = job.authoritative_non_work_seconds + (job.unaccounted_gap_seconds or 0.0)
         non_work_share = min(1.0, non_work_total / job.wall_seconds)
@@ -1260,6 +1235,116 @@ def _timing_findings(
     return findings
 
 
+def _peak_outside_step_finding(job: JobDiagnosticsV1, focus_step: StepDiagnosticsV1) -> BottleneckFindingV1 | None:
+    if focus_step.average_cores is None or focus_step.average_cores <= 0:
+        return None
+    on_cp, slack = job.critical_path.on_observed_critical_path, job.critical_path.observed_slack_seconds
+    other_steps = [s for s in job.steps if s.number != focus_step.number and s.conclusion != "skipped"]
+    peak_step = max(
+        (s for s in other_steps if s.peak_sampled_cores is not None),
+        key=lambda s: (s.peak_sampled_cores or 0.0, -s.number),
+        default=None,
+    )
+    if (
+        peak_step is not None
+        and peak_step.peak_sampled_cores is not None
+        and peak_step.peak_sampled_cores >= focus_step.average_cores * PEAK_OUTSIDE_WORK_MIN_RATIO
+        and peak_step.peak_sampled_cores - focus_step.average_cores >= PEAK_OUTSIDE_WORK_MIN_DELTA_CORES
+    ):
+        phase_val = peak_step.phase if peak_step.classification_confidence == EvidenceConfidence.AUTHORITATIVE else None
+        return BottleneckFindingV1(
+            kind=BottleneckKind.PEAK_CPU_OUTSIDE_STEP,
+            scope="step",
+            job_id=job.job_id,
+            job_name=job.name,
+            phase=phase_val,
+            step_number=peak_step.number,
+            step_name=peak_step.name,
+            on_observed_critical_path=on_cp,
+            observed_slack_seconds=slack,
+            impact_seconds=focus_step.wall_seconds,
+            ratio=round(peak_step.peak_sampled_cores / focus_step.average_cores, 3),
+            summary=(
+                f"{job.name} step #{peak_step.number} ({peak_step.name}) peaked at "
+                f"{peak_step.peak_sampled_cores:g} cores, while step #{focus_step.number} "
+                f"({focus_step.name}, {focus_step.cpu_covered_seconds:g}s measured) averaged "
+                f"{focus_step.average_cores:g} cores"
+            ),
+        )
+    avg_step = max(
+        (s for s in other_steps if s.average_cores is not None),
+        key=lambda s: (s.average_cores or 0.0, -s.number),
+        default=None,
+    )
+    if (
+        avg_step is not None
+        and avg_step.average_cores is not None
+        and avg_step.average_cores >= focus_step.average_cores * PEAK_OUTSIDE_WORK_MIN_RATIO
+        and avg_step.average_cores - focus_step.average_cores >= PEAK_OUTSIDE_WORK_MIN_DELTA_CORES
+    ):
+        phase_val = avg_step.phase if avg_step.classification_confidence == EvidenceConfidence.AUTHORITATIVE else None
+        peak_note = f" (job peak {job.cpu.peak_sampled_cores:g} cores)" if job.cpu.peak_sampled_cores else ""
+        return BottleneckFindingV1(
+            kind=BottleneckKind.PEAK_CPU_OUTSIDE_STEP,
+            scope="step",
+            job_id=job.job_id,
+            job_name=job.name,
+            phase=phase_val,
+            step_number=avg_step.number,
+            step_name=avg_step.name,
+            on_observed_critical_path=on_cp,
+            observed_slack_seconds=slack,
+            impact_seconds=focus_step.wall_seconds,
+            ratio=round(avg_step.average_cores / focus_step.average_cores, 3),
+            summary=(
+                f"{job.name} step #{avg_step.number} ({avg_step.name}) averaged "
+                f"{avg_step.average_cores:g} cores{peak_note}, while step #{focus_step.number} "
+                f"({focus_step.name}, {focus_step.cpu_covered_seconds:g}s measured) averaged "
+                f"{focus_step.average_cores:g} cores"
+            ),
+        )
+    return None
+
+
+def _occupancy_divergence_findings(
+    job: JobDiagnosticsV1,
+    *,
+    avg_cores: float,
+    utilization_ratio: float,
+    focus_step: StepDiagnosticsV1 | None = None,
+) -> list[BottleneckFindingV1]:
+    if job.cpu.allocated_cores is None or utilization_ratio > OCCUPANCY_DIVERGENCE_MAX_CPU_UTILIZATION:
+        return []
+    on_cp, slack = job.critical_path.on_observed_critical_path, job.critical_path.observed_slack_seconds
+    cpu_desc = (
+        f"measured CPU in step #{focus_step.number} ({focus_step.name})"
+        if focus_step is not None
+        else "job measured CPU"
+    )
+    return [
+        BottleneckFindingV1(
+            kind=BottleneckKind.OCCUPANCY_CPU_DIVERGENCE,
+            scope="shard_pool",
+            job_id=job.job_id,
+            job_name=job.name,
+            step_number=focus_step.number if focus_step is not None else None,
+            step_name=focus_step.name if focus_step is not None else None,
+            pool=pool.pool,
+            on_observed_critical_path=on_cp,
+            observed_slack_seconds=slack,
+            impact_seconds=pool.wall_seconds,
+            ratio=pool.slot_occupancy,
+            summary=(
+                f"{job.name} pool {pool.pool} had {pool.slot_occupancy:.0%} slot occupancy across "
+                f"{pool.measured_shards} shards ({pool.wall_seconds:g}s wall), while {cpu_desc} "
+                f"averaged {avg_cores:g} of {job.cpu.allocated_cores:g} cores ({utilization_ratio:.0%})"
+            ),
+        )
+        for pool in job.shard_pools
+        if pool.slot_occupancy is not None and pool.slot_occupancy >= OCCUPANCY_DIVERGENCE_MIN_OCCUPANCY
+    ]
+
+
 def _cpu_and_occupancy_findings(job: JobDiagnosticsV1) -> list[BottleneckFindingV1]:
     """Emit CPU and occupancy findings strictly from measured counters and shard intervals.
 
@@ -1271,17 +1356,13 @@ def _cpu_and_occupancy_findings(job: JobDiagnosticsV1) -> list[BottleneckFinding
         return []
     findings: list[BottleneckFindingV1] = []
     on_cp, slack = job.critical_path.on_observed_critical_path, job.critical_path.observed_slack_seconds
-    measured_steps = [
+    candidate_steps = [
         step for step in job.steps
         if step.conclusion != "skipped"
         and step.cpu_covered_seconds >= UNDERUTILIZED_CPU_MIN_COVERED_SECONDS
         and step.average_cores is not None
         and step.utilization_ratio is not None
-    ]
-    # Pick the longest non-authoritative-non-work measured step (or longest measured step) as primary window.
-    candidate_steps = [
-        step for step in measured_steps
-        if not (
+        and not (
             step.classification_confidence == EvidenceConfidence.AUTHORITATIVE
             and step.phase in {StepPhase.SETUP, StepPhase.WAIT, StepPhase.TEARDOWN}
         )
@@ -1289,80 +1370,8 @@ def _cpu_and_occupancy_findings(job: JobDiagnosticsV1) -> list[BottleneckFinding
     focus_step = max(candidate_steps, key=lambda s: (s.cpu_covered_seconds, -s.number), default=None)
 
     if focus_step is not None and focus_step.average_cores is not None and focus_step.utilization_ratio is not None:
-        # 1. Check whether a DIFFERENT step had a provably higher peak (or higher average, which bounds peak).
-        other_steps = [s for s in job.steps if s.number != focus_step.number and s.conclusion != "skipped"]
-        peak_step = max(
-            (s for s in other_steps if s.peak_sampled_cores is not None),
-            key=lambda s: (s.peak_sampled_cores or 0.0, -s.number),
-            default=None,
-        )
-        if (
-            peak_step is not None
-            and peak_step.peak_sampled_cores is not None
-            and focus_step.average_cores > 0
-            and peak_step.peak_sampled_cores >= focus_step.average_cores * PEAK_OUTSIDE_WORK_MIN_RATIO
-            and peak_step.peak_sampled_cores - focus_step.average_cores >= PEAK_OUTSIDE_WORK_MIN_DELTA_CORES
-        ):
-            phase_val = peak_step.phase if peak_step.classification_confidence == EvidenceConfidence.AUTHORITATIVE else None
-            findings.append(
-                BottleneckFindingV1(
-                    kind=BottleneckKind.PEAK_CPU_OUTSIDE_STEP,
-                    scope="step",
-                    job_id=job.job_id,
-                    job_name=job.name,
-                    phase=phase_val,
-                    step_number=peak_step.number,
-                    step_name=peak_step.name,
-                    on_observed_critical_path=on_cp,
-                    observed_slack_seconds=slack,
-                    impact_seconds=focus_step.wall_seconds,
-                    ratio=round(peak_step.peak_sampled_cores / focus_step.average_cores, 3),
-                    summary=(
-                        f"{job.name} step #{peak_step.number} ({peak_step.name}) peaked at "
-                        f"{peak_step.peak_sampled_cores:g} cores, while step #{focus_step.number} "
-                        f"({focus_step.name}, {focus_step.cpu_covered_seconds:g}s measured) averaged "
-                        f"{focus_step.average_cores:g} cores"
-                    ),
-                )
-            )
-        else:
-            avg_step = max(
-                (s for s in other_steps if s.average_cores is not None),
-                key=lambda s: (s.average_cores or 0.0, -s.number),
-                default=None,
-            )
-            if (
-                avg_step is not None
-                and avg_step.average_cores is not None
-                and focus_step.average_cores > 0
-                and avg_step.average_cores >= focus_step.average_cores * PEAK_OUTSIDE_WORK_MIN_RATIO
-                and avg_step.average_cores - focus_step.average_cores >= PEAK_OUTSIDE_WORK_MIN_DELTA_CORES
-            ):
-                phase_val = avg_step.phase if avg_step.classification_confidence == EvidenceConfidence.AUTHORITATIVE else None
-                peak_note = f" (job peak {job.cpu.peak_sampled_cores:g} cores)" if job.cpu.peak_sampled_cores else ""
-                findings.append(
-                    BottleneckFindingV1(
-                        kind=BottleneckKind.PEAK_CPU_OUTSIDE_STEP,
-                        scope="step",
-                        job_id=job.job_id,
-                        job_name=job.name,
-                        phase=phase_val,
-                        step_number=avg_step.number,
-                        step_name=avg_step.name,
-                        on_observed_critical_path=on_cp,
-                        observed_slack_seconds=slack,
-                        impact_seconds=focus_step.wall_seconds,
-                        ratio=round(avg_step.average_cores / focus_step.average_cores, 3),
-                        summary=(
-                            f"{job.name} step #{avg_step.number} ({avg_step.name}) averaged "
-                            f"{avg_step.average_cores:g} cores{peak_note}, while step #{focus_step.number} "
-                            f"({focus_step.name}, {focus_step.cpu_covered_seconds:g}s measured) averaged "
-                            f"{focus_step.average_cores:g} cores"
-                        ),
-                    )
-                )
-
-        # 2. Underutilized measured CPU window and occupancy-vs-CPU divergence.
+        if (peak_finding := _peak_outside_step_finding(job, focus_step)) is not None:
+            findings.append(peak_finding)
         if focus_step.utilization_ratio <= UNDERUTILIZED_CPU_MAX_RATIO:
             phase_val = focus_step.phase if focus_step.classification_confidence == EvidenceConfidence.AUTHORITATIVE else None
             findings.append(
@@ -1386,64 +1395,26 @@ def _cpu_and_occupancy_findings(job: JobDiagnosticsV1) -> list[BottleneckFinding
                     ),
                 )
             )
-            for pool in job.shard_pools:
-                if (
-                    pool.slot_occupancy is not None
-                    and pool.slot_occupancy >= OCCUPANCY_DIVERGENCE_MIN_OCCUPANCY
-                    and focus_step.utilization_ratio <= OCCUPANCY_DIVERGENCE_MAX_CPU_UTILIZATION
-                ):
-                    findings.append(
-                        BottleneckFindingV1(
-                            kind=BottleneckKind.OCCUPANCY_CPU_DIVERGENCE,
-                            scope="shard_pool",
-                            job_id=job.job_id,
-                            job_name=job.name,
-                            step_number=focus_step.number,
-                            step_name=focus_step.name,
-                            pool=pool.pool,
-                            on_observed_critical_path=on_cp,
-                            observed_slack_seconds=slack,
-                            impact_seconds=pool.wall_seconds,
-                            ratio=pool.slot_occupancy,
-                            summary=(
-                                f"{job.name} pool {pool.pool} had {pool.slot_occupancy:.0%} slot occupancy across "
-                                f"{pool.measured_shards} shards ({pool.wall_seconds:g}s wall), while measured CPU in "
-                                f"step #{focus_step.number} ({focus_step.name}) averaged {focus_step.average_cores:g} "
-                                f"of {job.cpu.allocated_cores:g} cores ({focus_step.utilization_ratio:.0%})"
-                            ),
-                        )
-                    )
+            findings.extend(
+                _occupancy_divergence_findings(
+                    job,
+                    avg_cores=focus_step.average_cores,
+                    utilization_ratio=focus_step.utilization_ratio,
+                    focus_step=focus_step,
+                )
+            )
     elif (
         job.cpu.utilization_ratio is not None
         and job.cpu.average_cores is not None
         and job.cpu.covered_seconds >= UNDERUTILIZED_CPU_MIN_COVERED_SECONDS
-        and job.cpu.utilization_ratio <= UNDERUTILIZED_CPU_MAX_RATIO
     ):
-        for pool in job.shard_pools:
-            if (
-                pool.slot_occupancy is not None
-                and pool.slot_occupancy >= OCCUPANCY_DIVERGENCE_MIN_OCCUPANCY
-                and job.cpu.utilization_ratio <= OCCUPANCY_DIVERGENCE_MAX_CPU_UTILIZATION
-            ):
-                findings.append(
-                    BottleneckFindingV1(
-                        kind=BottleneckKind.OCCUPANCY_CPU_DIVERGENCE,
-                        scope="shard_pool",
-                        job_id=job.job_id,
-                        job_name=job.name,
-                        pool=pool.pool,
-                        on_observed_critical_path=on_cp,
-                        observed_slack_seconds=slack,
-                        impact_seconds=pool.wall_seconds,
-                        ratio=pool.slot_occupancy,
-                        summary=(
-                            f"{job.name} pool {pool.pool} had {pool.slot_occupancy:.0%} slot occupancy across "
-                            f"{pool.measured_shards} shards ({pool.wall_seconds:g}s wall), while job measured CPU "
-                            f"averaged {job.cpu.average_cores:g} of {job.cpu.allocated_cores:g} cores "
-                            f"({job.cpu.utilization_ratio:.0%})"
-                        ),
-                    )
-                )
+        findings.extend(
+            _occupancy_divergence_findings(
+                job,
+                avg_cores=job.cpu.average_cores,
+                utilization_ratio=job.cpu.utilization_ratio,
+            )
+        )
     return findings
 
 
@@ -1510,6 +1481,59 @@ def _compute_run_overlap(
     )
 
 
+def _collect_run_findings(
+    report: CiObservabilityReportV1,
+    job_diags: Sequence[JobDiagnosticsV1],
+    all_pools: Sequence[ShardPoolDiagnosticsV1],
+) -> list[BottleneckFindingV1]:
+    required_gate_names = frozenset(
+        next((job.name for job in report.latest_attempt_jobs if job.job_id == gate.observed_job_id), gate.identity)
+        for gate in report.required_gates
+        if gate.kind.value == "actions_job"
+    )
+    findings: list[BottleneckFindingV1] = []
+    for diag in job_diags:
+        if diag.conclusion == "skipped" or diag.wall_seconds is None:
+            continue
+        findings.extend(_timing_findings(diag, required_gate_names))
+        findings.extend(_cpu_and_occupancy_findings(diag))
+    findings.extend(_shard_pool_findings(all_pools, {diag.job_id: diag for diag in job_diags}))
+    findings.sort(
+        key=lambda f: (
+            0 if f.on_observed_critical_path is True else (1 if f.on_observed_critical_path is None else 2),
+            -(f.impact_seconds or 0.0),
+            f.job_name or "",
+            f.kind.value,
+            f.pool or "",
+        )
+    )
+    return findings
+
+
+def _determine_evidence_status(
+    cp_status: EvidenceStatus,
+    timed_count: int,
+    skipped_count: int,
+    untimed_count: int,
+    job_diags: Sequence[JobDiagnosticsV1],
+    missing: list[str],
+) -> EvidenceStatus:
+    if not timed_count and not skipped_count:
+        missing.append("no_jobs_observed")
+        return EvidenceStatus.UNAVAILABLE
+    if (
+        cp_status == EvidenceStatus.COMPLETE
+        and not untimed_count
+        and all(
+            diag.step_timing_status == EvidenceStatus.COMPLETE and diag.cpu.status == EvidenceStatus.COMPLETE
+            for diag in job_diags
+            if diag.conclusion != "skipped"
+        )
+    ):
+        return EvidenceStatus.COMPLETE
+    return EvidenceStatus.PARTIAL
+
+
 def analyze_report(
     report: CiObservabilityReportV1,
     *,
@@ -1557,12 +1581,8 @@ def analyze_report(
         _analyze_job(
             report=report,
             job=job,
-            allocation=job.cpu_allocation or allocations_by_key.get((job.job_id, job.run_attempt)),
-            step_cpu_map=_resolve_step_cpu_map(
-                job,
-                job.cpu_allocation or allocations_by_key.get((job.job_id, job.run_attempt)),
-                provider_steps,
-            ),
+            allocation=(alloc := job.cpu_allocation or allocations_by_key.get((job.job_id, job.run_attempt))),
+            step_cpu_map=_resolve_step_cpu_map(job, alloc, provider_steps),
             cp_diag=cp_by_name.get(job.name, JobCriticalPathDiagnosticsV1()),
             matched_pools=pools_by_job.get(job.job_id, []),
             peer_intervals=[iv for jid, iv in job_intervals.items() if jid != job.job_id],
@@ -1578,55 +1598,16 @@ def analyze_report(
         missing.append("untimed_jobs_present")
 
     overlap = _compute_run_overlap(timed_jobs, job_intervals, missing)
+    cp = report.critical_path if cp_status == EvidenceStatus.COMPLETE else None
     observed_elapsed = (
-        round(report.critical_path.elapsed_seconds, 3)
-        if cp_status == EvidenceStatus.COMPLETE and report.critical_path is not None and report.critical_path.elapsed_seconds is not None
-        else report.attempt_elapsed_seconds
+        round(cp.elapsed_seconds, 3) if cp is not None and cp.elapsed_seconds is not None else report.attempt_elapsed_seconds
     )
-    execution_cp = (
-        round(report.critical_path.execution_seconds, 3)
-        if cp_status == EvidenceStatus.COMPLETE and report.critical_path is not None and report.critical_path.execution_seconds is not None
-        else None
-    )
+    execution_cp = round(cp.execution_seconds, 3) if cp is not None and cp.execution_seconds is not None else None
     cp_delay = round(max(0.0, observed_elapsed - execution_cp), 3) if observed_elapsed is not None and execution_cp is not None else None
-
-    required_gate_names = frozenset(
-        next((job.name for job in report.latest_attempt_jobs if job.job_id == gate.observed_job_id), gate.identity)
-        for gate in report.required_gates
-        if gate.kind.value == "actions_job"
+    findings = _collect_run_findings(report, job_diags, all_pools)
+    evidence_status = _determine_evidence_status(
+        cp_status, len(timed_jobs), len(skipped_jobs), len(untimed_jobs), job_diags, missing
     )
-    findings: list[BottleneckFindingV1] = []
-    for diag in job_diags:
-        if diag.conclusion == "skipped" or diag.wall_seconds is None:
-            continue
-        findings.extend(_timing_findings(diag, required_gate_names))
-        findings.extend(_cpu_and_occupancy_findings(diag))
-    findings.extend(_shard_pool_findings(all_pools, {diag.job_id: diag for diag in job_diags}))
-    findings.sort(
-        key=lambda f: (
-            0 if f.on_observed_critical_path is True else (1 if f.on_observed_critical_path is None else 2),
-            -(f.impact_seconds or 0.0),
-            f.job_name or "",
-            f.kind.value,
-            f.pool or "",
-        )
-    )
-
-    if not timed_jobs and not skipped_jobs:
-        evidence_status = EvidenceStatus.UNAVAILABLE
-        missing.append("no_jobs_observed")
-    elif (
-        cp_status == EvidenceStatus.COMPLETE
-        and not untimed_jobs
-        and all(
-            diag.step_timing_status == EvidenceStatus.COMPLETE and diag.cpu.status == EvidenceStatus.COMPLETE
-            for diag in job_diags
-            if diag.conclusion != "skipped"
-        )
-    ):
-        evidence_status = EvidenceStatus.COMPLETE
-    else:
-        evidence_status = EvidenceStatus.PARTIAL
 
     return RunDiagnosticsV1(
         evidence_status=evidence_status,

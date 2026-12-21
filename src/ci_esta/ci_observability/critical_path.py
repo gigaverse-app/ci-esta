@@ -93,9 +93,14 @@ def hydrate_observed_nodes(
         return list(result.nodes)
     if all(node.observed_slack_seconds is not None and node.ready_offset_seconds is not None for node in result.nodes):
         return list(result.nodes)
-    expanded = {node.name: list(node.needs) for node in result.nodes}
-    order = list(TopologicalSorter(expanded).static_order())
     by_name = {node.name: node for node in result.nodes}
+    if any(parent not in by_name for node in result.nodes for parent in node.needs):
+        return list(result.nodes)
+    expanded = {node.name: list(node.needs) for node in result.nodes}
+    try:
+        order = list(TopologicalSorter(expanded).static_order())
+    except CycleError:
+        return list(result.nodes)
     durations: dict[str, float] = {}
     waits: dict[str, float] = {}
     ready_offsets: dict[str, float] = {}

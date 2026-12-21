@@ -995,3 +995,153 @@ def test_real_public_benchmark_reports_replay_cleanly_and_preserve_invariants() 
         and f.impact_seconds == pytest.approx(10.0)
         for f in gap_diag.findings
     )
+
+
+def test_prometheus_peak_straddling_steps_keeps_peak_step_unattributed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """INVARIANT: When a Prometheus peak scrape spans multiple steps, peak_scope stays JOB
+    and peak_step_number stays None rather than guessing step ownership."""
+    job = _job(
+        801,
+        "Tests",
+        0,
+        40,
+        created=0,
+        runner_name="pod-straddle",
+        labels=["pool-8vcpu"],
+        steps=[
+            _step(1, "Run ./actions/setup-cached-uv", 0, 15),
+            _step(2, "Run pytest", 15, 40),
+        ],
+    )
+    report = build_report(
+        repository="example/project",
+        pull_request_number=None,
+        run=_run(),
+        latest_jobs=[job],
+        billing_jobs=[job],
+        commit_statuses=[],
+        gate_selectors=[],
+        observed_at=_at(45),
+    )
+    t0 = ORIGIN.timestamp()
+    # Peak scrape [10..20] (7.5 cores) straddles step 1 [0..15] and step 2 [15..40].
+    samples = [
+        [t0 + 0, "0.0"],
+        [t0 + 10, "10.0"],
+        [t0 + 20, "85.0"],
+        [t0 + 40, "125.0"],
+    ]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"data": {"result": [{"values": samples}]}}))
+    client = httpx.Client(transport=transport)
+    monkeypatch.setattr(allocation.httpx, "Client", lambda **options: client)
+    rate = RunnerSkuRateV1(sku="linux_8_core", runner_label="pool-8vcpu", allocated_cores=8)
+    (allocated,) = allocation.collect(report.billing_jobs, [rate], "http://prometheus", "arc-runners")
+    assert allocated.cpu_allocation is not None
+    assert allocated.cpu_allocation.peak_sampled_cores == pytest.approx(7.5)
+    assert allocated.cpu_allocation.peak_scope == CpuScope.JOB
+    assert allocated.cpu_allocation.peak_step_number is None
+    assert allocated.cpu_allocation.peak_step_name is None
+
+
+@pytest.mark.parametrize("skewed_created", [9.0, 21.0])
+def test_clock_skewed_created_at_leaves_handoff_queue_split_unknown(skewed_created: float) -> None:
+    """INVARIANT: When created_at falls outside [ready, start], handoff_delay_seconds and
+    queue_seconds both stay None while post_prerequisite_delay_seconds stays exact."""
+    plan = _job(1, "plan", 0, 10, created=0)
+    work = _job(2, "work", 20, 30, created=skewed_created)
+    gate = _job(3, "gate", 30, 31, created=30)
+    report = build_report(
+        repository="example/project",
+        pull_request_number=None,
+        run=_run(),
+        latest_jobs=[plan, work, gate],
+        billing_jobs=[plan, work, gate],
+        commit_statuses=[],
+        gate_selectors=[ActionsJobGateSelectorV1(kind=GateKind.ACTIONS_JOB, job_name="gate")],
+        observed_at=_at(35),
+        job_dependencies={"plan": [], "work": ["plan"], "gate": ["work"]},
+    )
+    diag = analyze_report(report)
+    work_diag = next(j for j in diag.jobs if j.name == "work")
+    assert work_diag.critical_path.post_prerequisite_delay_seconds == pytest.approx(10.0)
+    assert work_diag.critical_path.handoff_delay_seconds is None
+    assert work_diag.critical_path.queue_seconds is None
+    assert "handoff_vs_queue_split_unavailable" in work_diag.missing_evidence
+
+
+@pytest.mark.parametrize(
+    "bad_identity",
+    [
+        {"job_id": 9999},
+        {"run_attempt": 2},
+        {"source_run_id": 999},
+    ],
+)
+def test_allocation_collect_rejects_mismatched_provider_identity(bad_identity: dict[str, int]) -> None:
+    """INVARIANT: allocation.collect ignores provider JobEvidence when run/attempt/job IDs disagree."""
+    job = _job(
+        9010,
+        "Tests",
+        0,
+        50,
+        created=0,
+        labels=["jog-8vcpu"],
+        runner_name="jog-vm-10",
+        steps=[_step(1, "Run pytest", 0, 50)],
+    )
+    report = build_report(
+        repository="example/project",
+        pull_request_number=None,
+        run=_run(run_id=500, attempt=1),
+        latest_jobs=[job],
+        billing_jobs=[job],
+        commit_statuses=[],
+        gate_selectors=[],
+        observed_at=_at(55),
+        pricing_plugins=("auto",),
+    )
+    bad_sample = JogJobTelemetryV1(
+        size="jog-8vcpu",
+        billed_seconds=50.0,
+        billed_cost_usd=Decimal("0.003667"),
+        covered_seconds=50.0,
+        used_core_seconds=200.0,
+        peak_cores=6.0,
+        steps=[JogStepResourcesV1(step_number=1, step_name="Run pytest", measured_seconds=50.0, avg_cores=4.0)],
+        **bad_identity,
+    )
+    (allocated,) = allocation.collect(
+        report.billing_jobs,
+        [],
+        None,
+        "",
+        pricing_plugins=("auto",),
+        evidence={9010: bad_sample},
+        run_id=500,
+    )
+    assert allocated.cpu_allocation is not None
+    assert allocated.cpu_allocation.covered_seconds == 0
+    assert allocated.cpu_allocation.used_core_seconds is None
+    assert allocated.cpu_allocation.steps == []
+
+
+def test_hydrate_observed_nodes_returns_unchanged_on_malformed_dangling_prerequisite() -> None:
+    """INVARIANT: Malformed saved CriticalPathResult JSON with a missing prerequisite does not crash."""
+    malformed = CriticalPathResult(
+        status="complete",
+        elapsed_seconds=10.0,
+        execution_seconds=10.0,
+        observed_path=["orphan"],
+        execution_path=["orphan"],
+        nodes=[
+            PathNode(
+                name="orphan",
+                needs=["missing_parent"],
+                conclusion="success",
+                execution_seconds=10.0,
+                delay_seconds=0.0,
+                slack_seconds=0.0,
+            )
+        ],
+    )
+    assert hydrate_observed_nodes(malformed, {"orphan": 0.0}) == malformed.nodes
