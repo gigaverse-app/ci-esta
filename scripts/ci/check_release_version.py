@@ -77,7 +77,7 @@ def verify_release_version(
         )
 
     is_stable = bool(STABLE_SEMVER.fullmatch(version))
-    if require_manifest or (is_stable and manifest_path.is_file()):
+    if require_manifest or is_stable:
         if not manifest_path.is_file():
             raise ValueError("Missing .release-please-manifest.json")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

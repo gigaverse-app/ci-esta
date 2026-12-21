@@ -107,7 +107,7 @@ def _run_release_scope_step(
     associated_pr: dict | None = None,
 ) -> dict:
     """Execute the actual release-scope github-script step from ci.yml against real Git + strictGithub."""
-    step = _step(_load(CI_WORKFLOW), "plan", "release-scope")
+    step = _step(_load(CI_WORKFLOW), "plan", "release-push")
     runner = r"""
 const { strictGithub } = require(process.env.STRICT_FAKE);
 const assoc = JSON.parse(process.env.ASSOCIATED_PR);
@@ -147,7 +147,6 @@ new AsyncFunction('github', 'context', 'core', process.env.STEP_SCRIPT)(github, 
     env = os.environ | {
         "STRICT_FAKE": str(STRICT_FAKE),
         "STEP_SCRIPT": step["with"]["script"],
-        "RELEASE_SCOPE_PROFILE": step["env"]["RELEASE_SCOPE_PROFILE"],
         "RELEASE_SCOPE_BRANCH": step["env"]["RELEASE_SCOPE_BRANCH"],
         "EVENT_NAME": event_name,
         "CONTEXT_SHA": sha,
@@ -213,30 +212,12 @@ def _gate_passes(needs: dict[str, dict[str, str]], required: dict[str, bool]) ->
 class TestReleaseScopeRealWorldReplay:
     """INVARIANT: release-scope admits ONLY verified same-repo Release Please version-only transitions."""
 
-    def test_positive_pr_merge_replay_classifies_release_only(self, tmp_path: Path) -> None:
-        base = _seed_release_repo(tmp_path)
-        _git(tmp_path, "checkout", "-q", "-b", RELEASE_BRANCH)
-        _apply_release_bump(tmp_path)
-        pr_head = commit(tmp_path)
-        # Synthesize GitHub's refs/pull/N/merge commit (parents: [base, pr_head]).
-        _git(tmp_path, "checkout", "-q", base)
-        _git(tmp_path, "merge", "--no-ff", "-q", "-m", "Merge release PR", pr_head)
-        merge_sha = _git(tmp_path, "rev-parse", "HEAD")
-
-        result = _run_release_scope_step(
-            tmp_path,
-            event_name="pull_request",
-            sha=merge_sha,
-            ref="refs/pull/361/merge",
-            payload={
-                "pull_request": {
-                    "base": {"ref": "main", "sha": base, "repo": {"full_name": REPO_FULL_NAME}},
-                    "head": {"ref": RELEASE_BRANCH, "sha": pr_head, "repo": {"full_name": REPO_FULL_NAME}},
-                }
-            },
-        )
-        assert result["outputs"]["release-only"] == "true"
-        assert not result["warnings"]
+    def test_pr_uses_shared_classifier_before_planning(self) -> None:
+        plan = _load(CI_WORKFLOW)["jobs"]["plan"]["steps"]
+        scope = next(step for step in plan if step.get("id") == "release-pr")
+        assert scope["uses"] == "./actions/release-scope"
+        assert scope["with"] == {"profile": "python", "branch": RELEASE_BRANCH}
+        assert plan.index(scope) < next(i for i, step in enumerate(plan) if step.get("id") == "selection")
 
     def test_positive_main_push_replay_classifies_release_only(self, tmp_path: Path) -> None:
         base = _seed_release_repo(tmp_path)
@@ -260,72 +241,6 @@ class TestReleaseScopeRealWorldReplay:
         )
         assert result["outputs"]["release-only"] == "true"
         assert not result["warnings"]
-
-    @pytest.mark.parametrize(
-        "mutation",
-        [
-            "wrong-branch",
-            "fork-pr",
-            "wrong-base-ref",
-            "source-change",
-            "workflow-change",
-            "dependency-bump",
-            "manifest-mismatch",
-            "version-decrease",
-            "comment-edit",
-            "not-merge-checkout",
-        ],
-    )
-    def test_negative_pr_replays_refuse_release_only(self, tmp_path: Path, mutation: str) -> None:
-        """Branch name alone never self-approves: any real change, fork, or mismatch returns false."""
-        base = _seed_release_repo(tmp_path)
-        branch = "feat/manual-bump" if mutation == "wrong-branch" else RELEASE_BRANCH
-        _git(tmp_path, "checkout", "-q", "-b", branch)
-        _apply_release_bump(tmp_path, version="1.44.0" if mutation == "version-decrease" else NEW_VERSION)
-        if mutation == "source-change":
-            write(tmp_path, "src/ci_esta/cli.py", "def main() -> int:\n    return 1\n")
-        elif mutation == "workflow-change":
-            write(tmp_path, ".github/workflows/ci.yml", "name: CI\n")
-        elif mutation == "dependency-bump":
-            write(
-                tmp_path,
-                "pyproject.toml",
-                (tmp_path / "pyproject.toml").read_text(encoding="utf-8").replace("httpx>=0.28,<1", "httpx>=0.29,<1"),
-            )
-        elif mutation == "manifest-mismatch":
-            write(tmp_path, ".release-please-manifest.json", '{".": "9.9.9"}\n')
-        elif mutation == "comment-edit":
-            write(tmp_path, "pyproject.toml", (tmp_path / "pyproject.toml").read_text(encoding="utf-8") + "# note\n")
-        pr_head = commit(tmp_path)
-
-        if mutation == "not-merge-checkout":
-            checked_out = pr_head
-        else:
-            _git(tmp_path, "checkout", "-q", base)
-            _git(tmp_path, "merge", "--no-ff", "-q", "-m", "Merge PR", pr_head)
-            checked_out = _git(tmp_path, "rev-parse", "HEAD")
-
-        result = _run_release_scope_step(
-            tmp_path,
-            event_name="pull_request",
-            sha=checked_out,
-            ref="refs/pull/999/merge",
-            payload={
-                "pull_request": {
-                    "base": {
-                        "ref": "staging" if mutation == "wrong-base-ref" else "main",
-                        "sha": base,
-                        "repo": {"full_name": REPO_FULL_NAME},
-                    },
-                    "head": {
-                        "ref": branch,
-                        "sha": pr_head,
-                        "repo": {"full_name": "attacker/ci-esta" if mutation == "fork-pr" else REPO_FULL_NAME},
-                    },
-                }
-            },
-        )
-        assert result["outputs"]["release-only"] == "false"
 
     @pytest.mark.parametrize("mutation", ["non-release-pr", "source-change", "multi-commit-push", "rerun-attempt", "non-main-ref"])
     def test_negative_push_replays_refuse_release_only(self, tmp_path: Path, mutation: str) -> None:
@@ -562,45 +477,11 @@ class TestPlanSummaryAndGateRouting:
         base_ctx["steps"]["summary"]["outputs"]["lanes"] = '{"quint":true,"tests":false,"package":false}'
         assert evaluate(evidence_if, base_ctx)
 
-    def test_test_full_label_and_manual_or_publish_events_disable_release_scope(self) -> None:
-        ci = _load(CI_WORKFLOW)
-        cond = _step(ci, "plan", "release-scope")["if"]
-        assert evaluate(
-            cond,
-            {
-                "inputs": {"full-checkpoint": False},
-                "github": {
-                    "run_attempt": 1,
-                    "event_name": "pull_request",
-                    "event": {"pull_request": {"labels": []}},
-                },
-            },
-        )
-        assert not evaluate(
-            cond,
-            {
-                "inputs": {"full-checkpoint": False},
-                "github": {
-                    "run_attempt": 1,
-                    "event_name": "pull_request",
-                    "event": {"pull_request": {"labels": [{"name": "test:full"}]}},
-                },
-            },
-        )
-        assert not evaluate(
-            cond,
-            {
-                "inputs": {"full-checkpoint": True},
-                "github": {"run_attempt": 1, "event_name": "release", "event": {}},
-            },
-        )
-        assert not evaluate(
-            cond,
-            {
-                "inputs": {"full-checkpoint": False},
-                "github": {"run_attempt": 1, "event_name": "workflow_dispatch", "event": {}},
-            },
-        )
+    def test_only_one_event_can_admit_a_verified_release(self) -> None:
+        flag = _step(_load(CI_WORKFLOW), "plan", "release-scope")["env"]["RELEASE_ONLY"]
+        for pr, push in [("true", ""), ("", "true"), ("false", ""), ("", ""), ("", "false")]:
+            steps = {"release-pr": {"outputs": {"release-only": pr}}, "release-push": {"outputs": {"release-only": push}}}
+            assert evaluate(flag, {"steps": steps}) is ("true" in {pr, push})
 
 
 class TestPublishWorkflowAndVersionCheck:
@@ -631,6 +512,12 @@ class TestPublishWorkflowAndVersionCheck:
         )
         write(tmp_path, ".release-please-manifest.json", '{".": "1.45.0"}\n')
         assert verify_release_version(tmp_path, ref="refs/tags/v1.45.0", require_manifest=True) == "1.45.0"
+
+    def test_stable_tag_requires_a_manifest(self, tmp_path: Path) -> None:
+        _seed_release_repo(tmp_path)
+        (tmp_path / ".release-please-manifest.json").unlink()
+        with pytest.raises(ValueError, match="Missing .release-please-manifest"):
+            verify_release_version(tmp_path, ref=f"refs/tags/v{OLD_VERSION}")
 
     def test_version_consistency_allows_prerelease_without_manifest_bump(self, tmp_path: Path) -> None:
         write(tmp_path, "pyproject.toml", '[project]\nname = "ci-esta"\nversion = "1.46.0rc1"\n')

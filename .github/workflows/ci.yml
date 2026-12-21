@@ -47,7 +47,7 @@ jobs:
       receipt: ${{ steps.evidence.outputs.receipt || '' }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
       lanes: ${{ steps.summary.outputs.lanes }}
-      release-only: ${{ (steps.summary.outputs.release-only == 'true' || steps.evidence.outputs.release-only == 'true') && 'true' || 'false' }}
+      release-only: ${{ steps.summary.outputs.release-only }}
       mode: ${{ steps.summary.outputs.mode }}
       files: ${{ steps.summary.outputs.files }}
     steps:
@@ -60,72 +60,47 @@ jobs:
         with:
           pr-number: ${{ github.event.pull_request.number }}
           expected-head-sha: ${{ github.event.pull_request.head.sha }}
-      # INVARIANT: Only a verified same-repo Release Please version-only diff (never branch
-      # name alone) may skip diff planning, regression suites, and Quint contract replay.
-      # Parent integration seam: swap this step for `./actions/release-scope` with
-      # `profile: python` and `branch: release-please--branches--main--components--ci-esta`.
-      - name: Classify strict version-only release scope
-        id: release-scope
+      - name: Classify Release Please merge tree
+        id: release-pr
         if: >-
-          ${{ !inputs.full-checkpoint
-              && github.run_attempt == 1
-              && (github.event_name == 'pull_request' || github.event_name == 'push')
-              && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
-        uses: actions/github-script@v9
+          ${{ !inputs.full-checkpoint && github.event_name == 'pull_request' &&
+              github.head_ref == 'release-please--branches--main--components--ci-esta' }}
+        uses: ./actions/release-scope
+        with:
+          profile: python
+          branch: release-please--branches--main--components--ci-esta
+      - name: Verify Release Please push to main
+        id: release-push
+        if: ${{ !inputs.full-checkpoint && github.event_name == 'push' && github.run_attempt == 1 }}
+        uses: actions/github-script@v9.0.0
         env:
-          RELEASE_SCOPE_PROFILE: python
           RELEASE_SCOPE_BRANCH: release-please--branches--main--components--ci-esta
         with:
           retries: 2
           script: |
             const { execFileSync } = require('node:child_process');
             const path = require('node:path');
-            const { mergedPullRequest } = require(path.resolve('actions/resolve-lane-evidence/merged.cjs'));
-            const SHA = /^[0-9a-f]{40}$/;
-            const ZERO = '0'.repeat(40);
-            const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
-            const branch = process.env.RELEASE_SCOPE_BRANCH;
-            const repo = `${context.repo.owner}/${context.repo.repo}`;
             core.setOutput('release-only', 'false');
+            if (context.ref !== 'refs/heads/main' || process.env.GITHUB_RUN_ATTEMPT !== '1') return;
             try {
-              if (process.env.RELEASE_SCOPE_PROFILE !== 'python' || !branch) return;
-              const head = git('rev-parse', 'HEAD');
-              if (!SHA.test(head) || head !== context.sha) return;
-              const parents = git('rev-list', '--parents', '-n', '1', head).split(' ').slice(1);
-              let base = '';
-              if (context.eventName === 'pull_request') {
-                const pr = context.payload.pull_request;
-                if (!pr || pr.head?.repo?.full_name !== repo || pr.base?.repo?.full_name !== repo) return;
-                if (pr.base?.ref !== 'main' || pr.head?.ref !== branch) return;
-                if (parents.length !== 2 || parents[1] !== pr.head.sha) return;
-                if (!SHA.test(pr.base.sha || '')) return;
-                execFileSync('git', ['merge-base', '--is-ancestor', pr.base.sha, parents[0]]);
-                base = parents[0];
-              } else if (context.eventName === 'push') {
-                if (context.ref !== 'refs/heads/main') return;
-                const before = context.payload.before || '';
-                if (!SHA.test(before) || before === ZERO || parents[0] !== before) return;
-                const pr = await mergedPullRequest({
-                  github, context, core, sha: head, branch: 'main',
-                  attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
-                });
-                if (!pr || pr.head?.ref !== branch) return;
-                base = before;
-              } else {
-                return;
-              }
-              const classified = JSON.parse(execFileSync(
-                process.platform === 'win32' ? 'python' : 'python3',
-                [path.resolve('actions/resolve-lane-evidence/release_version.py'), base, head],
-                { encoding: 'utf8' },
-              ));
-              if (classified.version_only === true) {
-                core.info(`Strict version-only release transition verified (${classified.version}) on ${branch}.`);
-                core.setOutput('release-only', 'true');
-              }
+              const before = context.payload.before;
+              if (execFileSync('git', ['rev-parse', 'HEAD^1'], {encoding: 'utf8'}).trim() !== before) return;
+              const result = JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', [
+                'actions/resolve-lane-evidence/release_version.py', before, context.sha,
+              ], {encoding: 'utf8'}));
+              if (result.version_only !== true) return;
+              const { mergedPullRequest } = require(path.resolve('actions/resolve-lane-evidence/merged.cjs'));
+              const pr = await mergedPullRequest({github, context, core, sha: context.sha, branch: 'main', attempt: 1});
+              if (pr?.head?.ref === process.env.RELEASE_SCOPE_BRANCH &&
+                  !pr.labels?.some(label => /^test:/i.test(label.name))) core.setOutput('release-only', 'true');
             } catch (error) {
-              core.warning(`Release scope check failed (${error.message}); retaining full planning.`);
+              core.warning(`Release verification unavailable (${error.message}). Running normal CI.`);
             }
+      - name: Choose validation scope
+        id: release-scope
+        env:
+          RELEASE_ONLY: ${{ steps.release-pr.outputs.release-only == 'true' || steps.release-push.outputs.release-only == 'true' }}
+        run: echo "release-only=$RELEASE_ONLY" >> "$GITHUB_OUTPUT"
       - uses: ./actions/collect-pr-changes
         if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' }}
       # The lane graph includes Bun tests, so planning needs their runtime too.
@@ -216,7 +191,6 @@ jobs:
           lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts","quint":"Merged PR evidence contract"}'
           execution-context: ${{ steps.summary.outputs.mode }} ${{ steps.summary.outputs.files }}
           reuse-after-merge: 'true'
-          reuse-version-only-release: 'true'
           input-paths: ${{ steps.validation-inputs.outputs.paths }}
       - name: Record admission
         env:
