@@ -50,6 +50,7 @@ Each piece is matched to the shape of the shared work:
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
 | [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `python-workspace`, `simple` or `services`) |
 | [`verify-release-base`](../docs/evidence-reuse.md#early-release-base-validation-proof) | composite action | early fail-closed base validation proof for Release Please PRs (`HEAD^1` direct run or unique identical-tree merged PR) |
+| [`release-please`](release-please/README.md) | JavaScript action | Release Please with `release-please-action` inputs and outputs, reading history from Git instead of one REST request per commit |
 | [`verify-release-lock`](verify-release-lock/README.md) | composite action | explicit Python + `uv` provisioning and offline `uv lock --locked --offline` verification without package caching or installs |
 | [`publish-pytest-evidence`](publish-pytest-evidence/README.md) | composite action | publish a run-bound status and distinguish release skips from reusable validation |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |

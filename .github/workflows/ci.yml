@@ -309,6 +309,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.2'
+      - name: Install the locked Release Please library its tests run
+        run: npm ci --prefix actions/release-please --ignore-scripts --no-audit --no-fund
       - name: Exercise native Bun selection and fallback controls
         run: node --test tests/github_actions/*.test.*
       - name: Exercise selected routing and gate contracts

@@ -75,3 +75,6 @@ job/test inventories and revision representations; repository names and build
 formats remain in consumers. Existing compatibility scenarios are retained in
 consumer tests or moved with the canonical implementation. See the design's
 [replacement contracts](docs/test-execution-policy.md#replacing-durable-local-implementations).
+
+The input parsing, output names and step order of `actions/release-please/run.cjs` follow
+`googleapis/release-please-action` v5.0.4 (Apache-2.0), so workflows can switch between the two.

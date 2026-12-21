@@ -1,0 +1,12 @@
+{
+  "name": "ci-esta-release-please",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Release Please with commit history read from Git instead of the REST API",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22.12" },
+  "dependencies": {
+    "@actions/core": "3.0.1",
+    "release-please": "17.13.1"
+  }
+}

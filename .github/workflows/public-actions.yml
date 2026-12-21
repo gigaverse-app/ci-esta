@@ -447,6 +447,18 @@ jobs:
         with:
           path: shard-logs/ci-esta-shards.json
           pool: public-smoke
+      - name: Plan this repository's own release without writing it
+        id: release-plan
+        uses: ./actions/release-please
+        with:
+          target-branch: main
+          dry-run: 'true'
+      - name: Verify the release plan reached the outputs
+        env:
+          RELEASES_CREATED: ${{ steps.release-plan.outputs.releases_created }}
+          PULL_REQUESTS_CREATED: ${{ steps.release-plan.outputs.prs_created }}
+        run: |
+          [[ "$RELEASES_CREATED" =~ ^(true|false)$ && "$PULL_REQUESTS_CREATED" =~ ^(true|false)$ ]]
       - name: Select a completed source run
         id: source
         env:
