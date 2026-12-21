@@ -6,7 +6,6 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const BRANCH_RE = /^[^\s\x00-\x1f\x7f]+$/;
 
 function hasOverrideLabel(labels) {
-  if (labels === undefined || labels === null) return false;
   if (!Array.isArray(labels)) return true;
   for (const label of labels) {
     if (!label || typeof label.name !== 'string') return true;
@@ -118,32 +117,29 @@ async function verifyLivePullRequest({
   branch,
 }) {
   // INVARIANT: Re-verify live repository, PR, and default-branch tip against exact event SHAs to block stale runs.
-  let repoData;
   let pull;
   let branchData;
   try {
-    const [repoResp, pullResp, branchResp] = await Promise.all([
-      github.rest.repos.get({ owner, repo }),
+    const [pullResp, branchResp] = await Promise.all([
       github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
       github.rest.repos.getBranch({ owner, repo, branch: payloadDefaultBranch }),
     ]);
-    repoData = repoResp?.data;
     pull = pullResp?.data;
     branchData = branchResp?.data;
   } catch (error) {
     return { error: `GitHub verification unavailable (${error.message})`, warn: true };
   }
 
-  if (repoData?.default_branch !== payloadDefaultBranch) {
+  if (pull?.base?.repo?.default_branch !== payloadDefaultBranch) {
     return { error: 'live default branch does not match event payload' };
   }
-  if (pull?.state !== 'open' || pull?.merged === true) {
+  if (pull?.state !== 'open' || pull?.merged !== false) {
     return { error: `live pull request state is ${JSON.stringify(pull?.state)}` };
   }
   if (!isSameRepository(pull, repository)) {
     return { error: 'live pull request is not same-repository' };
   }
-  if (pull.base?.ref !== repoData.default_branch) {
+  if (pull.base?.ref !== payloadDefaultBranch) {
     return { error: 'live pull request does not target the default branch' };
   }
   if (pull.head?.ref !== branch) {
@@ -158,7 +154,7 @@ async function verifyLivePullRequest({
   if (pull.merge_commit_sha !== mergeSha) {
     return { error: 'pull request merge commit SHA is stale or unavailable' };
   }
-  if (pull.mergeable === false) {
+  if (pull.mergeable !== true) {
     return { error: 'pull request is not cleanly mergeable' };
   }
   if (branchData?.commit?.sha !== expectedBaseSha) {

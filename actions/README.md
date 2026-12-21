@@ -389,7 +389,7 @@ zero-cost promise, determine their effect on the critical path.
 Early fail-closed classifier for Release Please pull requests. Run it directly
 after `actions/checkout` (`fetch-depth: 2` or `0`) in the existing planner job
 with `contents: read` and `pull-requests: read` permissions; it uses only
-`actions/github-script@v9` and the runner's standard-library Python 3.11+ with
+`actions/github-script@v9.0.0` and the runner's standard-library Python 3.11+ with
 no heavyweight installs or extra jobs.
 
 ```yaml

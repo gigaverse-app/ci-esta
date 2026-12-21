@@ -107,10 +107,6 @@ const context = JSON.parse(process.env.GHA_CONTEXT);
 const outputs = {};
 const github = strictGithub({
   repos: {
-    get: async () => {
-      if (live.apiError === 'repos.get') throw new Error('api unavailable');
-      return { data: live.repo };
-    },
     getBranch: async () => {
       if (live.apiError === 'repos.getBranch') throw new Error('api unavailable');
       return { data: live.branch };
@@ -175,7 +171,10 @@ def _valid_fixture(
         "mergeable": True,
         "merge_commit_sha": merge_sha,
         "labels": [{"name": "autorelease: pending"}],
-        "base": {"ref": default_branch, "sha": base, "repo": {"id": 10, "full_name": FULL_REPO}},
+        "base": {
+            "ref": default_branch, "sha": base,
+            "repo": {"id": 10, "full_name": FULL_REPO, "default_branch": default_branch},
+        },
         "head": {"ref": head_branch, "sha": pr_head, "repo": {"id": 10, "full_name": FULL_REPO}},
     }
     context = {
@@ -189,7 +188,6 @@ def _valid_fixture(
         },
     }
     live = {
-        "repo": {"default_branch": default_branch},
         "pull": json.loads(json.dumps(pr)),
         "branch": {"commit": {"sha": base}},
         "apiError": None,
@@ -280,13 +278,14 @@ def test_release_scope_action_requires_both_merge_parents_in_shallow_checkouts(
         "stale-live-merge",
         "null-live-merge",
         "unmergeable-pr",
+        "unknown-mergeability",
+        "missing-labels",
         "stale-default-branch-tip",
         "default-branch-renamed",
         "closed-pr",
         "merged-pr",
         "api-error-pulls",
         "api-error-branch",
-        "api-error-repo",
         "checked-out-head-not-merge",
         "dirty-tracked-checkout",
         "non-release-diff",
@@ -345,12 +344,16 @@ def test_release_scope_action_fails_closed_on_every_unsafe_or_uncertain_conditio
         live["pull"]["merge_commit_sha"] = other_sha
     elif scenario == "null-live-merge":
         live["pull"]["merge_commit_sha"] = None
+    elif scenario == "unknown-mergeability":
+        live["pull"]["mergeable"] = None
+    elif scenario == "missing-labels":
+        del live["pull"]["labels"]
     elif scenario == "unmergeable-pr":
         live["pull"]["mergeable"] = False
     elif scenario == "stale-default-branch-tip":
         live["branch"]["commit"]["sha"] = other_sha
     elif scenario == "default-branch-renamed":
-        live["repo"]["default_branch"] = "develop"
+        live["pull"]["base"]["repo"]["default_branch"] = "develop"
     elif scenario == "closed-pr":
         live["pull"]["state"] = "closed"
     elif scenario == "merged-pr":
@@ -359,8 +362,6 @@ def test_release_scope_action_fails_closed_on_every_unsafe_or_uncertain_conditio
         live["apiError"] = "pulls.get"
     elif scenario == "api-error-branch":
         live["apiError"] = "repos.getBranch"
-    elif scenario == "api-error-repo":
-        live["apiError"] = "repos.get"
     elif scenario == "checked-out-head-not-merge":
         git(tmp_path, "checkout", "-q", pr_head)
     elif scenario == "dirty-tracked-checkout":

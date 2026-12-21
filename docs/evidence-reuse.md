@@ -235,7 +235,7 @@ when anything is uncertain.
   targeting the live default branch from the exact configured `branch` head ref.
 - No `test:*` override label (such as `test:full`, `test:affected-deep`, or
   `test:deep`) on either the triggering event payload or the live pull request.
-- Exact live SHA agreement across `pulls.get`, `repos.get`, `repos.getBranch`,
+- Exact live SHA agreement across `pulls.get`, `repos.getBranch`,
   and local Git: `HEAD` equals the live `merge_commit_sha`, its exact parents
   are `[base.sha, head.sha]`, `base.sha` matches the live default-branch tip,
   and tracked working-tree status is clean. Shallow `fetch-depth: 1` checkouts,
