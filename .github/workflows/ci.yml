@@ -15,6 +15,11 @@ on:
         description: Isolated history scope for the example; use the same key for all three runs.
         default: manual-timing-example
   workflow_call:
+    inputs:
+      full-checkpoint:
+        description: Run the complete validation suite without diff planning or evidence reuse.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,61 +44,184 @@ jobs:
     name: Evidence plan
     runs-on: ubuntu-latest
     outputs:
-      receipt: ${{ steps.evidence.outputs.receipt }}
-      reused: ${{ steps.evidence.outputs.reused }}
-      lanes: ${{ steps.selection.outputs.lanes }}
-      release-only: ${{ steps.evidence.outputs.release-only }}
-      mode: ${{ steps.files.outputs.mode || 'none' }}
-      files: ${{ steps.files.outputs.test_roots_json || '[]' }}
+      receipt: ${{ steps.evidence.outputs.receipt || '' }}
+      reused: ${{ steps.evidence.outputs.reused || '{}' }}
+      lanes: ${{ steps.summary.outputs.lanes }}
+      release-only: ${{ (steps.summary.outputs.release-only == 'true' || steps.evidence.outputs.release-only == 'true') && 'true' || 'false' }}
+      mode: ${{ steps.summary.outputs.mode }}
+      files: ${{ steps.summary.outputs.files }}
     steps:
       - uses: actions/checkout@v7
+        if: ${{ !inputs.full-checkpoint }}
         with:
           fetch-depth: 0
       - uses: ./actions/current-pr-head
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ !inputs.full-checkpoint && github.event_name == 'pull_request' }}
         with:
           pr-number: ${{ github.event.pull_request.number }}
           expected-head-sha: ${{ github.event.pull_request.head.sha }}
+      # INVARIANT: Only a verified same-repo Release Please version-only diff (never branch
+      # name alone) may skip diff planning, regression suites, and Quint contract replay.
+      # Parent integration seam: swap this step for `./actions/release-scope` with
+      # `profile: python` and `branch: release-please--branches--main--components--ci-esta`.
+      - name: Classify strict version-only release scope
+        id: release-scope
+        if: >-
+          ${{ !inputs.full-checkpoint
+              && github.run_attempt == 1
+              && (github.event_name == 'pull_request' || github.event_name == 'push')
+              && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
+        uses: actions/github-script@v9
+        env:
+          RELEASE_SCOPE_PROFILE: python
+          RELEASE_SCOPE_BRANCH: release-please--branches--main--components--ci-esta
+        with:
+          retries: 2
+          script: |
+            const { execFileSync } = require('node:child_process');
+            const path = require('node:path');
+            const { mergedPullRequest } = require(path.resolve('actions/resolve-lane-evidence/merged.cjs'));
+            const SHA = /^[0-9a-f]{40}$/;
+            const ZERO = '0'.repeat(40);
+            const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+            const branch = process.env.RELEASE_SCOPE_BRANCH;
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            core.setOutput('release-only', 'false');
+            try {
+              if (process.env.RELEASE_SCOPE_PROFILE !== 'python' || !branch) return;
+              const head = git('rev-parse', 'HEAD');
+              if (!SHA.test(head) || head !== context.sha) return;
+              const parents = git('rev-list', '--parents', '-n', '1', head).split(' ').slice(1);
+              let base = '';
+              if (context.eventName === 'pull_request') {
+                const pr = context.payload.pull_request;
+                if (!pr || pr.head?.repo?.full_name !== repo || pr.base?.repo?.full_name !== repo) return;
+                if (pr.base?.ref !== 'main' || pr.head?.ref !== branch) return;
+                if (parents.length !== 2 || parents[1] !== pr.head.sha) return;
+                if (!SHA.test(pr.base.sha || '')) return;
+                execFileSync('git', ['merge-base', '--is-ancestor', pr.base.sha, parents[0]]);
+                base = parents[0];
+              } else if (context.eventName === 'push') {
+                if (context.ref !== 'refs/heads/main') return;
+                const before = context.payload.before || '';
+                if (!SHA.test(before) || before === ZERO || parents[0] !== before) return;
+                const pr = await mergedPullRequest({
+                  github, context, core, sha: head, branch: 'main',
+                  attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+                });
+                if (!pr || pr.head?.ref !== branch) return;
+                base = before;
+              } else {
+                return;
+              }
+              const classified = JSON.parse(execFileSync(
+                process.platform === 'win32' ? 'python' : 'python3',
+                [path.resolve('actions/resolve-lane-evidence/release_version.py'), base, head],
+                { encoding: 'utf8' },
+              ));
+              if (classified.version_only === true) {
+                core.info(`Strict version-only release transition verified (${classified.version}) on ${branch}.`);
+                core.setOutput('release-only', 'true');
+              }
+            } catch (error) {
+              core.warning(`Release scope check failed (${error.message}); retaining full planning.`);
+            }
       - uses: ./actions/collect-pr-changes
+        if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' }}
       # The lane graph includes Bun tests, so planning needs their runtime too.
       - uses: oven-sh/setup-bun@v2
+        if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' }}
         with:
           bun-version-file: examples/bun-cache/.bun-version
       - uses: ./actions/plan-work
         id: selection
+        if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' }}
         with:
           config: .github/test-lanes.json
       - name: Derive file selection from the shared lane inputs
-        if: ${{ fromJSON(steps.selection.outputs.lanes).tests }}
+        if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' && fromJSON(steps.selection.outputs.lanes).tests && steps.selection.outputs.selection-base != '' }}
         run: >-
           bash scripts/ci/tool-runtime.sh pytest_selective.impact_cli
           file-config --lanes .github/test-lanes.json --output "$RUNNER_TEMP/test-impact.json"
       - uses: ./actions/test-impact
         id: files
-        if: ${{ fromJSON(steps.selection.outputs.lanes).tests }}
+        if: ${{ !inputs.full-checkpoint && steps.release-scope.outputs.release-only != 'true' && fromJSON(steps.selection.outputs.lanes).tests && steps.selection.outputs.selection-base != '' }}
         with:
           config: ${{ runner.temp }}/test-impact.json
           full-roots: tests
+      - name: Normalize plan outputs
+        id: summary
+        env:
+          FULL_CHECKPOINT: ${{ inputs.full-checkpoint == true }}
+          RELEASE_ONLY: ${{ steps.release-scope.outputs.release-only == 'true' }}
+          SELECTION_LANES: ${{ steps.selection.outputs.lanes }}
+          SELECTION_BASE: ${{ steps.selection.outputs.selection-base }}
+          FILE_MODE: ${{ steps.files.outputs.mode }}
+          FILE_ROOTS_JSON: ${{ steps.files.outputs.test_roots_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          def write_outputs(release_only: str, lanes: dict[str, bool], mode: str, files: list[str]) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"release-only={release_only}\n")
+                  out.write(f"lanes={json.dumps(lanes, separators=(',', ':'))}\n")
+                  out.write(f"mode={mode}\n")
+                  out.write(f"files={json.dumps(files, separators=(',', ':'))}\n")
+
+          if os.environ.get("FULL_CHECKPOINT") == "true":
+              write_outputs("false", {"quint": True, "tests": True, "package": True}, "full", ["tests"])
+              sys.exit(0)
+          if os.environ.get("RELEASE_ONLY") == "true":
+              write_outputs("true", {"quint": False, "tests": False, "package": True}, "none", [])
+              sys.exit(0)
+
+          lanes = json.loads(os.environ["SELECTION_LANES"])
+          if not isinstance(lanes, dict):
+              raise SystemExit("Planner lanes output must be a JSON object")
+          if lanes.get("tests") is False:
+              write_outputs("false", lanes, "none", [])
+          elif not os.environ.get("SELECTION_BASE"):
+              write_outputs("false", lanes, "full", ["tests"])
+          else:
+              mode = os.environ.get("FILE_MODE", "")
+              roots = json.loads(os.environ.get("FILE_ROOTS_JSON") or "null")
+              if mode in {"none", "scoped", "full"} and isinstance(roots, list):
+                  write_outputs("false", lanes, mode, roots)
+              else:
+                  write_outputs("false", lanes, "full", ["tests"])
+          PY
       - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
-        if: github.event_name == 'pull_request'
+        if: ${{ !inputs.full-checkpoint && github.event_name == 'pull_request' }}
         run: 'true'
       - id: validation-inputs
+        if: >-
+          ${{ !inputs.full-checkpoint
+              && steps.release-scope.outputs.release-only != 'true'
+              && (github.event_name == 'pull_request' || github.event_name == 'push')
+              && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         run: |
           paths=$(jq -c . .github/validation-inputs.json)
           echo "paths=$paths" >> "$GITHUB_OUTPUT"
       - uses: ./actions/resolve-lane-evidence
         id: evidence
-        if: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
+        if: >-
+          ${{ !inputs.full-checkpoint
+              && steps.release-scope.outputs.release-only != 'true'
+              && (github.event_name == 'pull_request' || github.event_name == 'push')
+              && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         with:
-          lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts"}'
-          execution-context: ${{ steps.files.outputs.mode }} ${{ steps.files.outputs.test_roots_json }}
+          lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts","quint":"Merged PR evidence contract"}'
+          execution-context: ${{ steps.summary.outputs.mode }} ${{ steps.summary.outputs.files }}
           reuse-after-merge: 'true'
           reuse-version-only-release: 'true'
           input-paths: ${{ steps.validation-inputs.outputs.paths }}
       - name: Record admission
         env:
-          REUSED: ${{ steps.evidence.outputs.reused }}
-        run: echo "$REUSED"
+          REUSED: ${{ steps.evidence.outputs.reused || '{}' }}
+          RELEASE_ONLY: ${{ steps.summary.outputs.release-only }}
+          LANES: ${{ steps.summary.outputs.lanes }}
+        run: echo "release-only=$RELEASE_ONLY lanes=$LANES reused=$REUSED"
 
   tests:
     name: Test suite
@@ -132,10 +260,6 @@ jobs:
       - uses: ./actions/setup-cached-uv
         with:
           python-version: '3.14'
-      - name: Install the Python 3.14 source-parser runtime
-        run: |
-          uv python install 3.14
-          echo "$(dirname "$(uv python find 3.14)")" >> "$GITHUB_PATH"
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
           CI_PLANNER_RESULT: ${{ needs.plan.result }}
@@ -160,46 +284,40 @@ jobs:
         with:
           needs: ${{ toJSON(needs) }}
           required: >-
-            {"plan":true,"quality":true,"quint":true,"tests":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').tests) }},"compat":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').compat) }},"contracts":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').contracts) }}}
+            {"plan":true,"quality":true,"quint":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').quint) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').quint) }},"tests":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').tests) }},"compat":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').compat) }},"contracts":${{ needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').contracts) }}}
 
   quint:
     name: Merged PR evidence contract
+    needs: plan
+    # Depends only on `plan` (never on tests/compat/contracts/quality) and falls back to
+    # executing if planning fails, while eliminating duplicate `plan-work` and skipping
+    # unaffected or strict version-only release runs.
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').quint) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').quint)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: ./actions/collect-pr-changes
-      # Independent planning: an unrelated failed job must not hide this contract.
-      - uses: ./actions/plan-work
-        id: selection
-        with:
-          config: .github/test-lanes.json
-          artifact-name: quint-lane-selection
       - uses: actions/setup-node@v7
-        if: ${{ !cancelled() && (steps.selection.outcome != 'success' || fromJSON(steps.selection.outputs.lanes).quint) }}
         with:
           node-version: '24'
       - uses: ./actions/setup-cached-uv
-        if: ${{ !cancelled() && (steps.selection.outcome != 'success' || fromJSON(steps.selection.outputs.lanes).quint) }}
         with:
           python-version: '3.14'
           sync-args: '--no-default-groups --group contracts'
       - name: Verify generated driver
-        if: ${{ !cancelled() && (steps.selection.outcome != 'success' || fromJSON(steps.selection.outputs.lanes).quint) }}
         run: uv run --no-sync pytest-quint-connect codegen contracts/merged_pr/quint-connect.json --check
       - name: Replay model histories against the collector
-        if: ${{ !cancelled() && (steps.selection.outcome != 'success' || fromJSON(steps.selection.outputs.lanes).quint) }}
         env:
           PYTHONPATH: src:.
         run: uv run --no-sync pytest -c contracts/quint.ini contracts --quint-require-complete --junitxml=contracts/.artifacts/quint-connect/junit.xml
       - uses: gigaverse-app/pytest-quint-connect/report@v1
-        if: ${{ !cancelled() && steps.selection.outputs.lanes != '' && fromJSON(steps.selection.outputs.lanes).quint }}
+        if: ${{ !cancelled() }}
         with:
           share-totals: 'false'
+      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+        run: 'true'
 
   contracts:
     name: Runtime contracts
@@ -232,15 +350,25 @@ jobs:
           python-version: '3.14'
       - run: uv run ruff check .
       - run: uv run lint-imports --config importlinter.toml --no-cache
+      - name: Verify release version consistency
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
+        env:
+          RELEASE_ONLY: ${{ needs.plan.outputs.release-only }}
+        run: |
+          if [[ "$RELEASE_ONLY" == "true" ]]; then
+            python3 scripts/ci/check_release_version.py --require-manifest
+          else
+            python3 scripts/ci/check_release_version.py
+          fi
       # Packaging work is selected like tests: docs-only changes build nothing.
       - name: Build distributions
-        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes).package }}
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         run: uv build
       - name: Check distribution metadata
-        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes).package }}
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         run: uvx --from twine==7.0.0 twine check --strict dist/*
       - name: Verify installed wheel
-        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes).package }}
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         run: |
           uv venv "$RUNNER_TEMP/wheel-test" --python 3.11
           uv pip install --python "$RUNNER_TEMP/wheel-test/bin/python" dist/*.whl
@@ -252,7 +380,7 @@ jobs:
           CI_TEST_RESOURCE_OBSERVABILITY=true "$RUNNER_TEMP/wheel-test/bin/ci-esta-resources" \
             "$RUNNER_TEMP/wheel-test/bin/ci-esta-pytest" pools --shards 13 --shards-per-runner 12
       - name: Verify source distribution
-        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes).package }}
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         run: |
           uv venv "$RUNNER_TEMP/sdist-test" --python 3.14
           uv pip install --python "$RUNNER_TEMP/sdist-test/bin/python" "$(find dist -name '*.tar.gz' -print -quit)[pytest]"
@@ -260,7 +388,7 @@ jobs:
           "$RUNNER_TEMP/sdist-test/bin/ci-esta" --help
           "$RUNNER_TEMP/sdist-test/bin/ci-esta-pytest" pools --shards 5 --shards-per-runner 2
       - uses: actions/upload-artifact@v7
-        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes).package }}
+        if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         with:
           name: distributions
           path: dist/*
