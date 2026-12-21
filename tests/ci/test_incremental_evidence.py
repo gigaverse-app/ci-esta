@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 INCREMENTAL_BASE_RESOLVER = ROOT / "actions/resolve-incremental-pr-base/resolve.cjs"
 
 
+PYTEST_EVIDENCE_PUBLISHER = ROOT / "actions/publish-pytest-evidence/publish.cjs"
+
+
 SECURITY_TRIGGER_ACTION = ROOT / "actions/resolve-security-trigger/action.yml"
 
 
@@ -482,6 +485,256 @@ def test_successful_pytest_gate_is_bound_to_its_first_workflow_attempt(
     assert result == {
         "baseSha": tested_head if variant == "valid" else FALLBACK_BASE_SHA,
         "reused": variant == "valid",
+    }
+
+
+def _publish_pytest_status(publisher_input: dict[str, object]) -> dict[str, object]:
+    """Run the real publish-pytest-evidence module against strictGithub and return the emitted status."""
+    node_script = r"""
+const input = JSON.parse(process.env.PUBLISHER_TEST_INPUT);
+const { publishPytestEvidence } = require(process.argv[1]);
+const { strictGithub } = require(process.env.GITHUB_REST_FAKE);
+let captured = null;
+const github = strictGithub({
+  repos: {
+    createCommitStatus: async (payload) => {
+      captured = payload;
+      return { data: payload };
+    },
+  },
+});
+(async () => {
+  const published = await publishPytestEvidence({
+    github,
+    context: input.context,
+    core: { warning: () => {} },
+    ...input.options,
+    sleep: async () => {},
+  });
+  process.stdout.write(JSON.stringify({ captured, reusable: published.reusable }));
+})().catch((error) => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exit(1);
+});
+"""
+    completed = subprocess.run(
+        ["node", "-e", node_script, str(PYTEST_EVIDENCE_PUBLISHER)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PUBLISHER_TEST_INPUT": json.dumps(publisher_input),
+            "GITHUB_REST_FAKE": str(STRICT_FAKE),
+        },
+    )
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("scenario_id", "published_base_sha", "options", "expected_state", "expected_reused"),
+    [
+        pytest.param(
+            "normal-pass-same-base",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "success",
+                "testResult": "success",
+                "gateStatus": "success",
+                "shardCount": "4",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "success",
+            True,
+            id="normal-pass-same-base",
+        ),
+        pytest.param(
+            "zero-test-pass-same-base",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "success",
+                "testResult": "skipped",
+                "gateStatus": "success",
+                "shardCount": "0",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "success",
+            True,
+            id="zero-test-pass-same-base",
+        ),
+        pytest.param(
+            "normal-pass-different-base",
+            OLDER_ANCESTOR_SHA,
+            {
+                "planResult": "success",
+                "testResult": "skipped",
+                "gateStatus": "success",
+                "shardCount": "0",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "success",
+            False,
+            id="normal-pass-different-base",
+        ),
+        pytest.param(
+            "verified-release-only-skip",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "skipped",
+                "testResult": "skipped",
+                "gateStatus": "success",
+                "shardCount": "",
+                "releaseOnly": True,
+                "runAttempt": "1",
+            },
+            "success",
+            False,
+            id="verified-release-only-skip",
+        ),
+        pytest.param(
+            "unverified-skip",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "skipped",
+                "testResult": "skipped",
+                "gateStatus": "success",
+                "shardCount": "",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "failure",
+            False,
+            id="unverified-skip",
+        ),
+        pytest.param(
+            "failed-gate",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "success",
+                "testResult": "success",
+                "gateStatus": "failure",
+                "shardCount": "4",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "failure",
+            False,
+            id="failed-gate",
+        ),
+        pytest.param(
+            "unknown-proof",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "success",
+                "testResult": "skipped",
+                "gateStatus": "success",
+                "shardCount": "unknown",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "failure",
+            False,
+            id="unknown-proof",
+        ),
+        pytest.param(
+            "rerun-attempt-two",
+            FALLBACK_BASE_SHA,
+            {
+                "planResult": "success",
+                "testResult": "success",
+                "gateStatus": "success",
+                "shardCount": "4",
+                "releaseOnly": False,
+                "runAttempt": "2",
+            },
+            "success",
+            False,
+            id="rerun-attempt-two",
+        ),
+    ],
+)
+def test_resolver_consumes_actual_publish_pytest_evidence_output(
+    scenario_id: str,
+    published_base_sha: str,
+    options: dict[str, object],
+    expected_state: str,
+    expected_reused: bool,
+) -> None:
+    """
+    INVARIANT: producer and consumer share one status contract: passing normal validation
+    is reusable on the same base, verified release-only success is never reusable, and
+    unknown proof or failed gates never yield reusable status.
+    """
+    published = _publish_pytest_status(
+        {
+            "context": {
+                "eventName": "pull_request",
+                "serverUrl": "https://github.com",
+                "runId": 1,
+                "repo": {"owner": "gigaverse-app", "repo": "example"},
+                "payload": {
+                    "pull_request": {
+                        "head": {
+                            "sha": SUCCESSFUL_ANCESTOR_SHA,
+                            "repo": {"id": 1, "full_name": "gigaverse-app/example"},
+                        },
+                        "base": {
+                            "sha": published_base_sha,
+                            "repo": {"id": 1, "full_name": "gigaverse-app/example"},
+                        },
+                    }
+                },
+            },
+            "options": options,
+        }
+    )
+    captured = published["captured"]
+    assert isinstance(captured, dict)
+    assert captured["state"] == expected_state, scenario_id
+    assert captured["sha"] == SUCCESSFUL_ANCESTOR_SHA, scenario_id
+
+    resolved = _resolve_incremental_base(
+        {
+            "workflowId": WORKFLOW_ID,
+            "runs": [
+                {
+                    "id": 1,
+                    "status": "completed",
+                    "conclusion": "success" if expected_state == "success" else "failure",
+                    "head_sha": SUCCESSFUL_ANCESTOR_SHA,
+                    "updated_at": RECENT_SUCCESS_TIME,
+                    "run_attempt": int(str(options["runAttempt"])),
+                    "pull_requests": [{"number": PULL_REQUEST_NUMBER}],
+                }
+            ],
+            "commitStatuses": [
+                {
+                    "context": captured["context"],
+                    "state": captured["state"],
+                    "target_url": captured["target_url"],
+                    "description": captured["description"],
+                }
+            ],
+            "jobsByRun": {"1": []},
+            "comparisons": {f"{SUCCESSFUL_ANCESTOR_SHA}...{CURRENT_HEAD_SHA}": {"status": "ahead"}},
+            "fallbackBaseSha": FALLBACK_BASE_SHA,
+            "headSha": CURRENT_HEAD_SHA,
+            "pullRequestNumber": PULL_REQUEST_NUMBER,
+            "currentTime": CURRENT_TIME,
+            "evidenceJobName": "Run pytest (* concurrent shards)",
+            "pytestEvidence": {
+                "planJobName": "Plan tests",
+                "completionStepName": "Record reusable pytest completion",
+                "successStatusContext": str(captured["context"]),
+            },
+        }
+    )["result"]
+    assert resolved == {
+        "baseSha": SUCCESSFUL_ANCESTOR_SHA if expected_reused else FALLBACK_BASE_SHA,
+        "reused": expected_reused,
     }
 
 

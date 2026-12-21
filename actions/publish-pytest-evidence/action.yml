@@ -1,0 +1,94 @@
+name: Publish pytest evidence commit status
+description: >-
+  Publish a fail-closed, run-bound commit status for a pytest merge gate using
+  the shared reusable evidence contract, with transient API retries and
+  truthful non-reusable release-only skips.
+
+inputs:
+  plan-result:
+    description: Result of the pytest planning job (for example, needs.plan.result).
+    required: true
+  test-result:
+    description: Result of the pytest execution job (for example, needs.test.result).
+    required: true
+  gate-status:
+    description: >-
+      Current status of the enclosing gate job before publishing (typically
+      job.status). Any non-success value forces a failure status.
+    required: true
+  shard-count:
+    description: >-
+      Planned shard count output from planning. Only exact '0' with a
+      successful plan proves that zero default tests were selected.
+    required: false
+    default: ''
+  release-only:
+    description: >-
+      Set to 'true' only when a verified release-scope check proved a
+      release-only metadata diff. Publishes a green, non-reusable skip status
+      when both planning and tests were skipped and the gate passed.
+    required: false
+    default: 'false'
+  context:
+    description: >-
+      Commit status context name. Must match resolve-pytest-evidence's
+      success-status-context when reusing zero-test or gate proof.
+    required: false
+    default: ci-observability/python-tests
+  failure-reason:
+    description: >-
+      Optional short reason used only when the published status is 'failure'
+      (for example, from an earlier required lane check). Ignored on success.
+    required: false
+    default: ''
+  github-token:
+    description: GitHub token with statuses:write permission.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  state:
+    description: Published commit status state ('success' or 'failure').
+    value: ${{ steps.publish.outputs.state }}
+  description:
+    description: Published commit status description.
+    value: ${{ steps.publish.outputs.description }}
+  reusable:
+    description: >-
+      'true' only when the published status satisfies the reusable pytest
+      evidence contract for resolve-pytest-evidence; otherwise 'false'.
+    value: ${{ steps.publish.outputs.reusable }}
+
+runs:
+  using: composite
+  steps:
+    - id: publish
+      uses: actions/github-script@v9.0.0
+      env:
+        PLAN_RESULT: ${{ inputs.plan-result }}
+        TEST_RESULT: ${{ inputs.test-result }}
+        GATE_STATUS: ${{ inputs.gate-status }}
+        SHARD_COUNT: ${{ inputs.shard-count }}
+        RELEASE_ONLY: ${{ inputs.release-only }}
+        STATUS_CONTEXT: ${{ inputs.context }}
+        FAILURE_REASON: ${{ inputs.failure-reason }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const { publishPytestEvidence } = require(`${process.env.GITHUB_ACTION_PATH}/publish.cjs`);
+          const published = await publishPytestEvidence({
+            github,
+            context,
+            core,
+            planResult: process.env.PLAN_RESULT,
+            testResult: process.env.TEST_RESULT,
+            gateStatus: process.env.GATE_STATUS,
+            shardCount: process.env.SHARD_COUNT,
+            releaseOnly: process.env.RELEASE_ONLY === 'true',
+            statusContext: process.env.STATUS_CONTEXT,
+            failureReason: process.env.FAILURE_REASON,
+            runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+          });
+          core.setOutput('state', published.state);
+          core.setOutput('description', published.description);
+          core.setOutput('reusable', published.reusable ? 'true' : 'false');

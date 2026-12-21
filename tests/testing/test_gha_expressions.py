@@ -15,6 +15,7 @@ from ci_esta.testing.gha_expressions import (
     evaluate_value,
     pull_request_event,
     schedule_event,
+    status_functions,
     workflow_dispatch_event,
 )
 
@@ -165,3 +166,23 @@ class TestEventBuilders:
 
         assert evaluate("github.event_name == 'schedule'", context)
         assert evaluate_value("inputs.anything", context) is None
+
+
+class TestStatusFunctionsAndShortCircuit:
+    def test_case_insensitive_json_and_short_circuit_guard(self) -> None:
+        expr = "needs.plan.outputs.meta != '' && fromJson(needs.plan.outputs.meta).enabled == 'true'"
+        assert evaluate(expr, {"needs": {"plan": {"outputs": {"meta": ""}}}}) is False
+        assert evaluate(expr, {"needs": {"plan": {"outputs": {"meta": '{"enabled":"true"}'}}}}) is True
+        assert evaluate_value("toJson(inputs)", {"inputs": {"a": 1}}) == '{"a": 1}'
+
+    def test_short_circuited_branch_still_validates_syntax(self) -> None:
+        with pytest.raises(ValueError, match="unexpected token"):
+            evaluate("false && == 'x'", {})
+
+    def test_status_functions_evaluate_and_extract_ignoring_string_literals(self) -> None:
+        assert evaluate("always()", {"cancelled": True}) is True
+        assert evaluate("success()", {"cancelled": False, "success": True}) is True
+        assert evaluate("success()", {"cancelled": False, "success": False}) is False
+        assert evaluate("failure()", {"failure": True}) is True
+        assert evaluate("failure()", {"failure": False}) is False
+        assert status_functions("ALWAYS() && !cancelled() && x == 'failure()'") == frozenset({"always", "cancelled"})
