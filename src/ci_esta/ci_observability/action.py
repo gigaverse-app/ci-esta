@@ -523,6 +523,16 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             repository_signals=config.repository_signals,
         )
 
+    if history := os.environ.get("INPUT_RUNNER_SIZING_HISTORY", "").strip():
+        try:
+            from ci_esta.ci_observability.sizing.sticky import with_sizing_history
+
+            report = with_sizing_history(report, Path(history), rates=config.runner_sku_rates,
+                                         pricing_plugins=config.pricing_plugins)
+        except Exception as error:
+            # Optional history must never suppress the current report or echo private report data.
+            print(f"::warning::Runner sizing history unavailable ({type(error).__name__})")
+
     collected = perf_counter()
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
