@@ -235,7 +235,31 @@ when anything is uncertain.
   with:
     profile: python # or 'services'
     branch: release-please--branches--main
+    # Optional newline-separated overrides (trimmed, case-insensitive).
+    # test:* is always enforced even when these are omitted.
+    override-labels: |
+      run-coverage
+    override-label-prefixes: |
+      risk:
 ```
+
+### Inputs and outputs
+
+- **`profile`** (required): `'python'` or `'services'`.
+- **`branch`** (required): exact expected Release Please PR head ref.
+- **`override-labels`** (optional, default `''`): newline-separated exact PR
+  label names that force normal CI (`release-only: 'false'`). Blank lines are
+  ignored; entries are trimmed and matched case-insensitively.
+- **`override-label-prefixes`** (optional, default `''`): newline-separated PR
+  label prefixes that force normal CI (`release-only: 'false'`). Blank lines are
+  ignored; entries are trimmed and matched case-insensitively. `test:` is always
+  enforced and cannot be disabled.
+- **`outputs.release-only`**: `'true'` only when every verification check passes;
+  otherwise `'false'`.
+- **`outputs.version`**: the verified canonical SemVer (`X.Y.Z`) reported by the
+  shared classifier when `profile` is `'python'` and `release-only` is `'true'`;
+  empty string (`''`) when `release-only` is `'false'` or `profile` is
+  `'services'`.
 
 ### Profiles
 
@@ -267,13 +291,17 @@ when anything is uncertain.
 - Same-repository open PR (`head.repo` and `base.repo` match the repository)
   targeting the live default branch from the exact configured `branch` head ref.
 - No `test:*` override label (such as `test:full`, `test:affected-deep`, or
-  `test:deep`) on either the triggering event payload or the live pull request.
+  `test:deep`) and no label matching configured `override-labels` or
+  `override-label-prefixes` on the triggering PR payload, the event `label`
+  object, or the live pull request returned by `pulls.get` (catching labels
+  added after trigger with no extra API calls).
 - Exact live SHA agreement across `pulls.get`, `repos.getBranch`,
   and local Git: `HEAD` equals the live `merge_commit_sha`, its exact parents
   are `[base.sha, head.sha]`, `base.sha` matches the live default-branch tip,
   and tracked working-tree status is clean. Shallow `fetch-depth: 1` checkouts,
   direct head checkouts, dirty tracked files (such as a tracked `.test-impact/`
-  cache), stale runs, conflicts, and GitHub API errors all return `'false'`.
+  cache), stale runs, conflicts, and GitHub API errors all return `'false'` and
+  an empty `version`.
 
 **Trust boundary for callers.** `release-only: 'true'` proves only that the PR
 merge tree is a fresh, strictly bounded release-metadata transition on the
@@ -281,5 +309,5 @@ expected Release Please branch. It does **not** prove base-branch CI freshness,
 issue or verify completion receipts, or replace packaging, distribution, or
 publication checks. Callers remain responsible for base-branch evidence or
 freshness policies, mandatory package/release checks, and gating on any
-workflow-specific override inputs or non-`test:*` labels.
+non-label workflow override inputs.
 
