@@ -20,10 +20,15 @@ import pytest
 import yaml
 
 from ci_esta.testing.workflow_policy import (
+    ReleaseScopeIssueCode,
     assert_no_cancel_immune_jobs,
+    assert_no_implicit_success_on_skipped_ancestors,
     assert_pr_triggers_ignore_base_branch,
+    assert_release_scope_wiring,
     find_base_branch_filtered_triggers,
     find_cancel_immune_jobs,
+    find_implicit_success_on_skipped_ancestors,
+    find_release_scope_wiring_issues,
     iter_workflow_files,
     job_is_cancel_immune,
     workflows_in_scope,
@@ -483,3 +488,548 @@ jobs:
 def test_backend_commons_own_workflows_yield_to_cancellation() -> None:
     """The repository that ships the rule has to satisfy it."""
     assert_no_cancel_immune_jobs(Path(__file__).parents[2] / ".github" / "workflows")
+
+
+BROKEN_SKIPPED_ANCESTOR_WORKFLOW = """
+on:
+  pull_request:
+    types: [opened, synchronize]
+jobs:
+  release-admission:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.ref == 'release-please--branches--main'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  plan:
+    needs: release-admission
+    if: >-
+      ${{ !cancelled() &&
+          (needs.release-admission.result == 'skipped' ||
+           (needs.release-admission.result == 'success' && needs.release-admission.outputs.release_only != 'true')) }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  schema-check:
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.run_schema == 'true' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  worker-contracts:
+    needs: [plan]
+    if: ${{ contains(github.event.pull_request.labels.*.name, 'test:workers') || github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  search-tests:
+    needs: [plan]
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.run_search == 'true' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  migrations:
+    needs:
+      - plan
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  already-safe:
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_unit == 'true' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  gate:
+    needs: [release-admission, plan, schema-check, worker-contracts, search-tests, migrations, already-safe]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+"""
+
+
+FIXED_SKIPPED_ANCESTOR_WORKFLOW = """
+on:
+  pull_request:
+    types: [opened, synchronize]
+jobs:
+  release-admission:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.ref == 'release-please--branches--main'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  plan:
+    needs: release-admission
+    if: >-
+      ${{ !cancelled() &&
+          (needs.release-admission.result == 'skipped' ||
+           (needs.release-admission.result == 'success' && needs.release-admission.outputs.release_only != 'true')) }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  schema-check:
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_schema == 'true' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  worker-contracts:
+    needs: [plan]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && (
+        contains(github.event.pull_request.labels.*.name, 'test:workers') ||
+        github.event_name == 'schedule'
+      ) }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  search-tests:
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_search == 'true' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  migrations:
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  gate:
+    needs: [release-admission, plan, schema-check, worker-contracts, search-tests, migrations]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+"""
+
+
+class TestImplicitSuccessOnSkippedAncestors:
+    def test_broken_downstream_jobs_after_skipped_classifier_are_all_flagged_and_fixed_workflow_passes(
+        self, workflows: Path
+    ) -> None:
+        """INVARIANT: jobs relying on implicit success() behind a skip-tolerant planner are caught; fixed ones pass."""
+        _write(workflows, "ci.yaml", BROKEN_SKIPPED_ANCESTOR_WORKFLOW)
+
+        findings = find_implicit_success_on_skipped_ancestors(workflows)
+        assert [item.key for item in findings] == [
+            "ci.yaml:schema-check",
+            "ci.yaml:worker-contracts",
+            "ci.yaml:search-tests",
+            "ci.yaml:migrations",
+        ]
+        assert all(item.skipped_ancestors == ("release-admission",) for item in findings)
+        assert findings[-1].condition is None
+
+        with pytest.raises(AssertionError) as failure:
+            assert_no_implicit_success_on_skipped_ancestors(workflows)
+        message = str(failure.value)
+        assert "ci.yaml:schema-check" in message
+        assert "release-admission" in message
+        assert "!cancelled()" in message
+
+        _write(workflows, "ci.yaml", FIXED_SKIPPED_ANCESTOR_WORKFLOW)
+        assert_no_implicit_success_on_skipped_ancestors(workflows)
+
+    def test_transitive_chains_through_status_guarded_and_implicit_jobs_are_flagged(self, workflows: Path) -> None:
+        """INVARIANT: skipped-ancestor propagation reaches multi-hop downstream jobs too."""
+        _write(
+            workflows,
+            "chain.yaml",
+            """
+on: pull_request
+jobs:
+  guard:
+    if: github.run_attempt > 1
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  plan:
+    needs: [guard]
+    if: >-
+      !cancelled() && (needs.guard.result == 'skipped' || needs.guard.outputs.current == 'true')
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  build:
+    needs: [plan]
+    if: >-
+      !cancelled() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  verify-build:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  publish-summary:
+    needs: [verify-build]
+    if: needs.verify-build.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+""",
+        )
+
+        findings = find_implicit_success_on_skipped_ancestors(workflows)
+        assert [item.key for item in findings] == ["chain.yaml:verify-build", "chain.yaml:publish-summary"]
+        assert all(item.skipped_ancestors == ("guard",) for item in findings)
+
+    @pytest.mark.parametrize(
+        ("bridge_if", "downstream_if", "expected_flagged"),
+        [
+            ("!cancelled()", None, True),
+            ("always()", "needs.plan.outputs.run == 'true'", True),
+            ("!failure()", "needs.plan.outputs.run == 'true'", True),
+            ("!success()", "needs.plan.outputs.run == 'true'", True),
+            ("!(cancelled()) && (needs.early.result == 'skipped' || needs.early.result == 'success')", True, True),
+            ("!cancelled() && needs.early.result == 'success' || inputs.force == 'true'", None, True),
+            # Negative controls: must stay quiet with zero false positives.
+            ("!cancelled() && needs.early.result == 'success'", None, False),
+            ("!cancelled() && (needs.early.result == 'success')", "needs.plan.outputs.run == 'true'", False),
+            ("!cancelled() && ('success' == needs.early.result)", None, False),
+            ("(!cancelled() && needs.early.result == 'success') && inputs.flag == 'on'", None, False),
+            ("success() && needs.early.outputs.ok == 'true'", None, False),
+            ("!cancelled()", "success() && needs.plan.outputs.run == 'true'", False),
+            ("!cancelled()", False, False),
+        ],
+    )
+    def test_status_function_and_conjunction_controls(
+        self,
+        workflows: Path,
+        bridge_if: str,
+        downstream_if: str | bool | None,
+        expected_flagged: bool,
+    ) -> None:
+        downstream: dict[str, object] = {"needs": ["plan"], "runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
+        if downstream_if is not None:
+            downstream["if"] = downstream_if
+        doc = {
+            "on": "pull_request",
+            "jobs": {
+                "early": {
+                    "if": "github.head_ref == 'release-please--branches--main'",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"run": "true"}],
+                },
+                "plan": {
+                    "needs": ["early"],
+                    "if": bridge_if,
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"run": "true"}],
+                },
+                "downstream": downstream,
+            },
+        }
+        _write(workflows, "control.yaml", yaml.safe_dump(doc, sort_keys=False))
+
+        keys = [item.key for item in find_implicit_success_on_skipped_ancestors(workflows)]
+        assert keys == (["control.yaml:downstream"] if expected_flagged else [])
+
+    def test_direct_dependency_on_conditional_job_and_unconditional_ancestors_stay_quiet(
+        self, workflows: Path
+    ) -> None:
+        """INVARIANT: ordinary conditional chains without a skip-tolerant bridge are never false positives."""
+        _write(
+            workflows,
+            "normal.yaml",
+            """
+on: pull_request
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  deploy:
+    needs: [detect]
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  claim:
+    needs: [detect, deploy]
+    if: needs.detect.outputs.mode == 'deploy'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  unconditional-bridge:
+    needs: [detect]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  after-unconditional:
+    needs: [unconditional-bridge]
+    if: needs.unconditional-bridge.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+""",
+        )
+
+        assert find_implicit_success_on_skipped_ancestors(workflows) == []
+
+    def test_allow_stale_allow_empty_dir_and_cyclic_needs_are_handled_safely(self, workflows: Path) -> None:
+        with pytest.raises(AssertionError, match="No workflow files found"):
+            assert_no_implicit_success_on_skipped_ancestors(workflows)
+
+        _write(workflows, "ci.yaml", BROKEN_SKIPPED_ANCESTOR_WORKFLOW)
+        all_four = {
+            "ci.yaml:schema-check",
+            "ci.yaml:worker-contracts",
+            "ci.yaml:search-tests",
+            "ci.yaml:migrations",
+        }
+        assert_no_implicit_success_on_skipped_ancestors(workflows, allow=all_four)
+
+        with pytest.raises(AssertionError, match="ci.yaml:stale-job"):
+            assert_no_implicit_success_on_skipped_ancestors(workflows, allow=all_four | {"ci.yaml:stale-job"})
+
+        # Malformed cyclic needs must terminate cleanly rather than recurse forever.
+        _write(
+            workflows,
+            "ci.yaml",
+            """
+on: pull_request
+jobs:
+  a:
+    needs: [b]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+  b:
+    needs: [a]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+""",
+        )
+        assert [item.key for item in find_implicit_success_on_skipped_ancestors(workflows)] == ["ci.yaml:b"]
+
+
+def _release_scope_workflow(
+    *,
+    triggers: object = "pull_request",
+    workflow_permissions: object = None,
+    job_permissions: object = None,
+    include_job_permissions: bool = False,
+    steps: list[dict[str, object]],
+) -> str:
+    job: dict[str, object] = {"runs-on": "ubuntu-latest", "steps": steps}
+    if include_job_permissions:
+        job["permissions"] = job_permissions
+    doc: dict[str, object] = {"on": triggers, "jobs": {"release-scope": job}}
+    if workflow_permissions is not None:
+        doc["permissions"] = workflow_permissions
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
+class TestReleaseScopeWiring:
+    def test_missing_pull_requests_read_with_foreign_checkout_flags_only_permissions_and_passes_when_fixed(
+        self, workflows: Path
+    ) -> None:
+        """INVARIANT: missing pull-requests: read is caught while a foreign repo fetch-depth: 1 checkout is ignored."""
+        broken_steps: list[dict[str, object]] = [
+            {"uses": "actions/checkout@v6", "with": {"fetch-depth": 0, "persist-credentials": False}},
+            {
+                "uses": "actions/checkout@v6",
+                "with": {"repository": "gigaverse-app/ci-esta", "ref": "v1", "path": ".ci-esta", "fetch-depth": 1},
+            },
+            {
+                "uses": "./.ci-esta/actions/release-scope",
+                "with": {"profile": "services", "branch": "release-please--branches--main"},
+            },
+        ]
+        _write(
+            workflows,
+            "testing.yaml",
+            _release_scope_workflow(
+                include_job_permissions=True,
+                job_permissions={"contents": "read"},
+                steps=broken_steps,
+            ),
+        )
+
+        issues = find_release_scope_wiring_issues(workflows)
+        assert [issue.key for issue in issues] == ["testing.yaml:release-scope:missing-permissions"]
+        assert "pull-requests: read" in issues[0].detail
+
+        with pytest.raises(AssertionError, match="pull-requests: read"):
+            assert_release_scope_wiring(workflows)
+
+        fixed_steps: list[dict[str, object]] = [
+            {"uses": "actions/checkout@v7", "with": {"fetch-depth": 2, "persist-credentials": False}},
+            {
+                "uses": "gigaverse-app/ci-esta/actions/release-scope@v1",
+                "with": {"profile": "services", "branch": "release-please--branches--main"},
+            },
+        ]
+        _write(
+            workflows,
+            "testing.yaml",
+            _release_scope_workflow(
+                include_job_permissions=True,
+                job_permissions={"contents": "read", "pull-requests": "read"},
+                steps=fixed_steps,
+            ),
+        )
+        assert_release_scope_wiring(workflows)
+
+    @pytest.mark.parametrize(
+        ("workflow_perms", "include_job_perms", "job_perms", "triggers", "expect_missing"),
+        [
+            ({"contents": "read", "pull-requests": "read"}, False, None, "pull_request", False),
+            ({"contents": "write", "pull-requests": "write"}, False, None, "pull_request", False),
+            ("read-all", False, None, "pull_request", False),
+            ("write-all", False, None, "pull_request", False),
+            (None, True, {"contents": "read", "pull-requests": "read"}, "pull_request", False),
+            # Pure reusable workflow without permissions inherits caller grant.
+            (None, False, None, "workflow_call", False),
+            (None, False, None, {"workflow_call": None}, False),
+            # Broken permission configurations:
+            (None, False, None, "pull_request", True),
+            ({"contents": "read"}, False, None, "pull_request", True),
+            ({"pull-requests": "read"}, False, None, "pull_request", True),
+            ({"contents": "read", "pull-requests": "none"}, False, None, "pull_request", True),
+            # Job-level permissions block completely replaces workflow-level permissions (including `{}`).
+            ({"contents": "read", "pull-requests": "read"}, True, {"contents": "read"}, "pull_request", True),
+            ({"contents": "read", "pull-requests": "read"}, True, {}, "pull_request", True),
+            # Reusable workflow that explicitly sets narrow permissions still fails.
+            ({"contents": "read"}, False, None, "workflow_call", True),
+        ],
+    )
+    def test_permission_inheritance_and_override_semantics(
+        self,
+        workflows: Path,
+        workflow_perms: object,
+        include_job_perms: bool,
+        job_perms: object,
+        triggers: object,
+        expect_missing: bool,
+    ) -> None:
+        steps: list[dict[str, object]] = [
+            {"uses": "actions/checkout@v7", "with": {"fetch-depth": 2}},
+            {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1", "with": {"profile": "python", "branch": "rp"}},
+        ]
+        _write(
+            workflows,
+            "perms.yaml",
+            _release_scope_workflow(
+                triggers=triggers,
+                workflow_permissions=workflow_perms,
+                include_job_permissions=include_job_perms,
+                job_permissions=job_perms,
+                steps=steps,
+            ),
+        )
+
+        codes = [issue.code for issue in find_release_scope_wiring_issues(workflows)]
+        assert codes == ([ReleaseScopeIssueCode.MISSING_PERMISSIONS] if expect_missing else [])
+
+    @pytest.mark.parametrize(
+        ("checkout_with", "extra_steps", "expected_codes"),
+        [
+            ({"fetch-depth": 0}, [], []),
+            ({"fetch-depth": 2}, [], []),
+            ({"fetch-depth": 3}, [], []),
+            ({"fetch-depth": "2"}, [], []),
+            ({"fetch-depth": "${{ 0 }}"}, [], []),
+            # Dynamic expression (e.g. conditional depth by head_ref) must not false-positive.
+            ({"fetch-depth": "${{ github.head_ref == 'release-please--branches--main' && '0' || '1' }}"}, [], []),
+            # Explicit git fetch after shallow checkout deepens history before release-scope.
+            ({"fetch-depth": 1}, [{"run": "git fetch --depth=2 origin HEAD"}], []),
+            # Explicit merge commit ref is valid.
+            ({"fetch-depth": 2, "ref": "${{ github.sha }}"}, [], []),
+            # Broken checkout configurations:
+            ({}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
+            ({"fetch-depth": 1}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
+            ({"fetch-depth": "1"}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
+            ({"fetch-depth": "${{ 1 }}"}, [], [ReleaseScopeIssueCode.SHALLOW_CHECKOUT]),
+            ({"fetch-depth": 2, "ref": "${{ github.event.pull_request.head.sha }}"}, [], [ReleaseScopeIssueCode.DIRECT_HEAD_CHECKOUT]),
+            ({"fetch-depth": 2, "ref": "${{ github.head_ref }}"}, [], [ReleaseScopeIssueCode.DIRECT_HEAD_CHECKOUT]),
+            (
+                {"fetch-depth": 1, "ref": "${{ github.event.pull_request.head.sha }}"},
+                [],
+                [ReleaseScopeIssueCode.SHALLOW_CHECKOUT, ReleaseScopeIssueCode.DIRECT_HEAD_CHECKOUT],
+            ),
+        ],
+    )
+    def test_checkout_depth_and_ref_controls(
+        self,
+        workflows: Path,
+        checkout_with: dict[str, object],
+        extra_steps: list[dict[str, object]],
+        expected_codes: list[ReleaseScopeIssueCode],
+    ) -> None:
+        checkout: dict[str, object] = {"uses": "actions/checkout@v7"}
+        if checkout_with:
+            checkout["with"] = checkout_with
+        steps: list[dict[str, object]] = [
+            checkout,
+            *extra_steps,
+            {"uses": "./actions/release-scope", "with": {"profile": "python", "branch": "rp"}},
+        ]
+        _write(
+            workflows,
+            "depth.yaml",
+            _release_scope_workflow(
+                workflow_permissions={"contents": "read", "pull-requests": "read"},
+                steps=steps,
+            ),
+        )
+
+        assert [issue.code for issue in find_release_scope_wiring_issues(workflows)] == expected_codes
+
+    def test_missing_checkout_is_flagged_unless_custom_local_action_or_run_precedes_it(self, workflows: Path) -> None:
+        _write(
+            workflows,
+            "missing.yaml",
+            _release_scope_workflow(
+                workflow_permissions={"contents": "read", "pull-requests": "read"},
+                steps=[
+                    {"uses": "gigaverse-app/ci-esta/actions/measure-runner-cpu@v1"},
+                    {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1"},
+                ],
+            ),
+        )
+        assert [issue.code for issue in find_release_scope_wiring_issues(workflows)] == [
+            ReleaseScopeIssueCode.MISSING_CHECKOUT
+        ]
+
+        # Negative control: a local composite wrapper may perform the checkout internally.
+        _write(
+            workflows,
+            "missing.yaml",
+            _release_scope_workflow(
+                workflow_permissions={"contents": "read", "pull-requests": "read"},
+                steps=[
+                    {"uses": "./.github/actions/checkout-pr"},
+                    {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1"},
+                ],
+            ),
+        )
+        assert find_release_scope_wiring_issues(workflows) == []
+
+    def test_unrelated_action_and_allow_with_stale_check(self, workflows: Path) -> None:
+        with pytest.raises(AssertionError, match="No workflow files found"):
+            assert_release_scope_wiring(workflows)
+
+        _write(
+            workflows,
+            "other.yaml",
+            _release_scope_workflow(
+                steps=[{"uses": "some-other-org/other-repo/actions/release-scope@v1"}],
+            ),
+        )
+        assert_release_scope_wiring(workflows)
+
+        _write(
+            workflows,
+            "broken.yaml",
+            _release_scope_workflow(
+                workflow_permissions={"contents": "read"},
+                steps=[
+                    {"uses": "actions/checkout@v7"},
+                    {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1"},
+                ],
+            ),
+        )
+        allowed = {
+            "broken.yaml:release-scope:missing-permissions",
+            "broken.yaml:release-scope:shallow-checkout",
+        }
+        assert_release_scope_wiring(workflows, allow=allowed)
+
+        with pytest.raises(AssertionError, match="broken.yaml:release-scope:missing-checkout"):
+            assert_release_scope_wiring(workflows, allow=allowed | {"broken.yaml:release-scope:missing-checkout"})
+
+
+def test_ci_esta_workflows_avoid_implicit_success_on_skipped_ancestors() -> None:
+    """The repository that ships the guard must satisfy it across all workflows."""
+    assert_no_implicit_success_on_skipped_ancestors(Path(__file__).parents[2] / ".github" / "workflows")
+
+
+def test_ci_esta_workflows_wire_release_scope_correctly() -> None:
+    """The repository that ships actions/release-scope must wire its own caller correctly."""
+    assert_release_scope_wiring(Path(__file__).parents[2] / ".github" / "workflows")
