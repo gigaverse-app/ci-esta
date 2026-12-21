@@ -20,6 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.providers import evidence_jobs, read_evidence
+from ci_esta.ci_observability.workload import JobWorkload, interpret_workloads
+from ci_esta.measurements import WorkloadActivity
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1
@@ -195,7 +197,7 @@ def _format_peak(peak: float | None) -> str:
     return f"{peak:.1f}" if peak is not None else "unknown"
 
 
-def _native_rows(job: ObservedJobV1, evidence: JobEvidence) -> list[PhaseCpuSummaryV1]:
+def _native_rows(job: ObservedJobV1, evidence: JobEvidence, workload: JobWorkload | None) -> list[PhaseCpuSummaryV1]:
     """Show the longest measured step and peak CPU step without guessing their purpose."""
     allocation = job.cpu_allocation
     if (
@@ -213,10 +215,20 @@ def _native_rows(job: ObservedJobV1, evidence: JobEvidence) -> list[PhaseCpuSumm
     busiest = max(measured, key=lambda row: row.peak_cores or 0.0)
     if longest is busiest or busiest.peak_cores is None:
         return []
+    # CPU describes the whole step, even if a proven operation filled only part of it.
+    labels = {step.number: step.name[:120] or f"Step {step.number}" for step in steps.values()}
+    if workload is not None and workload.run_attempt == job.run_attempt:
+        for step in workload.steps:
+            if step.step_number not in labels or step.activity in (None, WorkloadActivity.SHARD_PROCESSES):
+                continue
+            name = labels[step.step_number]
+            activity = step.activity.value.replace("_", " ")
+            if activity not in name.casefold():
+                labels[step.step_number] = f"{name[:90]} (includes {activity})"
     return [
         PhaseCpuSummaryV1(
             job_id=job.job_id, job_name=job.name, run_attempt=_effective_attempt(job),
-            phase=steps[row.step_number].name[:120] or f"Step {row.step_number}",
+            phase=labels[row.step_number],
             pool=allocation.pool, reserved_cores=allocation.cores,
             avg_cores=row.avg_cores, peak_cores=row.peak_cores,
             covered_seconds=row.measured_seconds, occupied_seconds=steps[row.step_number].wall_seconds,
@@ -786,6 +798,13 @@ def render_runner_sizing(
     # Select detail rows only after sizing. Two highlighted steps must never
     # replace a job's full duration in coverage or savings calculations.
     jobs_by_id = {job.job_id: job for job in collected.latest_jobs}
+    workloads: dict[int, JobWorkload] = {}
+    if report is not None and collected.provider_jobs:
+        try:
+            workloads = interpret_workloads(report).jobs
+        except ValidationError:
+            # A partial report may lack the identity required for workload attribution.
+            pass
     display_rows = []
     for phase in collected.phases:
         job_id = phase.job_id
@@ -794,7 +813,7 @@ def render_runner_sizing(
             and phase.identity not in failed_phase_identities and job_id not in collected.kills_by_job
             and not _match_opportunity(phase, opp_by_id, opp_by_name_only, ambiguous)
         ):
-            native = _native_rows(jobs_by_id[job_id], collected.provider_jobs[job_id])
+            native = _native_rows(jobs_by_id[job_id], collected.provider_jobs[job_id], workloads.get(job_id))
             if native:
                 display_rows.extend(native)
                 continue

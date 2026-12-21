@@ -31,6 +31,7 @@ from ci_esta.ci_observability.providers.base import (
     clip_resource_samples,
 )
 from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_cores, jog_memory_bytes
+from ci_esta.timing import parse_iso_utc
 
 JOG_API_URL = "https://usejog.com/api"
 JOG_ADVICE_ROUTE_VERSION = "4"
@@ -160,16 +161,6 @@ def _nonneg_float(value: Any) -> float | None:
         return None
     parsed = float(value)
     return parsed if math.isfinite(parsed) and parsed >= 0 else None
-
-
-def _parse_iso_utc(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 class _StagedSamples(BaseModel):
@@ -936,7 +927,7 @@ def _matches_job_identity(row: dict[str, Any], job: ObservedJobV1, repository: s
             return False
     raw_at = row.get("at")
     if isinstance(raw_at, str) and raw_at and job.started_at is not None:
-        charged_at = _parse_iso_utc(raw_at)
+        charged_at = parse_iso_utc(raw_at, assume_utc=True)
         if charged_at is None or charged_at < job.started_at - timedelta(seconds=JOG_LIST_WINDOW_BUFFER_SECONDS):
             return False
     return True
@@ -966,7 +957,7 @@ def _index_list_rows(rows: list[dict[str, Any]]) -> tuple[dict[int, dict[str, An
     ambiguous: set[int] = set()
     oldest_at: datetime | None = None
     for row in rows:
-        charged_at = _parse_iso_utc(row.get("at"))
+        charged_at = parse_iso_utc(row.get("at"), assume_utc=True)
         if charged_at is not None and (oldest_at is None or charged_at < oldest_at):
             oldest_at = charged_at
         jid = row.get("jobId")

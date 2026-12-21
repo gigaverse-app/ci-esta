@@ -29,7 +29,7 @@ from ci_esta.ci_observability.runner_sizing import (
     equal_time_price_saving_pct,
     meets_opportunity_threshold,
 )
-from ci_esta.measurements import ShardInterval, ShardPoolMeasurement
+from ci_esta.measurements import ShardInterval, ShardPoolMeasurement, WorkloadActivity
 
 HEAD_SHA = "a" * 40
 BASE_TIME = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -1252,3 +1252,21 @@ def test_native_step_rows_require_matching_attempt_and_use_real_names(attempt: i
     assert ("| Build Compile | 3.0 / 8 | 4.0 |" in section) is (attempt == 1)
     assert "83% CPU sample coverage" in section
     assert "Tests averaged" not in section and "lower cost" not in section
+
+    # A wrapper may run pytest. Only the matching VM can qualify the step or establish job overhead.
+    pool = ShardPoolMeasurement(
+        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="test:1-2", job="test",
+        runner_name=job.runner_name, started_at=BASE_TIME + timedelta(seconds=12),
+        completed_at=BASE_TIME + timedelta(seconds=57), configured_shards=2, activity=WorkloadActivity.PYTEST,
+        shards=[
+            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0, pytest_seconds=15),
+            ShardInterval(index=2, start_seconds=0, end_seconds=45, exit_code=0, pytest_seconds=40),
+        ],
+    )
+    proven = render_markdown(report.model_copy(update={"measurements": [pool]}))
+    assert ("Compile (includes pytest)" in proven) is (attempt == 1)
+    assert "up to 20% faster" in _details_block(proven, "Shard balance")
+    wrong_runner = pool.model_copy(update={"runner_name": "someone-else", "pool": "Build:1-2"})
+    mismatch = render_markdown(report.model_copy(update={"measurements": [wrong_runner]}))
+    assert "includes pytest" not in mismatch
+    assert "faster" not in _details_block(mismatch, "Shard balance")
