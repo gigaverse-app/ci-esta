@@ -398,13 +398,23 @@ no heavyweight installs or extra jobs.
   with:
     profile: python # 'python' or 'services'
     branch: release-please--branches--main
+    # Optional newline-separated extra override labels/prefixes (trimmed, case-insensitive).
+    # test:* labels always override regardless of these inputs.
+    override-labels: |
+      run-coverage
+    override-label-prefixes: |
+      risk:
 ```
 
 `steps.release.outputs.release-only` is `'true'` only for first-attempt,
 same-repository, open `pull_request` runs targeting the live default branch
-from `branch`, with no `test:*` override labels, exact live `base`/`merge`/`head`
+from `branch`, with no `test:*` or configured override labels (checked across
+the PR payload, event label, and live PR state), exact live `base`/`merge`/`head`
 SHA agreement against the live default-branch tip and local 2-parent merge
 checkout, and a strict release-metadata diff (`actions/resolve-lane-evidence/release_version.py`).
+`steps.release.outputs.version` emits the verified canonical SemVer string from
+the shared classifier when `profile: python` and `release-only` is `'true'`, and
+an empty string for `'false'` or `profile: services`.
 Callers still own base-branch CI proof, freshness checks, packaging/publication
-validation, and any workflow-specific override inputs or non-`test:*` labels.
+validation, and any non-label workflow override inputs.
 See [Early Release Please scope classification](../docs/evidence-reuse.md#early-release-please-scope-classification).

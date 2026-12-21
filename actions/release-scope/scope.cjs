@@ -4,13 +4,48 @@ const path = require('node:path');
 const VALID_PROFILES = new Set(['python', 'services']);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const BRANCH_RE = /^[^\s\x00-\x1f\x7f]+$/;
+const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const BUILTIN_OVERRIDE_PREFIX = 'test:';
 
-function hasOverrideLabel(labels) {
+function parseOverrideEntries(raw, inputName) {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: [] };
+  }
+  if (typeof raw !== 'string') {
+    return { error: `${inputName} must be a newline-separated string` };
+  }
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const normalized = line.trim().toLowerCase();
+    if (normalized) entries.push(normalized);
+  }
+  return { ok: entries };
+}
+
+function parseOverrideConfig({ overrideLabels, overrideLabelPrefixes } = {}) {
+  const exact = parseOverrideEntries(overrideLabels, 'override-labels');
+  if (exact.error) return exact;
+  const prefixes = parseOverrideEntries(overrideLabelPrefixes, 'override-label-prefixes');
+  if (prefixes.error) return prefixes;
+  // INVARIANT: test:* is always enforced as a non-optional override prefix regardless of caller inputs.
+  const allPrefixes = Array.from(new Set([BUILTIN_OVERRIDE_PREFIX, ...prefixes.ok]));
+  return {
+    ok: {
+      exactLabels: new Set(exact.ok),
+      prefixes: allPrefixes,
+    },
+  };
+}
+
+function hasOverrideLabel(labels, rules = parseOverrideConfig().ok) {
   if (!Array.isArray(labels)) return true;
+  const { exactLabels, prefixes } = rules;
   for (const label of labels) {
     if (!label || typeof label.name !== 'string') return true;
-    // Any explicit test:* label (test:full, test:affected-deep, test:deep, etc.) forces normal CI.
-    if (label.name.trim().toLowerCase().startsWith('test:')) return true;
+    const normalized = label.name.trim().toLowerCase();
+    // INVARIANT: Any test:* label or configured override exact label/prefix forces normal CI.
+    if (!normalized || exactLabels.has(normalized)) return true;
+    if (prefixes.some((prefix) => normalized.startsWith(prefix))) return true;
   }
   return false;
 }
@@ -30,16 +65,29 @@ function reject(core, reason, warn = false) {
   } else {
     core?.info?.(`Release scope is not release-only: ${reason}`);
   }
-  return { releaseOnly: false, reason };
+  return { releaseOnly: false, version: '', reason };
 }
 
-function validateEventPayload({ context, profile, branch, sha, attempt }) {
+function validateEventPayload({
+  context,
+  profile,
+  branch,
+  sha,
+  attempt,
+  overrideLabels,
+  overrideLabelPrefixes,
+}) {
   if (typeof profile !== 'string' || !VALID_PROFILES.has(profile)) {
     return { error: `unsupported profile ${JSON.stringify(profile)}` };
   }
   if (typeof branch !== 'string' || !BRANCH_RE.test(branch)) {
     return { error: 'expected branch input must be a non-empty exact branch ref' };
   }
+  const overrideConfig = parseOverrideConfig({ overrideLabels, overrideLabelPrefixes });
+  if (overrideConfig.error) {
+    return { error: overrideConfig.error };
+  }
+  const overrideRules = overrideConfig.ok;
   // INVARIANT: Only first-attempt pull_request runs are eligible; reruns and non-PR triggers run normal CI.
   if (context?.eventName !== 'pull_request') {
     return { error: `event ${JSON.stringify(context?.eventName)} is not pull_request` };
@@ -76,7 +124,7 @@ function validateEventPayload({ context, profile, branch, sha, attempt }) {
     return { error: 'missing default branch in repository payload' };
   }
 
-  // INVARIANT: Reject forks, wrong head/base refs, and full-override labels before querying GitHub.
+  // INVARIANT: Reject forks, wrong head/base refs, and payload/event override labels before querying GitHub.
   if (!isSameRepository(payloadPr, repository)) {
     return { error: 'pull request is not same-repository' };
   }
@@ -86,8 +134,12 @@ function validateEventPayload({ context, profile, branch, sha, attempt }) {
   if (payloadPr.head?.ref !== branch) {
     return { error: `pull request head ref ${payloadPr.head?.ref} does not match ${branch}` };
   }
-  if (hasOverrideLabel(payloadPr.labels) || (context?.payload?.label && hasOverrideLabel([context.payload.label]))) {
-    return { error: 'pull request payload carries a test override label' };
+  const hasEventLabel = context?.payload?.label !== undefined && context.payload.label !== null;
+  if (
+    hasOverrideLabel(payloadPr.labels, overrideRules) ||
+    (hasEventLabel && hasOverrideLabel([context.payload.label], overrideRules))
+  ) {
+    return { error: 'pull request payload carries an override label' };
   }
 
   return {
@@ -100,6 +152,7 @@ function validateEventPayload({ context, profile, branch, sha, attempt }) {
       expectedBaseSha,
       expectedHeadSha,
       payloadDefaultBranch,
+      overrideRules,
     },
   };
 }
@@ -115,6 +168,7 @@ async function verifyLivePullRequest({
   expectedHeadSha,
   payloadDefaultBranch,
   branch,
+  overrideRules,
 }) {
   // INVARIANT: Re-verify live repository, PR, and default-branch tip against exact event SHAs to block stale runs.
   let pull;
@@ -160,8 +214,9 @@ async function verifyLivePullRequest({
   if (branchData?.commit?.sha !== expectedBaseSha) {
     return { error: 'default branch advanced past pull request merge base' };
   }
-  if (hasOverrideLabel(pull.labels)) {
-    return { error: 'live pull request carries a test override label' };
+  // INVARIANT: Re-check override labels on live PR state to catch labels added after workflow trigger.
+  if (hasOverrideLabel(pull.labels, overrideRules)) {
+    return { error: 'live pull request carries an override label' };
   }
   return { ok: true };
 }
@@ -179,7 +234,14 @@ function runReleaseClassifier({ actionPath, pythonCommand, cwd, baseSha, mergeSh
     if (parsed?.version_only !== true) {
       return { error: `git diff did not match strict ${profile} release-only rules` };
     }
-    return { ok: true };
+    // INVARIANT: Emit the classifier-proven canonical version only for python profile; emit '' for services/false.
+    if (profile === 'python') {
+      if (typeof parsed.version !== 'string' || !SEMVER_RE.test(parsed.version)) {
+        return { error: 'python release classifier did not return a canonical version', warn: true };
+      }
+      return { ok: true, version: parsed.version };
+    }
+    return { ok: true, version: '' };
   } catch (error) {
     return { error: `release classifier failed (${error.message})`, warn: true };
   }
@@ -194,11 +256,21 @@ async function classifyReleaseScope({
   branch,
   sha,
   attempt,
+  overrideLabels,
+  overrideLabelPrefixes,
   pythonCommand = process.platform === 'win32' ? 'python' : 'python3',
   cwd = process.cwd(),
 }) {
   try {
-    const checked = validateEventPayload({ context, profile, branch, sha, attempt });
+    const checked = validateEventPayload({
+      context,
+      profile,
+      branch,
+      sha,
+      attempt,
+      overrideLabels,
+      overrideLabelPrefixes,
+    });
     if (checked.error) return reject(core, checked.error);
 
     const live = await verifyLivePullRequest({ github, ...checked.ok, branch });
@@ -216,10 +288,14 @@ async function classifyReleaseScope({
     if (classified.error) return reject(core, classified.error, classified.warn);
 
     core?.info?.(`Verified ${profile} release-only pull request #${checked.ok.prNumber} on ${branch}`);
-    return { releaseOnly: true, reason: `verified ${profile} release-only pull request` };
+    return {
+      releaseOnly: true,
+      version: classified.version,
+      reason: `verified ${profile} release-only pull request`,
+    };
   } catch (error) {
     return reject(core, `unexpected error (${error.message})`, true);
   }
 }
 
-module.exports = { classifyReleaseScope, hasOverrideLabel, isSameRepository };
+module.exports = { classifyReleaseScope, hasOverrideLabel, isSameRepository, parseOverrideConfig };
