@@ -65,6 +65,9 @@ inputs:
   private-dependency-token:
     description: Optional GitHub read token scoped to the locked sync subprocess, never saved in Git configuration.
     default: ''
+  job-name:
+    description: Exact displayed Actions job name, including matrix values if present.
+    default: ${{ github.job }}
 outputs:
   cache-hit:
     description: Exact cache entry found; locked synchronization still verifies it.
@@ -185,7 +188,11 @@ runs:
       shell: bash
       env:
         MEASUREMENT_SCRIPT: ${{ github.action_path }}/../../scripts/ci/record_measurement.py
+        MEASUREMENT_JOB: ${{ inputs.job-name }}
         MEASUREMENT_SCOPE: ${{ inputs.working-directory }}:${{ steps.identity.outputs.key }}
+        MEASUREMENT_STARTED_AT: ${{ steps.identity.outputs.started-at }}
+        MEASUREMENT_ACTIVITY: dependency_setup
+        MEASUREMENT_PRODUCER: setup-cached-uv
         CACHE_ENABLED: ${{ inputs.cache-environment == 'true' && steps.packages.outputs.directory == '' }}
         CACHE_RESTORE_OUTCOME: ${{ steps.jog-restore.outcome != 'skipped' && steps.jog-restore.outcome || steps.restore.outcome }}
         CACHE_HIT: ${{ steps.jog-restore.outputs.cache-hit == 'true' || steps.restore.outputs.cache-hit == 'true' }}

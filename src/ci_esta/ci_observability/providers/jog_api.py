@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
@@ -18,9 +21,17 @@ from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.models import (
     ObservedJobV1,
+    ObservedStepV1,
 )
-from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence, StepResourceEvidence
-from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_memory_bytes
+from ci_esta.ci_observability.providers.base import (
+    JobEvidence,
+    ProviderEvidence,
+    ResourceSample,
+    StepResourceEvidence,
+    clip_resource_samples,
+)
+from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_cores, jog_memory_bytes
+from ci_esta.timing import parse_iso_utc
 
 JOG_API_URL = "https://usejog.com/api"
 JOG_ADVICE_ROUTE_VERSION = "4"
@@ -28,6 +39,16 @@ JOG_RUNS_ROUTE_VERSION = "5"
 JOG_BILLING_ROUTE_VERSION = "1"
 MICRODOLLAR = Decimal("0.000001")
 ACTIONABLE_ADVICE_KINDS = frozenset({"failing", "more-memory", "go-back", "smaller", "larger"})
+JOG_COLLECT_DEADLINE_SECONDS = 12.0
+JOG_REQUEST_TIMEOUT_SECONDS = 3.0
+JOG_MAX_WORKERS = 4
+#: Hard cap on per-job ?jobId= detail lookups so large matrices never trigger per-job API storms.
+JOG_MAX_DETAIL_REQUESTS = 24
+#: Abort remaining optional lookups after repeated transient transport or 5xx failures.
+JOG_MAX_CONSECUTIVE_ERRORS = 2
+JOG_LIST_WINDOW_BUFFER_SECONDS = 60
+JOG_HISTORICAL_LIST_AGE_SECONDS = 300
+JOG_FATAL_STATUS_CODES = frozenset({401, 403, 409, 429})
 
 
 class JogStepResourcesV1(StepResourceEvidence):
@@ -39,7 +60,7 @@ class JogStepResourcesV1(StepResourceEvidence):
 class JogJobTelemetryV1(JobEvidence):
     """Authoritative per-job host telemetry and charge from Jog's API."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     size: str
     billed_seconds: float = Field(ge=0)
@@ -56,6 +77,7 @@ class JogJobTelemetryV1(JobEvidence):
     io_stall_seconds: float | None = Field(default=None, ge=0)
     network_rx_bytes: int | None = Field(default=None, ge=0)
     network_tx_bytes: int | None = Field(default=None, ge=0)
+    samples: list[ResourceSample] = Field(default_factory=list)
     steps: list[JogStepResourcesV1] = Field(default_factory=list)
 
     @field_validator("size")
@@ -65,6 +87,9 @@ class JogJobTelemetryV1(JobEvidence):
             raise ValueError("Unknown Jog size")
         return value
 
+    def resource_samples(self) -> tuple[ResourceSample, ...]:
+        return tuple(self.samples)
+
     def step_resources(self) -> tuple[StepResourceEvidence, ...]:
         return tuple(self.steps)
 
@@ -72,7 +97,7 @@ class JogJobTelemetryV1(JobEvidence):
 class JogJobAdviceV1(BaseModel):
     """Right-sizing advice for a repository job from Jog's 30-day advice API."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     job_name: str
     workflow_file: str
@@ -120,23 +145,280 @@ class JogDailySpendV1(BaseModel):
 
 
 def _micro_usd(value: Any) -> Decimal | None:
-    if value is None or isinstance(value, bool):
+    if type(value) is not int:
         return None
-    return (Decimal(int(value)) * MICRODOLLAR).quantize(MICRODOLLAR)
+    return (Decimal(value) * MICRODOLLAR).quantize(MICRODOLLAR)
 
 
 def _nonneg_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
+    if type(value) is not int or value < 0:
         return None
-    parsed = int(value)
-    return parsed if parsed >= 0 else None
+    return value
 
 
 def _nonneg_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     parsed = float(value)
-    return parsed if parsed >= 0 else None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+class _StagedSamples(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    cpu_samples: list[ResourceSample] = Field(default_factory=list)
+    non_cpu_mem_peak: int | None = None
+    non_cpu_stalls_sec: list[float | None] = Field(default_factory=list)
+    non_cpu_clipped: bool = False
+    malformed: bool = False
+    step_misaligned: bool = False
+
+
+class _ParsedSamples(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    samples: list[ResourceSample] = Field(default_factory=list)
+    covered_seconds: float = 0.0
+    used_core_seconds: float | None = None
+    peak_cores: float | None = None
+    memory_anon_peak_bytes: int | None = None
+    total_io_stall_seconds: float | None = None
+    clipped: bool = False
+    step_misaligned: bool = False
+    in_window_count: int = 0
+
+
+def _align_step_number(
+    step_num: int | None,
+    start_s: float,
+    end_s: float,
+    *,
+    observed_steps: dict[int, ObservedStepV1] | None,
+    step_names: dict[int, str] | None,
+) -> tuple[int | None, str | None, bool]:
+    """Validate provider step numbers against observed GitHub steps and their 1s-precision bounds."""
+    if step_num is None or step_num < 1:
+        return None, None, False
+    if observed_steps is not None:
+        step = observed_steps.get(step_num)
+        if step is None or step.conclusion == "skipped":
+            return None, None, True
+        # A boundary sample can span two steps. Keep it for job CPU only
+        # unless it fits the claimed step within GitHub's timestamp precision.
+        if step.started_at is None or step.completed_at is None:
+            return None, None, True
+        if start_s < step.started_at.timestamp() - 1 or end_s > step.completed_at.timestamp() + 1:
+            return None, None, True
+        return step_num, step.name, False
+    return step_num, (step_names or {}).get(step_num), False
+
+
+def _stage_raw_samples(
+    raw_samples: list[Any],
+    *,
+    observed_steps: dict[int, ObservedStepV1] | None,
+    step_names: dict[int, str] | None,
+    w_start: float | None,
+    w_end: float | None,
+) -> _StagedSamples:
+    """Convert raw Jog sample dicts to finite Unix-second values and verify step alignment."""
+    has_window = w_start is not None and w_end is not None
+    cpu_samples: list[ResourceSample] = []
+    non_cpu_mem_peak: int | None = None
+    non_cpu_stalls: list[float | None] = []
+    non_cpu_clipped = False
+    malformed = False
+    step_misaligned = False
+
+    for item in raw_samples:
+        if not isinstance(item, dict):
+            malformed = True
+            continue
+        start_ms = _nonneg_float(item.get("startMs"))
+        end_ms = _nonneg_float(item.get("endMs"))
+        if start_ms is None or end_ms is None or end_ms <= start_ms:
+            malformed = True
+            continue
+        start_s, end_s = start_ms / 1000.0, end_ms / 1000.0
+        cpu_mc = _nonneg_float(item.get("cpuMillicpus"))
+        mem_bytes = _nonneg_int(item.get("memoryExcludingCacheBytes"))
+        stall_usec = _nonneg_int(item.get("ioStallUsec"))
+
+        if cpu_mc is not None:
+            raw_step = _nonneg_int(item.get("stepNumber"))
+            aligned_num, aligned_name, misaligned = _align_step_number(
+                raw_step, start_s, end_s, observed_steps=observed_steps, step_names=step_names
+            )
+            step_misaligned = step_misaligned or misaligned
+            cpu_samples.append(
+                ResourceSample(
+                    start_seconds=start_s,
+                    end_seconds=end_s,
+                    avg_cores=cpu_mc / 1000.0,
+                    step_number=aligned_num,
+                    step_name=aligned_name,
+                    memory_bytes=mem_bytes,
+                    io_stall_seconds=round(stall_usec / 1_000_000.0, 6) if stall_usec is not None else None,
+                )
+            )
+            continue
+
+        lo, hi = start_s, end_s
+        if has_window:
+            assert w_start is not None and w_end is not None
+            lo, hi = max(start_s, w_start), min(end_s, w_end)
+            if hi <= lo:
+                non_cpu_clipped = True
+                continue
+            if lo > start_s or hi < end_s:
+                non_cpu_clipped = True
+        fraction = (hi - lo) / (end_s - start_s)
+        if mem_bytes is not None:
+            non_cpu_mem_peak = max(non_cpu_mem_peak, mem_bytes) if non_cpu_mem_peak is not None else mem_bytes
+        non_cpu_stalls.append((stall_usec * fraction / 1_000_000.0) if stall_usec is not None else None)
+
+    return _StagedSamples(
+        cpu_samples=cpu_samples,
+        non_cpu_mem_peak=non_cpu_mem_peak,
+        non_cpu_stalls_sec=non_cpu_stalls,
+        non_cpu_clipped=non_cpu_clipped,
+        malformed=malformed,
+        step_misaligned=step_misaligned,
+    )
+
+
+def _parse_resource_samples(
+    raw_samples: list[Any],
+    *,
+    observed_steps: dict[int, ObservedStepV1] | None,
+    step_names: dict[int, str] | None,
+    window_start: datetime | None,
+    window_end: datetime | None,
+) -> _ParsedSamples:
+    """Normalize Jog resource intervals via the shared canonical clipper.
+
+    INVARIANT (I2/I3): Returned samples are strictly ordered, finite, non-overlapping,
+    and within [window_start, window_end] when provided; covered_seconds and
+    used_core_seconds integrate only those non-overlapping intervals.
+    """
+    w_start = window_start.timestamp() if window_start is not None and window_end is not None else None
+    w_end = window_end.timestamp() if window_start is not None and window_end is not None else None
+    if w_start is not None and w_end is not None and w_end <= w_start:
+        return _ParsedSamples(clipped=bool(raw_samples))
+
+    staged = _stage_raw_samples(
+        raw_samples,
+        observed_steps=observed_steps,
+        step_names=step_names,
+        w_start=w_start,
+        w_end=w_end,
+    )
+    clean_samples, cpu_clipped = clip_resource_samples(staged.cpu_samples, window_start=w_start, window_end=w_end)
+
+    covered_seconds = sum(s.duration_seconds for s in clean_samples)
+    used_core_seconds = sum(s.avg_cores * s.duration_seconds for s in clean_samples) if clean_samples else None
+    peak_cores = max((s.avg_cores for s in clean_samples), default=None)
+
+    mem_candidates = [s.memory_bytes for s in clean_samples if s.memory_bytes is not None]
+    if staged.non_cpu_mem_peak is not None:
+        mem_candidates.append(staged.non_cpu_mem_peak)
+    mem_peak = max(mem_candidates) if mem_candidates else None
+
+    all_stalls = [s.io_stall_seconds for s in clean_samples] + staged.non_cpu_stalls_sec
+    in_window_count = len(clean_samples) + len(staged.non_cpu_stalls_sec)
+    total_stall = (
+        sum(v for v in all_stalls if v is not None)
+        if in_window_count > 0 and not staged.malformed and all(v is not None for v in all_stalls)
+        else None
+    )
+
+    return _ParsedSamples(
+        samples=clean_samples,
+        covered_seconds=covered_seconds,
+        used_core_seconds=used_core_seconds,
+        peak_cores=peak_cores,
+        memory_anon_peak_bytes=mem_peak,
+        total_io_stall_seconds=total_stall,
+        clipped=cpu_clipped or staged.non_cpu_clipped,
+        step_misaligned=staged.step_misaligned,
+        in_window_count=in_window_count,
+    )
+
+
+def _derive_steps_from_samples(samples: list[ResourceSample]) -> dict[int, JogStepResourcesV1]:
+    """Aggregate normalized interval samples into per-step summaries without double counting."""
+    grouped: dict[int, list[ResourceSample]] = {}
+    for sample in samples:
+        if sample.step_number is not None:
+            grouped.setdefault(sample.step_number, []).append(sample)
+    result: dict[int, JogStepResourcesV1] = {}
+    for number, items in grouped.items():
+        total_dur = sum(item.duration_seconds for item in items)
+        if total_dur <= 0:
+            continue
+        avg_cores = sum(item.avg_cores * item.duration_seconds for item in items) / total_dur
+        peak_cores = max(item.avg_cores for item in items)
+        mem_values = [item.memory_bytes for item in items if item.memory_bytes is not None]
+        stall_values = [item.io_stall_seconds for item in items]
+        total_stall = round(sum(v for v in stall_values if v is not None), 3) if all(v is not None for v in stall_values) else None
+        step_name = next((item.step_name for item in items if item.step_name), None)
+        result[number] = JogStepResourcesV1(
+            step_number=number,
+            step_name=step_name,
+            measured_seconds=round(total_dur, 2),
+            avg_cores=round(avg_cores, 3),
+            peak_cores=round(peak_cores, 3),
+            memory_peak_bytes=max(mem_values) if mem_values else None,
+            io_stall_seconds=total_stall,
+        )
+    return result
+
+
+def _parse_resource_steps(
+    raw_steps: Any,
+    parsed_samples: _ParsedSamples,
+    *,
+    observed_steps: dict[int, ObservedStepV1] | None,
+    step_names: dict[int, str] | None,
+) -> list[JogStepResourcesV1]:
+    """Merge Jog's step aggregates with per-step peaks derived from normalized samples."""
+    derived = _derive_steps_from_samples(parsed_samples.samples)
+    if parsed_samples.clipped or parsed_samples.step_misaligned:
+        # Samples were window-clipped, de-overlapped, or had misaligned step numbers;
+        # derive step totals exclusively from validated samples.
+        return [derived[num] for num in sorted(derived)]
+
+    by_number: dict[int, JogStepResourcesV1] = {}
+    if isinstance(raw_steps, list):
+        for entry in raw_steps:
+            if not isinstance(entry, dict):
+                continue
+            number = _nonneg_int(entry.get("number"))
+            measured_ms = _nonneg_float(entry.get("measuredMs"))
+            cpu_mc = _nonneg_float(entry.get("cpuMillicpus"))
+            if number is None or number < 1 or measured_ms is None or cpu_mc is None or number in by_number:
+                continue
+            if observed_steps is not None:
+                observed = observed_steps.get(number)
+                if observed is None or observed.conclusion == "skipped":
+                    continue
+                resolved_name: str | None = observed.name
+            else:
+                resolved_name = (step_names or {}).get(number)
+            step_stall = _nonneg_int(entry.get("ioStallUsec"))
+            from_samples = derived.get(number)
+            by_number[number] = JogStepResourcesV1(
+                step_number=number,
+                step_name=resolved_name,
+                measured_seconds=round(measured_ms / 1000.0, 2),
+                avg_cores=round(cpu_mc / 1000.0, 3),
+                peak_cores=from_samples.peak_cores if from_samples is not None else None,
+                memory_peak_bytes=_nonneg_int(entry.get("memoryExcludingCacheBytes")),
+                io_stall_seconds=round(step_stall / 1_000_000.0, 3) if step_stall is not None else None,
+            )
+    for number, item in derived.items():
+        by_number.setdefault(number, item)
+    return [by_number[num] for num in sorted(by_number)]
 
 
 def load_jog_token(org: str | None = None) -> str:
@@ -168,10 +450,16 @@ def parse_job_run_telemetry(
     payload: dict[str, Any],
     *,
     step_names: dict[int, str] | None = None,
+    observed_steps: Sequence[ObservedStepV1] | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    job_id: int | None = None,
+    run_attempt: int | None = None,
+    source_run_id: int | None = None,
 ) -> JogJobTelemetryV1:
     """Parse one run entry from GET /api/orgs/{org}/advice/runs?jobId=...
 
-    Keep the measured CPU interval and its integral together.
+    Keep the measured CPU interval, its integral, step alignment, and provenance together.
     """
     size = payload.get("size")
     if not isinstance(size, str):
@@ -184,72 +472,67 @@ def parse_job_run_telemetry(
     cpu_peak_mc = _nonneg_float(payload.get("cpuPeakMillicpus"))
     cpu_peak_cores = round(cpu_peak_mc / 1000.0, 3) if cpu_peak_mc is not None else None
     raw_load = payload.get("loadUsec")
-    load_buckets = [int(v) for v in raw_load if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0] if isinstance(raw_load, list) else []
+    load_buckets = [
+        int(v)
+        for v in raw_load
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and v >= 0
+    ] if isinstance(raw_load, list) else []
 
+    steps_map = {step.number: step for step in observed_steps} if observed_steps is not None else None
     resources = payload.get("resources") if isinstance(payload.get("resources"), dict) else None
-    covered_seconds = 0.0
-    used_core_seconds: float | None = None
-    peak_cores: float | None = cpu_peak_cores
-    total_io_stall_usec: int | None = None
+    parsed_samples = _ParsedSamples()
     anon_peak_bytes: int | None = None
     parsed_steps: list[JogStepResourcesV1] = []
+    has_raw_samples = False
 
     if resources is not None:
         anon_peak_bytes = _nonneg_int(resources.get("memoryAtAnonPeakBytes"))
         raw_samples = resources.get("samples")
         if isinstance(raw_samples, list):
-            complete_stalls = bool(raw_samples)
-            stall_sum = 0
-            for sample in raw_samples:
-                if not isinstance(sample, dict):
-                    complete_stalls = False
-                    continue
-                start_ms = _nonneg_float(sample.get("startMs"))
-                end_ms = _nonneg_float(sample.get("endMs"))
-                cpu_mc = _nonneg_float(sample.get("cpuMillicpus"))
-                if start_ms is not None and end_ms is not None and end_ms > start_ms and cpu_mc is not None:
-                    duration = (end_ms - start_ms) / 1000.0
-                    cores = cpu_mc / 1000.0
-                    covered_seconds += duration
-                    used_core_seconds = (used_core_seconds or 0.0) + cores * duration
-                    peak_cores = max(peak_cores, cores) if peak_cores is not None else cores
-                sample_mem = _nonneg_int(sample.get("memoryExcludingCacheBytes"))
-                if sample_mem is not None:
-                    anon_peak_bytes = max(anon_peak_bytes, sample_mem) if anon_peak_bytes is not None else sample_mem
-                stall = _nonneg_int(sample.get("ioStallUsec"))
-                if stall is None:
-                    complete_stalls = False
-                else:
-                    stall_sum += stall
-            if complete_stalls:
-                total_io_stall_usec = stall_sum
-
-        raw_steps = resources.get("steps")
-        if isinstance(raw_steps, list):
-            for entry in raw_steps:
-                if not isinstance(entry, dict):
-                    continue
-                number = _nonneg_int(entry.get("number"))
-                measured_ms = _nonneg_float(entry.get("measuredMs"))
-                cpu_mc = _nonneg_float(entry.get("cpuMillicpus"))
-                if number is None or number < 1 or measured_ms is None or cpu_mc is None:
-                    continue
-                step_stall = _nonneg_int(entry.get("ioStallUsec"))
-                parsed_steps.append(
-                    JogStepResourcesV1(
-                        step_number=number,
-                        step_name=(step_names or {}).get(number),
-                        measured_seconds=round(measured_ms / 1000.0, 2),
-                        avg_cores=round(cpu_mc / 1000.0, 3),
-                        memory_peak_bytes=_nonneg_int(entry.get("memoryExcludingCacheBytes")),
-                        io_stall_seconds=round(step_stall / 1_000_000.0, 3) if step_stall is not None else None,
-                    )
+            has_raw_samples = bool(raw_samples)
+            parsed_samples = _parse_resource_samples(
+                raw_samples,
+                observed_steps=steps_map,
+                step_names=step_names,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            if parsed_samples.memory_anon_peak_bytes is not None:
+                anon_peak_bytes = (
+                    max(anon_peak_bytes, parsed_samples.memory_anon_peak_bytes)
+                    if anon_peak_bytes is not None
+                    else parsed_samples.memory_anon_peak_bytes
                 )
+        parsed_steps = _parse_resource_steps(
+            resources.get("steps"),
+            parsed_samples,
+            observed_steps=steps_map,
+            step_names=step_names,
+        )
 
-    telemetry = JogJobTelemetryV1(
+    # If the provider supplied interval samples and NONE overlapped the job's window,
+    # withhold peak_cores as well so out-of-window telemetry cannot pollute allocation peaks.
+    all_samples_out_of_window = (
+        has_raw_samples
+        and window_start is not None
+        and window_end is not None
+        and parsed_samples.in_window_count == 0
+    )
+    peak_candidates = (
+        []
+        if all_samples_out_of_window
+        else [v for v in (cpu_peak_cores, parsed_samples.peak_cores) if v is not None]
+    )
+    peak_cores = max(peak_candidates) if peak_candidates else None
+
+    return JogJobTelemetryV1(
+        provider="jog",
+        job_id=job_id,
+        run_attempt=run_attempt,
+        source_run_id=source_run_id,
         size=size,
-        covered_seconds=covered_seconds,
-        used_core_seconds=used_core_seconds,
+        covered_seconds=parsed_samples.covered_seconds,
+        used_core_seconds=parsed_samples.used_core_seconds,
         peak_cores=peak_cores,
         billed_seconds=round(billed_seconds, 1),
         billed_cost_usd=billed_cost,
@@ -263,12 +546,16 @@ def parse_job_run_telemetry(
         disk_peak_bytes=_nonneg_int(payload.get("diskPeakBytes")),
         io_read_bytes=_nonneg_int(payload.get("ioReadBytes")),
         io_write_bytes=_nonneg_int(payload.get("ioWriteBytes")),
-        io_stall_seconds=round(total_io_stall_usec / 1_000_000.0, 3) if total_io_stall_usec is not None else None,
+        io_stall_seconds=(
+            round(parsed_samples.total_io_stall_seconds, 3)
+            if parsed_samples.total_io_stall_seconds is not None
+            else None
+        ),
         network_rx_bytes=_nonneg_int(payload.get("networkRxBytes")),
         network_tx_bytes=_nonneg_int(payload.get("networkTxBytes")),
+        samples=parsed_samples.samples,
         steps=parsed_steps,
     )
-    return telemetry
 
 
 def parse_advice_jobs(payload: dict[str, Any]) -> list[JogJobAdviceV1]:
@@ -392,8 +679,50 @@ class JogApiClient:
         runs = data.get("runs")
         if not isinstance(runs, list) or not runs:
             return None
-        matches = [row for row in runs if isinstance(row, dict) and row.get("jobId") == job_id]
+        matches = [
+            row
+            for row in runs
+            if isinstance(row, dict) and type(row.get("jobId")) is int and row["jobId"] == job_id
+        ]
         return matches[0] if len(matches) == 1 else None
+
+    def list_job_runs(
+        self,
+        org: str,
+        repo: str,
+        *,
+        until: str | None = None,
+    ) -> tuple[list[dict[str, Any]], bool] | None:
+        """Fetch one page (up to 1,000 runs, newest first) for a repository.
+
+        Returns ``(runs, has_more)`` on 200, or ``None`` on 404 (unknown/inaccessible repo).
+        List rows carry billing and peak summaries with ``resources: null``.
+        """
+        params = {"repo": repo}
+        if until:
+            params["until"] = until
+        try:
+            data = self._get(
+                f"orgs/{org}/advice/runs",
+                route_version=JOG_RUNS_ROUTE_VERSION,
+                params=params,
+            )
+        except httpx.HTTPStatusError as exc:
+            if until and exc.response.status_code == 400:
+                # Guard against minor clock skew making a computed `until` appear in the future.
+                data = self._get(
+                    f"orgs/{org}/advice/runs",
+                    route_version=JOG_RUNS_ROUTE_VERSION,
+                    params={"repo": repo},
+                )
+            else:
+                raise
+        if not data:
+            return None
+        runs = data.get("runs")
+        if not isinstance(runs, list):
+            return [], False
+        return [row for row in runs if isinstance(row, dict)], bool(data.get("next"))
 
     def get_advice(self, org: str, repo: str, *, goal: str | None = None) -> list[JogJobAdviceV1]:
         params = {"repo": repo}
@@ -582,7 +911,139 @@ def render_jog_prometheus(rows_by_id: dict[int, JogJobTelemetryV1]) -> list[str]
     return lines
 
 
+def _matches_job_identity(row: dict[str, Any], job: ObservedJobV1, repository: str) -> bool:
+    """INVARIANT (I4): Jog records bind to exact GitHub job_id, repo, job name, and plausible charge time."""
+    if type(row.get("jobId")) is not int or row["jobId"] != job.job_id:
+        return False
+    if len(job.runner_labels) != 1 or job.runner_labels[0] not in JOG_RATES:
+        return False
+    job_meta = row.get("job")
+    if isinstance(job_meta, dict):
+        repo_name = job_meta.get("repo")
+        if isinstance(repo_name, str) and repo_name and repo_name.casefold() != repository.casefold():
+            return False
+        display_name = job_meta.get("name")
+        if isinstance(display_name, str) and display_name and display_name != job.name:
+            return False
+    raw_at = row.get("at")
+    if isinstance(raw_at, str) and raw_at and job.started_at is not None:
+        charged_at = parse_iso_utc(raw_at, assume_utc=True)
+        if charged_at is None or charged_at < job.started_at - timedelta(seconds=JOG_LIST_WINDOW_BUFFER_SECONDS):
+            return False
+    return True
+
+
+def _parse_verified_job(row: dict[str, Any], job: ObservedJobV1, repository: str) -> JogJobTelemetryV1 | None:
+    """Validate identity, size equivalence, units, step alignment, and window bounds for one Jog run record."""
+    if not _matches_job_identity(row, job, repository):
+        return None
+    sample = parse_job_run_telemetry(
+        row,
+        observed_steps=job.steps,
+        window_start=job.started_at,
+        window_end=job.completed_at,
+        job_id=job.job_id,
+        run_attempt=job.run_attempt,
+        source_run_id=job.source_run_id,
+    )
+    if JOG_RATES[sample.size] != JOG_RATES[job.runner_labels[0]]:
+        return None
+    return sample
+
+
+def _index_list_rows(rows: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], set[int], datetime | None]:
+    """Index list rows by unique integer jobId, marking duplicates ambiguous and tracking the oldest timestamp."""
+    indexed: dict[int, dict[str, Any]] = {}
+    ambiguous: set[int] = set()
+    oldest_at: datetime | None = None
+    for row in rows:
+        charged_at = parse_iso_utc(row.get("at"), assume_utc=True)
+        if charged_at is not None and (oldest_at is None or charged_at < oldest_at):
+            oldest_at = charged_at
+        jid = row.get("jobId")
+        if type(jid) is not int:
+            continue
+        if jid in ambiguous:
+            continue
+        if jid in indexed:
+            del indexed[jid]
+            ambiguous.add(jid)
+        else:
+            indexed[jid] = row
+    return indexed, ambiguous, oldest_at
+
+
+def _historical_list_until(jobs: list[ObservedJobV1], now: datetime) -> str | None:
+    """Anchor historical replays near the run's end while leaving recent runs unanchored (avoiding future-clock 400s)."""
+    completed = [job.completed_at for job in jobs if job.completed_at is not None]
+    if not completed:
+        return None
+    latest = max(completed).astimezone(timezone.utc)
+    if (now - latest).total_seconds() < JOG_HISTORICAL_LIST_AGE_SECONDS:
+        return None
+    target = min(
+        latest + timedelta(seconds=JOG_LIST_WINDOW_BUFFER_SECONDS),
+        now - timedelta(seconds=JOG_LIST_WINDOW_BUFFER_SECONDS),
+    )
+    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class _CollectionBudget:
+    """INVARIANT (I6): Shared wall-clock deadline and circuit breaker preventing per-job API storms."""
+
+    def __init__(self, deadline_seconds: float = JOG_COLLECT_DEADLINE_SECONDS) -> None:
+        self._deadline = time.monotonic() + deadline_seconds
+        self._abort = threading.Event()
+        self._lock = threading.Lock()
+        self._consecutive_errors = 0
+
+    def exhausted(self) -> bool:
+        return self._abort.is_set() or time.monotonic() >= self._deadline
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_errors = 0
+
+    def record_http_error(self, exc: httpx.HTTPError, *, immediate: bool = False) -> None:
+        if immediate:
+            self._abort.set()
+            return
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in JOG_FATAL_STATUS_CODES:
+            self._abort.set()
+            return
+        with self._lock:
+            self._consecutive_errors += 1
+            if self._consecutive_errors >= JOG_MAX_CONSECUTIVE_ERRORS:
+                self._abort.set()
+
+
+def _eligible_unique_jobs(jobs: Sequence[ObservedJobV1]) -> list[ObservedJobV1]:
+    """Keep unique job IDs whose single runner label belongs to the Jog catalog."""
+    unique: list[ObservedJobV1] = []
+    seen_ids: set[int] = set()
+    for job in jobs:
+        if job.job_id in seen_ids:
+            continue
+        if len(job.runner_labels) != 1 or job.runner_labels[0] not in JOG_RATES:
+            continue
+        seen_ids.add(job.job_id)
+        unique.append(job)
+    return unique
+
+
+def _prioritize_detail_candidates(candidates: list[ObservedJobV1]) -> list[ObservedJobV1]:
+    """Order detail fetches by descending reserved core-seconds and cap at JOG_MAX_DETAIL_REQUESTS."""
+    return sorted(
+        candidates,
+        key=lambda item: (
+            -((jog_cores(item.runner_labels[0]) or 0) * (item.wall_seconds or 0.0)),
+            item.job_id,
+        ),
+    )[:JOG_MAX_DETAIL_REQUESTS]
+
+
 class JogEvidence(ProviderEvidence):
+    provider = "jog"
     jobs: dict[int, JogJobTelemetryV1] = Field(default_factory=dict)
     advice: list[JogJobAdviceV1] = Field(default_factory=list)
 
@@ -592,33 +1053,83 @@ class JogEvidence(ProviderEvidence):
         token = load_jog_token(org)
         if not token:
             return None
-        # Bound optional work even for large matrices or an unavailable provider.
-        deadline = time.monotonic() + 12
-        with JogApiClient(token, timeout=3, max_retries=0) as client:
-            def measure(job: ObservedJobV1) -> JogJobTelemetryV1 | None:
-                if time.monotonic() >= deadline:
-                    return None
-                try:
-                    row = client.get_job_run(org, job.job_id)
-                    if not row:
-                        return None
-                    sample = parse_job_run_telemetry(row, step_names={s.number: s.name for s in job.steps})
-                    if JOG_RATES[sample.size] == JOG_RATES[job.runner_labels[0]]:
-                        return sample
-                except (httpx.HTTPError, ValueError, TypeError, ArithmeticError):
-                    pass
+        unique_jobs = _eligible_unique_jobs(jobs)
+        if not unique_jobs:
+            return None
+
+        budget = _CollectionBudget(JOG_COLLECT_DEADLINE_SECONDS)
+        samples: dict[int, JogJobTelemetryV1] = {}
+        detail_candidates: list[ObservedJobV1] = []
+
+        with JogApiClient(token, timeout=JOG_REQUEST_TIMEOUT_SECONDS, max_retries=0) as client:
+            # Stage 1: one bounded repo list call gets billing + peaks for up to 1,000 runs
+            # and avoids per-job 404/auth storms before issuing per-job sample lookups.
+            until = _historical_list_until(unique_jobs, datetime.now(timezone.utc))
+            try:
+                listed = client.list_job_runs(org, repository, until=until)
+            except httpx.HTTPError as exc:
+                budget.record_http_error(exc, immediate=True)
+                return None
+            if listed is None:
                 return None
 
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                samples = {job.job_id: row for job, row in zip(jobs, pool.map(measure, jobs), strict=True)
-                           if row is not None}
-            advice = []
-            if workflow and time.monotonic() < deadline:
-                names = {job.name for job in jobs if not job.parent_run_attempt}
+            rows, has_more = listed
+            indexed, ambiguous_ids, oldest_at = _index_list_rows(rows)
+            for job in unique_jobs:
+                if job.job_id in ambiguous_ids:
+                    continue
+                if row := indexed.get(job.job_id):
+                    try:
+                        parsed = _parse_verified_job(row, job, repository)
+                    except (ValueError, TypeError, ArithmeticError):
+                        parsed = None
+                    if parsed is not None:
+                        samples[job.job_id] = parsed
+                        if row.get("resources") is None:
+                            detail_candidates.append(job)
+                elif has_more and (
+                    oldest_at is None
+                    or job.started_at is None
+                    or oldest_at > job.started_at - timedelta(seconds=JOG_LIST_WINDOW_BUFFER_SECONDS)
+                ):
+                    detail_candidates.append(job)
+
+            # Stage 2: prioritized, strictly capped per-job detail fetches for native resources.samples.
+            if detail_candidates and not budget.exhausted():
+                capped = _prioritize_detail_candidates(detail_candidates)
+
+                def measure_detail(job: ObservedJobV1) -> tuple[int, JogJobTelemetryV1] | None:
+                    if budget.exhausted():
+                        return None
+                    try:
+                        row = client.get_job_run(org, job.job_id)
+                        budget.record_success()
+                        if not row:
+                            return None
+                        parsed = _parse_verified_job(row, job, repository)
+                        return (job.job_id, parsed) if parsed is not None else None
+                    except httpx.HTTPError as exc:
+                        budget.record_http_error(exc)
+                    except (ValueError, TypeError, ArithmeticError):
+                        pass
+                    return None
+
+                with ThreadPoolExecutor(max_workers=JOG_MAX_WORKERS) as pool:
+                    for item in pool.map(measure_detail, capped):
+                        if item is not None:
+                            samples[item[0]] = item[1]
+
+            advice: list[JogJobAdviceV1] = []
+            if workflow and not budget.exhausted():
+                names = {job.name for job in unique_jobs if not job.parent_run_attempt}
                 try:
-                    advice = [item for item in client.get_advice(org, repository)
-                              if item.job_name in names and item.workflow_file
-                              and Path(item.workflow_file).name == Path(workflow).name]
+                    advice = [
+                        item
+                        for item in client.get_advice(org, repository)
+                        if item.job_name in names
+                        and item.workflow_file
+                        and Path(item.workflow_file).name == Path(workflow).name
+                    ]
                 except (httpx.HTTPError, ValueError, TypeError, ArithmeticError):
                     pass
             return cls(jobs=samples, advice=advice) if samples or advice else None
@@ -628,3 +1139,6 @@ class JogEvidence(ProviderEvidence):
 
     def metrics(self) -> list[str]:
         return render_jog_prometheus(self.jobs)
+
+    def memory_kills(self) -> dict[int, int]:
+        return {job_id: row.memory_kills for job_id, row in self.jobs.items() if row.memory_kills > 0}

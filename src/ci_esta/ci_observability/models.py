@@ -20,18 +20,38 @@ from pydantic import (
     model_validator,
 )
 
-from ci_esta.ci_observability.bottlenecks import CpuScope, CpuSource
 from ci_esta.ci_observability.critical_path import CriticalPathResult
 from ci_esta.ci_observability.impact import ImpactResult
 from ci_esta.ci_observability.work_selection import WorkSelectionV1
 from ci_esta.measurements import ExecutionMeasurement
-from ci_esta.timing import TimingStatus, elapsed_seconds
+from ci_esta.timing import elapsed_seconds
 
 
 class CollectionStatus(StrEnum):
     COMPLETE = "complete"
     PARTIAL = "partial"
     UNAVAILABLE = "unavailable"
+
+
+class TimingStatus(StrEnum):
+    COMPLETE = "complete"
+    ACCRUED = "accrued"
+    NOT_TIMED = "not_timed"
+
+
+class CpuScope(StrEnum):
+    JOB = "job"
+    STEP = "step"
+    UNKNOWN = "unknown"
+
+
+class CpuSource(StrEnum):
+    PROVIDER_TELEMETRY = "provider_telemetry"
+    JOB_COUNTER = "job_counter"
+    RESOURCE_LOG = "resource_log"
+    PROMETHEUS = "prometheus"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
 
 
 class GateKind(StrEnum):

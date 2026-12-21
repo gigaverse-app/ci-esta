@@ -6,9 +6,74 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
+# Source actions run without an installed package. timing uses only the standard library.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from ci_esta.timing import parse_iso_utc
+
 VALID_CACHE_SOURCES = {"host", "peer", "r2", "lookup", "none"}
+VALID_ACTIVITIES = {"pytest", "dependency_setup", "cache_operation", "shard_processes"}
+OPERATION_MARKER_PREFIX = "[ci-esta-op] "
+
+
+def _format_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _operation_metadata() -> dict[str, object]:
+    extra: dict[str, object] = {}
+    runner_name = os.environ.get("RUNNER_NAME", "").strip()
+    if runner_name:
+        extra["runner_name"] = runner_name[:256]
+    activity = os.environ.get("MEASUREMENT_ACTIVITY", "").strip()
+    if activity in VALID_ACTIVITIES:
+        extra["activity"] = activity
+    producer = os.environ.get("MEASUREMENT_PRODUCER", "").strip()
+    if producer:
+        extra["producer"] = producer[:100]
+    started = parse_iso_utc(os.environ.get("MEASUREMENT_STARTED_AT", ""))
+    completed = parse_iso_utc(os.environ.get("MEASUREMENT_COMPLETED_AT", ""))
+    if started is not None:
+        if completed is None:
+            completed = datetime.now(timezone.utc)
+        if completed >= started:
+            extra["started_at"] = _format_utc(started)
+            extra["completed_at"] = _format_utc(completed)
+    return extra
+
+
+def _emit_operation_marker(kind: str, data: dict[str, object]) -> None:
+    started_raw = data.get("started_at")
+    completed_raw = data.get("completed_at")
+    if not isinstance(started_raw, str) or not isinstance(completed_raw, str):
+        return
+    activity = data.get("activity") or ("dependency_setup" if kind == "cache" else None)
+    if not isinstance(activity, str) or activity not in VALID_ACTIVITIES:
+        return
+    started = parse_iso_utc(started_raw)
+    completed = parse_iso_utc(completed_raw)
+    if started is None or completed is None or completed < started:
+        return
+    marker: dict[str, object] = {
+        "schema_version": "ci-esta/op/v1",
+        "run_id": data["run_id"],
+        "run_attempt": data["run_attempt"],
+        "head_sha": data["head_sha"],
+        "activity": activity,
+        "producer": data.get("producer") or f"record-{kind}",
+        "job": data["job"],
+        "scope": data["scope"],
+        "started_at": started_raw,
+        "completed_at": completed_raw,
+        "duration_seconds": round((completed - started).total_seconds(), 6),
+    }
+    if "runner_name" in data:
+        marker["runner_name"] = data["runner_name"]
+    if isinstance(data.get("outcome"), str):
+        marker["outcome"] = data["outcome"]
+    print(f"{OPERATION_MARKER_PREFIX}{json.dumps(marker, separators=(',', ':'))}", flush=True)
 
 
 def _cache_metadata() -> dict[str, object]:
@@ -34,6 +99,7 @@ def record(kind: str) -> None:
         "run_id": int(os.environ["GITHUB_RUN_ID"]), "run_attempt": attempt,
         "head_sha": event.get("pull_request", {}).get("head", {}).get("sha", os.environ["GITHUB_SHA"]),
         "job": os.environ.get("MEASUREMENT_JOB") or os.environ["GITHUB_JOB"], "scope": scope,
+        **_operation_metadata(),
     }
     if kind == "cache":
         outcome = "miss"
@@ -77,6 +143,7 @@ def record(kind: str) -> None:
     path.write_text(json.dumps(data) + "\n")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         output.write(f"measurement-path={path}\nmeasurement-name={name}\n")
+    _emit_operation_marker(kind, data)
 
 
 if __name__ == "__main__":

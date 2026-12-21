@@ -23,6 +23,46 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "runner_name": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Runner Name"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Completed At"
+        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -34,6 +74,31 @@
           "minLength": 1,
           "title": "Scope",
           "type": "string"
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkloadActivity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "producer": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Producer"
         },
         "cache_source": {
           "anyOf": [
@@ -133,6 +198,46 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "runner_name": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Runner Name"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Completed At"
+        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -144,6 +249,31 @@
           "minLength": 1,
           "title": "Scope",
           "type": "string"
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkloadActivity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "producer": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Producer"
         },
         "cache_source": {
           "anyOf": [
@@ -453,6 +583,46 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "runner_name": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Runner Name"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Completed At"
+        },
         "job": {
           "maxLength": 200,
           "minLength": 1,
@@ -464,6 +634,31 @@
           "minLength": 1,
           "title": "Scope",
           "type": "string"
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkloadActivity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "producer": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Producer"
         },
         "schema_version": {
           "const": "ci-esta/image/v1",
@@ -1832,6 +2027,19 @@
         "exit_code": {
           "title": "Exit Code",
           "type": "integer"
+        },
+        "pytest_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pytest Seconds"
         }
       },
       "required": [
@@ -1861,6 +2069,46 @@
           "title": "Head Sha",
           "type": "string"
         },
+        "runner_name": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Runner Name"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Completed At"
+        },
         "schema_version": {
           "const": "ci-esta/shards/v1",
           "default": "ci-esta/shards/v1",
@@ -1872,6 +2120,31 @@
           "minLength": 1,
           "title": "Pool",
           "type": "string"
+        },
+        "job": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Job"
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkloadActivity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "configured_shards": {
           "minimum": 1,
@@ -2262,6 +2535,17 @@
       ],
       "title": "WorkSelectionV1",
       "type": "object"
+    },
+    "WorkloadActivity": {
+      "description": "Explicitly observed runner activity, distinct from workflow/job phase.",
+      "enum": [
+        "pytest",
+        "dependency_setup",
+        "cache_operation",
+        "shard_processes"
+      ],
+      "title": "WorkloadActivity",
+      "type": "string"
     }
   },
   "additionalProperties": false,

@@ -47,6 +47,8 @@ runs:
         MEASUREMENT_SCRIPT: ${{ github.action_path }}/../../scripts/ci/record_measurement.py
         MEASUREMENT_JOB: ${{ inputs.job-name }}
         MEASUREMENT_SCOPE: ${{ inputs.name }}
+        MEASUREMENT_ACTIVITY: cache_operation
+        MEASUREMENT_PRODUCER: report-cache
         CACHE_KIND: ${{ inputs.kind }}
         CACHE_RESTORE_OUTCOME: ${{ inputs.restore-outcome }}
         CACHE_HIT: ${{ inputs.cache-hit }}

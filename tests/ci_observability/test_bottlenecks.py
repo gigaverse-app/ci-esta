@@ -1122,6 +1122,7 @@ def test_allocation_collect_rejects_mismatched_provider_identity(bad_identity: d
     assert allocated.cpu_allocation is not None
     assert allocated.cpu_allocation.covered_seconds == 0
     assert allocated.cpu_allocation.used_core_seconds is None
+    assert allocated.cpu_allocation.peak_sampled_cores is None
     assert allocated.cpu_allocation.steps == []
 
 
@@ -1145,3 +1146,28 @@ def test_hydrate_observed_nodes_returns_unchanged_on_malformed_dangling_prerequi
         ],
     )
     assert hydrate_observed_nodes(malformed, {"orphan": 0.0}) == malformed.nodes
+
+
+def test_scoped_operations_follow_the_runner_and_commit_even_after_renaming() -> None:
+    from ci_esta.measurements import WorkloadActivity
+
+    job = _job(9, "Matrix A", 0, 60, steps=[_step(1, "Container", 0, 60)])
+    report = build_report(
+        repository="example/project", pull_request_number=None, run=_run(),
+        latest_jobs=[job], billing_jobs=[job], commit_statuses=[], gate_selectors=[], observed_at=_at(61),
+    )
+    pool = ShardPoolMeasurement(
+        run_id=500, run_attempt=1, head_sha=HEAD_SHA, pool="test:1-2", job="test", runner_name=job.runner_name,
+        started_at=_at(0), completed_at=_at(60), activity=WorkloadActivity.PYTEST, configured_shards=2,
+        shards=[ShardInterval(index=i, start_seconds=0, end_seconds=60, exit_code=0, pytest_seconds=48) for i in (1, 2)],
+    )
+    for changes in ({}, {"runner_name": "another", "pool": job.name}, {"head_sha": "f" * 40, "pool": job.name}):
+        result = analyze_report(report.model_copy(update={"measurements": [pool.model_copy(update=changes)]}))
+        step = result.jobs[0].steps[0]
+        if changes:
+            assert result.shard_pools[0].matched_job_id is None
+            assert step.phase == StepPhase.UNKNOWN
+        else:
+            assert result.shard_pools[0].matched_job_id == 9
+            assert step.phase == StepPhase.WORK
+            assert step.classification_basis == ClassificationBasis.STRUCTURED_EVIDENCE

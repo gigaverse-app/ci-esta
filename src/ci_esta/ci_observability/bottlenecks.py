@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ci_esta.ci_observability.critical_path import PathNode, hydrate_observed_nodes
-from ci_esta.measurements import CacheOperationMeasurement, ShardPoolMeasurement
-from ci_esta.timing import TimingStatus
+from ci_esta.ci_observability.models import CpuScope, CpuSource, TimingStatus
+from ci_esta.ci_observability.workload import JobWorkload, StepWorkload, shard_pool_jobs, workload_jobs
+from ci_esta.measurements import ShardPoolMeasurement, WorkloadActivity
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.models import (
@@ -52,21 +53,6 @@ SHARD_IMBALANCE_MIN_TAIL_TO_MEDIAN = 1.5
 SHARD_IMBALANCE_MIN_WALL_SECONDS = 10.0
 COMPLETE_COVERAGE_RATIO = 0.95
 COMPLETE_COVERAGE_TOLERANCE_SECONDS = 2.0
-
-
-class CpuScope(StrEnum):
-    JOB = "job"
-    STEP = "step"
-    UNKNOWN = "unknown"
-
-
-class CpuSource(StrEnum):
-    PROVIDER_TELEMETRY = "provider_telemetry"
-    JOB_COUNTER = "job_counter"
-    RESOURCE_LOG = "resource_log"
-    PROMETHEUS = "prometheus"
-    MIXED = "mixed"
-    UNKNOWN = "unknown"
 
 
 class StepPhase(StrEnum):
@@ -441,8 +427,7 @@ def classify_step_phase(
     name: str,
     *,
     prior_step_names: frozenset[str] = frozenset(),
-    cache_restore_steps: frozenset[str] = frozenset(),
-    cache_save_steps: frozenset[str] = frozenset(),
+    measured: StepWorkload | None = None,
     overrides: Mapping[str, StepPhase] | None = None,
 ) -> tuple[StepPhase, ClassificationBasis, EvidenceConfidence]:
     """Classify one step's lifecycle phase with explicit provenance and confidence.
@@ -456,6 +441,8 @@ def classify_step_phase(
     """
     if overrides and name in overrides:
         return overrides[name], ClassificationBasis.EXPLICIT_OVERRIDE, EvidenceConfidence.AUTHORITATIVE
+    if measured is not None and (phase := _measured_phase(measured)) != StepPhase.UNKNOWN:
+        return phase, ClassificationBasis.STRUCTURED_EVIDENCE, EvidenceConfidence.AUTHORITATIVE
     stripped = name.strip()
     if stripped in {"Set up job", "Initialize containers"}:
         return StepPhase.SETUP, ClassificationBasis.EXACT_LIFECYCLE, EvidenceConfidence.AUTHORITATIVE
@@ -463,10 +450,6 @@ def classify_step_phase(
         return StepPhase.TEARDOWN, ClassificationBasis.EXACT_LIFECYCLE, EvidenceConfidence.AUTHORITATIVE
     if stripped.startswith("Post ") and stripped[5:] in prior_step_names:
         return StepPhase.TEARDOWN, ClassificationBasis.EXACT_LIFECYCLE, EvidenceConfidence.AUTHORITATIVE
-    if stripped in cache_restore_steps and stripped not in cache_save_steps:
-        return StepPhase.SETUP, ClassificationBasis.STRUCTURED_EVIDENCE, EvidenceConfidence.AUTHORITATIVE
-    if stripped in cache_save_steps and stripped not in cache_restore_steps:
-        return StepPhase.TEARDOWN, ClassificationBasis.STRUCTURED_EVIDENCE, EvidenceConfidence.AUTHORITATIVE
     if (action_phase := _known_action_phase(stripped)) is not None:
         return action_phase, ClassificationBasis.KNOWN_ACTION, EvidenceConfidence.AUTHORITATIVE
     # Planning/orchestration steps (e.g. "Plan pytest shards") stay unknown from name alone:
@@ -570,56 +553,24 @@ def _extract_provider_step_cpu(report: CiObservabilityReportV1) -> dict[int, dic
     return result
 
 
-def _cache_steps_for_job(
-    report: CiObservabilityReportV1, job: ObservedJobV1
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Extract restore/save step names from CacheOperationMeasurement when job identity is exact."""
-    same_name_jobs = [item for item in report.latest_attempt_jobs if item.name == job.name]
-    if len(same_name_jobs) != 1:
-        return frozenset(), frozenset()
-    restores: set[str] = set()
-    saves: set[str] = set()
-    for item in report.measurements:
-        if not isinstance(item, CacheOperationMeasurement):
-            continue
-        if item.job != job.name or item.run_attempt != job.run_attempt:
-            continue
-        if item.restore_step:
-            restores.add(item.restore_step.strip())
-        if item.save_step:
-            saves.add(item.save_step.strip())
-    return frozenset(restores), frozenset(saves)
-
-
-def _match_shard_pool(
-    pool: ShardPoolMeasurement, jobs: Sequence[ObservedJobV1]
-) -> tuple[ShardPoolMatchStatus, ObservedJobV1 | None]:
-    """Match a shard pool to one non-skipped job ONLY on exact, unambiguous identity.
-
-    INVARIANT: Never uses fuzzy, case-insensitive, or family-prefix guesses when job names differ.
-    """
-    candidates = [job for job in jobs if job.conclusion != "skipped"]
-    if not candidates:
-        return ShardPoolMatchStatus.UNMATCHED, None
-    exact = [job for job in candidates if job.name == pool.pool]
-    if len(exact) == 1:
-        return ShardPoolMatchStatus.MATCHED, exact[0]
-    if len(exact) > 1:
-        return ShardPoolMatchStatus.AMBIGUOUS, None
-    prefix, sep, suffix = pool.pool.partition(":")
-    if sep and prefix and suffix:
-        formatted = f"{prefix} ({suffix})"
-        by_formatted = [job for job in candidates if job.name == formatted]
-        if len(by_formatted) == 1:
-            return ShardPoolMatchStatus.MATCHED, by_formatted[0]
-        if len(by_formatted) > 1:
-            return ShardPoolMatchStatus.AMBIGUOUS, None
-        by_prefix = [job for job in candidates if job.name == prefix]
-        if len(by_prefix) == 1:
-            return ShardPoolMatchStatus.MATCHED, by_prefix[0]
-        if len(by_prefix) > 1:
-            return ShardPoolMatchStatus.AMBIGUOUS, None
-    return ShardPoolMatchStatus.UNMATCHED, None
+def _measured_phase(step: StepWorkload) -> StepPhase:
+    if step.mixed:
+        return StepPhase.MIXED
+    if step.activity == WorkloadActivity.CACHE_OPERATION:
+        restore = any(op.restore_seconds is not None for op in step.operations)
+        save = any(op.save_seconds is not None for op in step.operations)
+        if restore and save:
+            return StepPhase.MIXED
+        if restore or save:
+            return StepPhase.SETUP if restore else StepPhase.TEARDOWN
+    # A short nested operation does not establish the purpose of an entire step.
+    if not step.wall_seconds or step.covered_seconds is None or step.covered_seconds + 1 < step.wall_seconds:
+        return StepPhase.MIXED
+    if step.activity == WorkloadActivity.DEPENDENCY_SETUP:
+        return StepPhase.SETUP
+    if step.activity == WorkloadActivity.PYTEST:
+        return StepPhase.WORK
+    return StepPhase.UNKNOWN
 
 
 def _analyze_shard_pools(
@@ -631,14 +582,17 @@ def _analyze_shard_pools(
     by_job: dict[int, list[ShardPoolDiagnosticsV1]] = {}
     gaps: list[str] = []
     for pool in pools:
-        match_status, matched_job = _match_shard_pool(pool, report.latest_attempt_jobs)
+        candidates = shard_pool_jobs(pool, report)
+        matched_job = candidates[0] if len(candidates) == 1 else None
+        match_status = ShardPoolMatchStatus.MATCHED if matched_job else (
+            ShardPoolMatchStatus.AMBIGUOUS if candidates else ShardPoolMatchStatus.UNMATCHED
+        )
         if match_status != ShardPoolMatchStatus.MATCHED:
             gaps.append(f"shard_pool_job_{match_status.value}:{pool.pool}")
         durations = [shard.seconds for shard in pool.shards]
         med = median(durations) if durations else 0.0
         tail_ratio = round(max(durations) / med, 3) if durations and med > 0 else None
-        indices = sorted(shard.index for shard in pool.shards)
-        complete = indices == list(range(1, pool.configured_shards + 1))
+        complete = len(pool.shards) == pool.configured_shards
         if not complete:
             gaps.append(f"shard_pool_incomplete:{pool.pool}")
         slots_per_core: float | None = None
@@ -675,8 +629,7 @@ def _build_step_diagnostics(
     job: ObservedJobV1,
     step_cpu_map: Mapping[int, StepCpuAllocation],
     allocated_cores: float | None,
-    cache_restore_steps: frozenset[str],
-    cache_save_steps: frozenset[str],
+    workload: JobWorkload | None,
     step_phase_overrides: Mapping[str, StepPhase] | None,
 ) -> tuple[list[StepDiagnosticsV1], dict[int, tuple[float, float]], list[tuple[float, float]]]:
     job_start = job.started_at.timestamp() if job.started_at is not None else None
@@ -688,13 +641,13 @@ def _build_step_diagnostics(
     step_diags: list[StepDiagnosticsV1] = []
     step_intervals: dict[int, tuple[float, float]] = {}
     clamped: list[tuple[float, float]] = []
+    measured = {step.step_number: step for step in workload.steps} if workload is not None else {}
     seen_names: set[str] = set()
     for step in sorted(job.steps, key=lambda item: item.number):
         phase, basis, confidence = classify_step_phase(
             step.name,
             prior_step_names=frozenset(seen_names),
-            cache_restore_steps=cache_restore_steps,
-            cache_save_steps=cache_save_steps,
+            measured=measured.get(step.number),
             overrides=step_phase_overrides,
         )
         seen_names.add(step.name.strip())
@@ -957,7 +910,7 @@ def _build_job_cpu_diagnostics(
 
 
 def _analyze_job(
-    report: CiObservabilityReportV1,
+    workload: JobWorkload | None,
     job: ObservedJobV1,
     allocation: RunnerCpuAllocation | None,
     step_cpu_map: Mapping[int, StepCpuAllocation],
@@ -991,9 +944,8 @@ def _analyze_job(
         missing.append("handoff_vs_queue_split_unavailable")
 
     allocated_cores = allocation.cores if allocation is not None else None
-    restores, saves = _cache_steps_for_job(report, job)
     step_diags, step_intervals, clamped = _build_step_diagnostics(
-        job, step_cpu_map, allocated_cores, restores, saves, step_phase_overrides
+        job, step_cpu_map, allocated_cores, workload, step_phase_overrides
     )
     gaps = _compute_step_gaps(job, step_diags, step_intervals, clamped, missing)
     phases = _build_phase_diagnostics(job, step_diags, step_intervals, allocated_cores)
@@ -1559,7 +1511,7 @@ def analyze_report(
     allocations_by_key = {
         (job.job_id, job.run_attempt): job.cpu_allocation
         for job in report.billing_jobs
-        if job.cpu_allocation is not None and job.source_run_id is None
+        if job.cpu_allocation is not None
     }
     provider_steps = _extract_provider_step_cpu(report)
     cp_status, cp_reason, cp_by_name, observed_path, execution_path = _build_critical_path_map(report)
@@ -1577,9 +1529,10 @@ def analyze_report(
         and job.end_offset_seconds is not None
         and job.end_offset_seconds > job.start_offset_seconds
     }
+    workloads = workload_jobs(report)
     job_diags = [
         _analyze_job(
-            report=report,
+            workload=workloads.get(job.job_id),
             job=job,
             allocation=(alloc := job.cpu_allocation or allocations_by_key.get((job.job_id, job.run_attempt))),
             step_cpu_map=_resolve_step_cpu_map(job, alloc, provider_steps),

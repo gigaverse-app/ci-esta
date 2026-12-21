@@ -105,9 +105,11 @@ critical-path diagnostics are always collapsed, including reports with no tests.
   2 proven lanes reused · about 1m 33s runner time avoided (estimated)
   Environment cache hits and verified image reuse, when measured
 --------------------------------------------------------------------
-> Sharding & runner efficiency
-  Measured shards / pools · visible CPUs per pool
-  Observed pool wall time · slot occupancy
+> Shard balance · 🟢 Even finish
+  3 shards on 8 CPUs · 31s elapsed · 2.3s between first and last finish
+--------------------------------------------------------------------
+> Runner sizing · 🟡 Pytest · up to 24% lower cost
+  Tests averaged 3.2 of 8 CPUs · setup peaked at 7.9
 --------------------------------------------------------------------
 > CI time and cost
   merge-ready in 2m 9s · 17 rounded runner-min
@@ -312,6 +314,45 @@ shards are missing. Per-pool wall, visible logical CPUs, idle slot-time, tail/me
 exit codes and all intervals remain available. Quota, throttling and duration
 prediction error stay unknown without separate measurements. JUnit aggregate
 durations remain visible but cannot substitute for process intervals.
+
+#### Workload activity evidence
+
+The existing artifacts can carry a runner name, UTC start and end timestamps,
+activity and producer. Upgrade the reporter before independently pinned producers.
+New readers accept older v1 artifacts. Older strict readers can reject additional fields.
+
+- `setup-cached-uv` and `setup-cached-bun` record dependency setup.
+  `report-cache` records a cache operation without inventing a time window for earlier steps.
+- `ci-esta-pytest run-local` identifies pytest only when every shard records a
+  session through `ci_esta.testing.pytest_provenance`. The per-shard
+  `pytest_seconds` value excludes wrapper overhead. Mixed, uninstrumented and
+  collection-only pools retain the generic `shard_processes` label.
+- Standalone pytest sessions and timed producers emit `[ci-esta-op]` on GitHub
+  Actions. The reporter reuses logs it already reads for CPU measurements.
+  It retains structured markers only and drops the set if a log exceeds 64 markers.
+  No extra API requests or artifact uploads are needed.
+
+`ci_esta.ci_observability.workload.interpret_workloads(report, job_logs=...)`
+matches observations by run, attempt, commit and runner or log job ID.
+Timestamps must fit a unique GitHub step to identify the operation there.
+Explicit cache step names can also bind uniquely. Ambiguous evidence stays
+with the job or run. The runner table preserves the step name and can add
+a proven activity, for example `Compile (includes pytest)`. CPU measurements
+cover the step. A mixed step keeps its original label.
+
+### Diagnose a saved run
+
+Run `ci-esta diagnose report.json --output diagnostics.json` to inspect a saved
+report offline. The result separates time waiting on prerequisites, dispatch,
+runner queue, execution and overlapping work. Missing timestamps stay unknown.
+An observed path can include idle time, so a faster step may have no effect on
+the gate if another prerequisite finishes later.
+
+Each measured phase records its evidence source. A job-wide CPU counter cannot
+establish which step peaked. Step names provide hints only. When a workflow
+owner knows the purpose of a custom step, they can supply an explicit mapping
+such as `--phase-override "Prepare environment=setup"`. Mixed or partially
+observed steps retain their own classification.
 
 For a report inside the original workflow instead:
 
