@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.51.0](https://github.com/gigaverse-app/ci-esta/compare/v1.50.1...v1.51.0) (2026-12-21)
+
+
+### Features
+
+* **release-base:** recheck from the nearest proven ancestor of stale squashes ([#390](https://github.com/gigaverse-app/ci-esta/issues/390)) ([91c4524](https://github.com/gigaverse-app/ci-esta/commit/91c4524aee66454b778282f7e70b0bd5c30b1107))
+
 ## [1.50.1](https://github.com/gigaverse-app/ci-esta/compare/v1.50.0...v1.50.1) (2026-12-21)
 
 
