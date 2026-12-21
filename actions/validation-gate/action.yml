@@ -20,16 +20,43 @@ inputs:
       JSON map from each conditional job to its affecting lanes; all unmapped jobs are required.
       Empty (the default) means no job may be skipped and no planner is needed.
     default: '{}'
+  release-job:
+    description: >-
+      Optional direct prerequisite job ID that produced the release-only classification.
+      When set, release-job must be in needs and succeed with exact release-only 'true'
+      before any skipped job in release-waive is waived.
+    default: ''
+  release-only:
+    description: >-
+      Explicit release-only classification value; only exact 'true' with a successful
+      release-job activates the waiver.
+    default: 'false'
+  release-waive:
+    description: >-
+      JSON array of direct prerequisite job IDs whose skipped result may be waived when
+      release-job succeeded with exact release-only 'true'.
+    default: '[]'
+outputs:
+  release-only:
+    description: >-
+      'true' only when the gate passed with an accepted release waiver (release-job
+      succeeded with exact release-only 'true' and waived at least one skipped job in
+      release-waive); otherwise 'false'.
+    value: ${{ steps.gate.outputs.release-only }}
 runs:
   using: composite
   steps:
-    - uses: actions/github-script@v9
+    - id: gate
+      uses: actions/github-script@v9
       env:
         VALIDATION_NEEDS: ${{ inputs.needs }}
         VALIDATION_REQUIRED: ${{ inputs.required }}
         VALIDATION_PLANNER: ${{ inputs.planner }}
         VALIDATION_LANES: ${{ inputs.lanes }}
         VALIDATION_LANE_JOBS: ${{ inputs.lane-jobs }}
+        VALIDATION_RELEASE_JOB: ${{ inputs.release-job }}
+        VALIDATION_RELEASE_ONLY: ${{ inputs.release-only }}
+        VALIDATION_RELEASE_WAIVE: ${{ inputs.release-waive }}
       with:
         script: |
           require(`${process.env.GITHUB_ACTION_PATH}/gate.cjs`).run(process.env, core);
