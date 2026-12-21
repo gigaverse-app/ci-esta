@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.45.0](https://github.com/gigaverse-app/ci-esta/compare/v1.44.1...v1.45.0) (2026-12-21)
+
+
+### Features
+
+* **image:** generate independent uv layers from an ordered group plan ([#362](https://github.com/gigaverse-app/ci-esta/issues/362)) ([d3f9cab](https://github.com/gigaverse-app/ci-esta/commit/d3f9cabb5321128ba8e79f3d40623ddcd00ba41e))
+
+
+### Performance
+
+* **timings:** overlap independent merged PR evidence reads ([#360](https://github.com/gigaverse-app/ci-esta/issues/360)) ([d72d9b0](https://github.com/gigaverse-app/ci-esta/commit/d72d9b0543d5d5d240c39fa8b4805f8b74dadf66))
+
 ## [1.44.1](https://github.com/gigaverse-app/ci-esta/compare/v1.44.0...v1.44.1) (2026-12-20)
 
 
