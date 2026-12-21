@@ -392,11 +392,11 @@ def test_runner_sizing_enforces_p10_gate_in_both_summary_and_expanded_table(
         assert "<strong>Runner sizing · 🟡 Pytest · up to 10% lower cost</strong>" in section
         assert "up to 10% lower cost" in section.split("</summary>", 1)[1]
     else:
-        assert "<strong>Runner sizing · 🟢 Right-sized</strong>" in section
+        assert "<strong>Runner sizing · ⚪ Measured</strong>" in section
         assert "🟡" not in section
         assert "lower cost" not in section
         assert "up to " not in section
-        assert "| Pytest execution | 3.2 / 8 | 4.0 | Healthy |" in section
+        assert "| Pytest execution | 3.2 / 8 | 4.0 | Measured |" in section
 
 
 @pytest.mark.parametrize(
@@ -435,7 +435,7 @@ def test_shard_balance_enforces_p10_gate_after_job_overhead(
         assert "<strong>Shard balance · 🟡 Uneven finish · up to 10% faster</strong>" in section
         assert "Rebalancing `pytest:1-2` could save up to 10% of job time" in section
     else:
-        assert "<strong>Shard balance · 🟢 Even finish</strong>" in section
+        assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
         assert "🟡" not in section
         assert "Rebalancing" not in section
         assert "up to " not in section
@@ -457,7 +457,7 @@ def test_overhead_prevents_pool_only_imbalance_from_triggering_job_opportunity()
         ],
     )
     section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
-    assert "<strong>Shard balance · 🟢 Even finish</strong>" in section
+    assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
     assert "Rebalancing" not in section
 
 
@@ -927,7 +927,7 @@ def test_multi_pools_and_multi_attempts_prevent_double_reporting() -> None:
     )
 
     sizing_section = _details_block(sticky, "Runner sizing")
-    assert "<strong>Runner sizing · 🟢 Right-sized</strong>" in sizing_section
+    assert "<strong>Runner sizing · 🟢 Well-utilized</strong>" in sizing_section
     assert sizing_section.count("| Pytest |") == 1
     assert "| Pytest | 6.0 / 8 | 7.6 | Well-utilized |" in sizing_section
     assert "| Lint | 3.0 / 4 | 3.5 | Well-utilized |" in sizing_section
@@ -1181,6 +1181,44 @@ def test_shard_balance_withholds_opportunity_when_job_wall_time_is_missing() -> 
         ],
     )
     section = _details_block(render_markdown(_make_report([], measurements=[pool])), "Shard balance")
-    assert "<strong>Shard balance · 🟢 Even finish</strong>" in section
+    assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
     assert "Rebalancing" not in section
     assert "🟡" not in section
+
+def test_late_start_is_not_a_distribution_problem() -> None:
+    job = _make_job(12, "Build", seconds=50)
+    pool = ShardPoolMeasurement(
+        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="build:1-2", configured_shards=2,
+        shards=[
+            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0),
+            ShardInterval(index=2, start_seconds=25, end_seconds=45, exit_code=0),
+        ],
+    )
+    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
+    assert "Staggered starts" in section
+    assert "Rebalancing" not in section and "faster" not in section
+
+
+def test_unrelated_only_job_is_not_evidence_of_the_pool_cost() -> None:
+    job = _make_job(12, "Deploy", seconds=50)
+    pool = ShardPoolMeasurement(
+        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="unit:1-2", configured_shards=2,
+        shards=[
+            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0),
+            ShardInterval(index=2, start_seconds=0, end_seconds=45, exit_code=0),
+        ],
+    )
+    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
+    assert "Even finish" not in section and "Rebalancing" not in section
+
+
+def test_gate_name_cannot_end_snapshot_comment() -> None:
+    from ci_esta.ci_observability.github import SNAPSHOT_PATTERN
+    from ci_esta.ci_observability.report import sticky_snapshot
+
+    name = "Build --> <details open>unexpected"
+    report = _make_report([_make_job(12, name, seconds=50)], gate_job=name)
+    match = SNAPSHOT_PATTERN.search(render_markdown(report))
+    assert match and "-->" not in match["snapshot"]
+    snapshot = sticky_snapshot(report)
+    assert type(snapshot).model_validate_json(match["snapshot"]) == snapshot

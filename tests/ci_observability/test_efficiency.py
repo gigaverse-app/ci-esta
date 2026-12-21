@@ -15,10 +15,10 @@ from tests.ci_observability.efficiency_builders import pool, report
 def test_observed_intervals_define_occupancy_and_all_the_detail_sections_survive():
     measured = report().model_copy(update={"measurements": [pool()]})
     sticky = render_markdown(measured)
-    assert "Shard balance · 🟢 Even finish" in sticky
+    assert "Shard balance · ⚪ Finish times" in sticky
     assert "2 shards on 16 CPUs · 10s elapsed · 5s between first and last finish" in sticky
     assert "| 75% |" in sticky
-    assert "5s idle slot-time" in sticky
+    assert "| 75% | 5s |" in sticky
     assert "CPU utilization" in sticky
     assert "What else avoided work?" in sticky
     assert "Timeline and critical path" in sticky

@@ -297,6 +297,11 @@ def _format_spread(seconds: float) -> str:
     return f"{int(rounded)}s" if rounded == int(rounded) else f"{rounded:.1f}s"
 
 
+def _staggered(pool: ShardPoolMeasurement) -> bool:
+    starts = [shard.start_seconds for shard in pool.shards]
+    return max(starts) - min(starts) > 1.0
+
+
 def _pool_finish_spread(pool: ShardPoolMeasurement) -> float | None:
     if len(pool.shards) < 2:
         return None
@@ -316,7 +321,6 @@ def _match_pool_job(
     pool: ShardPoolMeasurement,
     jobs: list[ObservedJobV1],
     run_attempt: int,
-    pool_count: int,
 ) -> ObservedJobV1 | None:
     timed = [
         job
@@ -334,8 +338,6 @@ def _match_pool_job(
         family = [job for job in timed if job.name.lower() == prefix or job_family(job.name).lower() == prefix]
         if len(family) == 1:
             return family[0]
-    if pool_count == 1 and len(timed) == 1:
-        return timed[0]
     return None
 
 
@@ -365,11 +367,10 @@ def _shard_balance_summary(
 ) -> _ShardBalanceSummary:
     indices = [shard.index for pool in pools for shard in pool.shards]
     configured = {pool.configured_shards for pool in pools}
-    globally_complete = len(configured) == 1 and sorted(indices) == list(range(1, next(iter(configured)) + 1))
-    each_pool_complete = all(
-        sorted(shard.index for shard in pool.shards) == list(range(1, pool.configured_shards + 1))
-        for pool in pools
-    )
+    # Individual intervals have already been validated as unique within each pool
+    # and inside 1..configured_shards. Never allocate a range from an artifact.
+    globally_complete = len(configured) == 1 and len(set(indices)) == len(indices) == pools[0].configured_shards
+    each_pool_complete = all(len(pool.shards) == pool.configured_shards for pool in pools)
     complete = globally_complete or each_pool_complete
     failed_count = sum(1 for pool in pools for shard in pool.shards if shard.exit_code != 0)
     cpus = {pool.cpu_count for pool in pools}
@@ -381,8 +382,8 @@ def _shard_balance_summary(
     opportunities: list[tuple[str, Decimal]] = []
     if failed_count == 0 and complete:
         for pool in pools:
-            matched = _match_pool_job(pool, report.latest_attempt_jobs, report.provenance.run_attempt, len(pools))
-            if matched is not None and matched.conclusion not in (None, "success"):
+            matched = _match_pool_job(pool, report.latest_attempt_jobs, report.provenance.run_attempt)
+            if matched is None or matched.conclusion != "success" or _staggered(pool):
                 continue
             gain_pct = _pool_rebalance_net_gain(pool, matched)
             if gain_pct is not None and meets_opportunity_threshold(gain_pct):
@@ -414,10 +415,17 @@ def _shard_balance_summary(
     if opportunities:
         _, best_gain = max(opportunities, key=lambda item: item[1])
         title = f"Shard balance · 🟡 Uneven finish · {format_up_to_pct(best_gain)} faster"
-    elif total_shards == 1:
-        title = "Shard balance · 🟢 Single shard"
-    else:
+    elif any(_staggered(pool) for pool in pools):
+        title = "Shard balance · ⚪ Staggered starts"
+    elif all(len(pool.shards) == 1 for pool in pools):
+        title = "Shard balance · ⚪ Single shard" if total_shards == 1 else "Shard balance · ⚪ One shard per pool"
+    elif all(
+        pool.wall_seconds > 0 and (_pool_finish_spread(pool) or 0) <= pool.wall_seconds * 0.10
+        for pool in pools
+    ):
         title = "Shard balance · 🟢 Even finish"
+    else:
+        title = "Shard balance · ⚪ Finish times"
 
     if len(pools) == 1:
         pool = pools[0]
@@ -469,7 +477,7 @@ def render_sharding(report: CiObservabilityReportV1) -> str:
             spread_text = _format_spread(spread) if spread is not None else "—"
             body.append(
                 f"| {markdown.cell(markdown.code(pool.pool))} | {len(pool.shards)} | {pool.cpu_count or 'unknown'} | "
-                f"{format_seconds(pool.wall_seconds)} | {spread_text} | {occupancy} | {idle} idle slot-time | {balance} |"
+                f"{format_seconds(pool.wall_seconds)} | {spread_text} | {occupancy} | {idle} | {balance} |"
             )
         body += [
             "",

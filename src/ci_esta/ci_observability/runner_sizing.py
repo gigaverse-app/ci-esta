@@ -193,11 +193,6 @@ def _format_peak(peak: float | None) -> str:
     return f"{peak:.1f}" if peak is not None else "unknown"
 
 
-def _safe_cell(value: str) -> str:
-    """Escape Markdown table delimiters and raw HTML tags so cells cannot break <details>."""
-    return markdown.cell(value).replace("<", "&lt;").replace(">", "&gt;")
-
-
 def _memory_kills_by_job(
     report: CiObservabilityReportV1 | None,
     allowed_job_ids: set[int] | None = None,
@@ -278,11 +273,6 @@ def _coverage_ratio(phase: PhaseCpuSummaryV1) -> float | None:
     return min(phase.covered_seconds, phase.occupied_seconds) / phase.occupied_seconds
 
 
-def _is_sparse_phase(phase: PhaseCpuSummaryV1) -> bool:
-    ratio = _coverage_ratio(phase)
-    return ratio is not None and ratio < MIN_COMPLETE_COVERAGE_RATIO
-
-
 def _is_eligible_opportunity(
     opp: SizingOpportunityV1,
     job_phases: list[PhaseCpuSummaryV1],
@@ -292,7 +282,7 @@ def _is_eligible_opportunity(
     kills_unambiguous_names: dict[str, int],
     ambiguous: set[str],
 ) -> bool:
-    if opp.failed or opp.blocked_reason:
+    if not job_phases or opp.failed or opp.blocked_reason:
         return False
     if opp.job_id is not None:
         if opp.job_id in failed_ids or kills_by_job.get(opp.job_id, 0) > 0:
@@ -306,8 +296,6 @@ def _is_eligible_opportunity(
         return False
     if opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
         # Equal-time price scenarios require measured non-sparse coverage and peak telemetry with headroom.
-        if not job_phases:
-            return False
         if any(
             (ratio := _coverage_ratio(phase)) is None or ratio < MIN_COMPLETE_COVERAGE_RATIO
             for phase in job_phases
@@ -343,7 +331,7 @@ def _factual_finding(phase: PhaseCpuSummaryV1, *, suppressed_opportunity: bool =
         return "Peak near limit"
     if phase.avg_cores >= phase.reserved_cores * WELL_UTILIZED_AVG_RATIO:
         return "Well-utilized"
-    return "Healthy" if suppressed_opportunity else "Measured"
+    return "Measured"
 
 
 def _opportunity_finding(opp: SizingOpportunityV1) -> str:
@@ -451,13 +439,8 @@ def _collect_inputs(
     latest_jobs = [job for job in jobs if _effective_attempt(job) == latest_attempt]
     latest_allocated = [job for job in allocated if _effective_attempt(job) == latest_attempt]
     earlier_allocated = [job for job in allocated if _effective_attempt(job) != latest_attempt]
-    if not latest_allocated and earlier_allocated:
-        latest_allocated, earlier_allocated = earlier_allocated, []
-        latest_jobs = latest_allocated
 
-    latest_job_ids = {job.job_id for job in latest_allocated}
-    if seam is not None:
-        latest_job_ids |= {item.job_id for item in seam.phases if item.job_id is not None}
+    latest_job_ids = {job.job_id for job in latest_jobs}
     kills_by_job = _memory_kills_by_job(report, latest_job_ids if latest_job_ids else None)
 
     phases: list[PhaseCpuSummaryV1] = []
@@ -466,7 +449,9 @@ def _collect_inputs(
     seen_phase_keys: set[tuple[JobIdentity, str | None]] = set()
     if seam is not None:
         for item in seam.phases:
-            if item.run_attempt is not None and report is not None and item.run_attempt != latest_attempt:
+            if item.job_id is not None and item.job_id not in latest_job_ids:
+                continue
+            if item.run_attempt is not None and item.run_attempt != latest_attempt:
                 continue
             key = (item.identity, item.phase.lower() if item.phase else None)
             if key in seen_phase_keys:
@@ -511,7 +496,9 @@ def _collect_inputs(
     seen_opp_keys: set[JobIdentity] = set()
     if seam is not None:
         for opp in seam.opportunities:
-            if opp.run_attempt is not None and report is not None and opp.run_attempt != latest_attempt:
+            if opp.job_id is not None and opp.job_id not in latest_job_ids:
+                continue
+            if opp.run_attempt is not None and opp.run_attempt != latest_attempt:
                 continue
             if opp.identity in seen_opp_keys:
                 continue
@@ -552,7 +539,6 @@ def _summarize_headline(
     phases: list[PhaseCpuSummaryV1],
     phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]],
     eligible_opps: list[SizingOpportunityV1],
-    evaluated_identities: set[JobIdentity],
     failed_phase_identities: set[JobIdentity],
     ambiguous: set[str],
     total_ooms: int,
@@ -590,19 +576,13 @@ def _summarize_headline(
         subtitle = f"{lead} · sizing withheld on failure" if lead else "Sizing withheld on failed run"
         return "Runner sizing · ⚪ Failed run", subtitle
 
-    healthy_or_evaluated = all(
-        not _is_sparse_phase(item)
+    well_utilized = not failed_phase_identities and all(
+        (coverage := _coverage_ratio(item)) is not None and coverage >= MIN_COMPLETE_COVERAGE_RATIO
         and item.avg_cores is not None
-        and item.peak_cores is not None
-        and (
-            (item.identity in evaluated_identities)
-            or (item.job_name.lower() not in ambiguous and ("name", item.job_name.lower()) in evaluated_identities)
-            or (item.avg_cores >= item.reserved_cores * WELL_UTILIZED_AVG_RATIO)
-            or (item.peak_cores >= item.reserved_cores * NEAR_LIMIT_PEAK_RATIO)
-        )
-        for item in measured_phases
+        and item.avg_cores >= item.reserved_cores * WELL_UTILIZED_AVG_RATIO
+        for item in phases
     )
-    title = "Runner sizing · 🟢 Right-sized" if healthy_or_evaluated else "Runner sizing · ⚪ Measured"
+    title = "Runner sizing · 🟢 Well-utilized" if well_utilized else "Runner sizing · ⚪ Measured"
     if seam and seam.headline_detail:
         return title, seam.headline_detail
     lead = max(measured_phases, key=lambda item: (item.avg_cores or 0.0, item.peak_cores or 0.0, item.label))
@@ -700,8 +680,8 @@ def _render_phase_rows(
         if is_eligible and opp is not None and opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
             used_equal_time = True
         rows.append(
-            f"| {_safe_cell(phase.label)} | {_format_cpu_ratio(phase.avg_cores, phase.reserved_cores)} | "
-            f"{_format_peak(phase.peak_cores)} | {_safe_cell(finding)} |"
+            f"| {markdown.plain_cell(phase.label)} | {_format_cpu_ratio(phase.avg_cores, phase.reserved_cores)} | "
+            f"{_format_peak(phase.peak_cores)} | {markdown.plain_cell(finding)} |"
         )
     return rows, used_equal_time
 
@@ -746,9 +726,7 @@ def render_runner_sizing(
     opp_by_name_only: dict[str, SizingOpportunityV1] = {}
     eligible_opps: list[SizingOpportunityV1] = []
     eligible_identities: set[JobIdentity] = set()
-    evaluated_identities: set[JobIdentity] = set()
     for opp in collected.opportunities:
-        evaluated_identities.add(opp.identity)
         if opp.job_id is not None:
             opp_by_id[opp.job_id] = opp
         else:
@@ -779,7 +757,6 @@ def render_runner_sizing(
         collected.phases,
         phases_by_identity,
         eligible_opps,
-        evaluated_identities,
         failed_phase_identities,
         ambiguous,
         sum(collected.kills_by_job.values()),

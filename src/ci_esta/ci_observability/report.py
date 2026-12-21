@@ -672,10 +672,12 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 
 def _footer(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> list[str]:
     run = report.provenance.run_id
+    # Keep the JSON lossless while preventing gate names from closing the hidden comment.
+    snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
     return [
         "<sub>Savings across selection, reuse, and caching are not additive.</sub><br>",
         f"<sub>{brand.mark()} [{brand.CI_ESTA}]({brand.CI_ESTA_URL}) · {brand.TAGLINE}</sub><br>",
-        f"{SNAPSHOT_MARKER_PREFIX}{sticky_snapshot(report).model_dump_json()} -->",
+        f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->",
         marker,
         f"<sub>[Reading this report]({brand.CI_ESTA_DOCS_URL}) "
         f"· [run {run}](https://github.com/{report.provenance.repository}/actions/runs/{run}) "
