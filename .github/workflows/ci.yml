@@ -191,6 +191,7 @@ jobs:
           lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts","quint":"Merged PR evidence contract"}'
           execution-context: ${{ steps.summary.outputs.mode }} ${{ steps.summary.outputs.files }}
           reuse-after-merge: 'true'
+          max-age-hours: '168'
           input-paths: ${{ steps.validation-inputs.outputs.paths }}
       - name: Record admission
         env:

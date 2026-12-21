@@ -15,11 +15,11 @@ This is the maintainer map for the GitHub evidence boundary. [Selection policy](
 | Long PR | Complete run metadata, shared by every lane; jobs only for eligible candidates | No ten-candidate cutoff. Page two may contain proof or a newer rerun failure |
 | Recreated merge or normalized pin | The same input receipt can appear on another head | Do not restrict receipt search to the current SHA |
 | Incomplete indexed chronology | No safe statement about newer contradictions | Execute fresh; do not bypass the incomplete index through a fallback |
-| Listing lag, receipt mode | Current head's check records; only records naming the requested job lead to run-detail reads | Validate ownership, attempt and receipt; unrelated named checks cost no run lookup |
+| Listing lag, receipt mode | Current head's check records; only records naming the requested job and not already judged in the completed listing lead to run-detail reads | Validate ownership, attempt and receipt; unrelated named checks and already-listed completed runs cost no run lookup |
 | Listing lag, incremental scan | First-parent heads until proof, an already-indexed completed run, PR boundary, or the existing bounded recovery horizon | Retain rapid-push/cancelled-parent recovery; this is a compatibility fallback, not primary search policy |
 | Validation baseline | Newest owned validation result and its tested merge | Do not walk past failed/unknown validation to narrow the scan |
 | Independent pytest | A run-bound status, or planner/test completion; same-head failures revoke reuse | Failed shard evidence proposes a candidate only; downstream failure-artifact validation remains mandatory |
-| Default-branch proof | Recent push runs from this workflow; matching first-attempt receipt | Only after finding proof, inspect older-created metadata for newer completions/reruns that could revoke it; never hydrate old jobs merely to enumerate history |
+| Default-branch proof | Recent push runs from this workflow within `max-age-hours` (default 24h, bounded up to 168h); matching first-attempt receipt | Pre-filter candidate commits locally via verified checkout objects when `input-paths` are declared (checking both `head_sha` and `head_sha^1` for release-only pushes, never excluding pin-normalized manifests); bound positive-proof job reads (40 runs) when local history is absent; only after finding proof, inspect older-created metadata for newer completions/reruns that could revoke it |
 | Earlier PR failure, later default pass | Compare source completion times for the same job/receipt | A newer trusted pass can supersede a known failure; an older pass cannot. Unknown chronology cannot be superseded |
 | Explicit rerun | Attempt identity in run metadata and returned jobs | Reruns revoke but never issue reusable proof; an attempt race retains execution |
 | 403/429 on discovery | No further optional read can establish a complete snapshot | Stop requests for the invocation, including other lanes/sources; execute required work |
@@ -55,6 +55,15 @@ avoid commit/tree/blob calls; shallow checkouts still save all available reads.
 The dependency repository's pinned commit generally remains one API read per
 identity calculation because its object is absent from the consumer checkout.
 No history fetch or persistent proof cache is added.
+
+When `input-paths` are declared and default-branch fallback runs over a multi-day
+freshness window (up to 168 hours), `local_git.py`'s batch `match-inventory` mode
+also compares candidate default-branch commits (and their first parent `^1` for
+version-only release pushes) against the target commit in one hardened local
+`git cat-file --batch` pass. Only commits whose SHA-verified local trees differ on
+a non-pin declared path are skipped before `listJobsForWorkflowRun`; missing or
+shallow commits fall through to the bounded API job-inspection budget (40 runs
+for positive-proof search; revocation checks remain untruncated).
 
 ## Optional reporting is a different decision
 
