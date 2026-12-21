@@ -153,6 +153,8 @@ class GitHubRunV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     id: int
+    #: The run's GraphQL identity.
+    node_id: str | None = None
     name: str
     workflow_id: int | None = None
     run_attempt: int

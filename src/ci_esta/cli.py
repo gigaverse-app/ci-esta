@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import tomllib
 from datetime import datetime, timezone
@@ -11,17 +10,11 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from ci_esta.ci_observability.action import ActionConfig, run
+from ci_esta.ci_observability.github import token_from_environment
 from ci_esta.ci_observability.models import ActionsJobGateSelectorV1, CiObservabilityReportV1, GateKind
 from ci_esta.ci_observability.providers import PLUGINS, parse_plugins
 from ci_esta.ci_observability.report import render_markdown, render_prometheus
 from ci_esta.extras import requires_selection
-
-TOKEN_HELP = (
-    "ci-esta report: no GitHub token. Set GH_TOKEN or GITHUB_TOKEN to a token that can read the repository's "
-    "Actions runs (actions: read, contents: read; checks: read for gates).\n"
-    "With the GitHub CLI signed in: export GH_TOKEN=\"$(gh auth token)\"\n"
-    "The token is read from the environment only; it is never accepted as an argument or printed."
-)
 
 
 def runtime_version() -> str:
@@ -99,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print the commands that rerun the pytest, Bun and Lake failures in a log")
     commands.add_parser("queue", add_help=False,
                         help="Measure how long a job waits for a runner, restores caches and works")
+    commands.add_parser("runs", add_help=False,
+                        help="List the runs of a period with their jobs and steps, 100 runs per request")
     commands.add_parser("sizing", add_help=False,
                         help="Analyze historical runner sizing, tradeoffs and ranked opportunities as JSON")
     for name, plugin in PLUGINS.items():
@@ -120,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
 
         queue(argv[1:], lean=False)
         return 0
+    if argv[:1] == ["runs"]:
+        from ci_esta.ci_observability.run_history_cli import main as runs
+
+        return runs(argv[1:])
     if argv[:1] == ["sizing"]:
         from ci_esta.ci_observability.sizing.cli import main as sizing
 
@@ -189,10 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(payload, end="")
         return 0
-    # Credentials stay in environment/process memory; the CLI never accepts or prints a token.
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
-    if not token:
-        print(TOKEN_HELP, file=sys.stderr)
+    token = token_from_environment("ci-esta report")
+    if token is None:
         return 2
     return run(ActionConfig(
         repository=args.repository, github_token=token, api_url=args.api_url,
