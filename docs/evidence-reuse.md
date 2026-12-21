@@ -303,8 +303,13 @@ when anything is uncertain.
 
 `release-scope` returns `release-only: 'true'` only when all of the following hold:
 
-- First-attempt `pull_request` run (`GITHUB_RUN_ATTEMPT == 1`); pushes, schedules,
-  manual dispatches, workflow calls, and reruns return `'false'`.
+- First execution of a `pull_request` workflow. By default only attempt 1 qualifies.
+  For release PRs opened by `github-actions[bot]`, set `allow-approved-first-run: 'true'`
+  and grant the classifier job `actions: read` to support GitHub approval before
+  execution. Attempt 2 then makes up to two additional reads to verify attempt 1
+  of that run was blocked (`action_required`) on the same bot PR and head with
+  zero jobs. Any missing proof, actual rerun or later attempt runs normal CI.
+  All the checks below still apply.
 - Same-repository open PR (`head.repo` and `base.repo` match the repository)
   targeting the live default branch from the exact configured `branch` head ref.
 - No `test:*` override label (such as `test:full`, `test:affected-deep`, or

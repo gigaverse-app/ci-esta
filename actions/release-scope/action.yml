@@ -19,6 +19,12 @@ inputs:
       Exact expected Release Please pull request head branch ref (for example,
       release-please--branches--main).
     required: true
+  allow-approved-first-run:
+    description: >-
+      Accept attempt two for github-actions[bot] release PRs only when GitHub
+      blocked attempt one for approval before any job ran. Requires actions: read.
+    required: false
+    default: 'false'
   override-labels:
     description: >-
       Optional newline-separated exact pull request label names that force
@@ -54,6 +60,7 @@ runs:
       env:
         RELEASE_SCOPE_PROFILE: ${{ inputs.profile }}
         RELEASE_SCOPE_BRANCH: ${{ inputs.branch }}
+        RELEASE_SCOPE_ALLOW_APPROVED: ${{ inputs.allow-approved-first-run }}
         RELEASE_SCOPE_SHA: ${{ github.sha }}
         RELEASE_SCOPE_OVERRIDE_LABELS: ${{ inputs.override-labels }}
         RELEASE_SCOPE_OVERRIDE_LABEL_PREFIXES: ${{ inputs.override-label-prefixes }}
@@ -69,6 +76,7 @@ runs:
             profile: process.env.RELEASE_SCOPE_PROFILE,
             branch: process.env.RELEASE_SCOPE_BRANCH,
             sha: process.env.RELEASE_SCOPE_SHA,
+            allowApprovedFirstRun: process.env.RELEASE_SCOPE_ALLOW_APPROVED === 'true',
             attempt: process.env.GITHUB_RUN_ATTEMPT,
             overrideLabels: process.env.RELEASE_SCOPE_OVERRIDE_LABELS,
             overrideLabelPrefixes: process.env.RELEASE_SCOPE_OVERRIDE_LABEL_PREFIXES,

@@ -123,6 +123,7 @@ def _run_action(
     attempt: str,
     context: dict,
     live: dict,
+    allow_approved: str = "false",
     override_labels: str | None = None,
     override_label_prefixes: str | None = None,
 ) -> dict[str, str]:
@@ -142,7 +143,19 @@ const { strictGithub } = require(process.env.STRICT_FAKE);
 const live = JSON.parse(process.env.LIVE_STATE);
 const context = JSON.parse(process.env.GHA_CONTEXT);
 const outputs = {};
+function attempt({owner, repo, run_id, attempt_number}) {
+  if (owner !== context.repo.owner || repo !== context.repo.repo || run_id !== context.runId || attempt_number !== 1)
+    throw new Error('wrong attempt lookup');
+}
 const github = strictGithub({
+  actions: {
+    getWorkflowRunAttempt: async args => { attempt(args); return {data: live.first}; },
+    listJobsForWorkflowRunAttempt: async args => {
+      attempt(args);
+      if (live.apiError === 'jobs') throw new Error('forbidden');
+      return {data: live.jobs};
+    },
+  },
   repos: {
     getBranch: async () => {
       if (live.apiError === 'repos.getBranch') throw new Error('api unavailable');
@@ -185,6 +198,7 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', process.env
             "RELEASE_SCOPE_PROFILE": profile,
             "RELEASE_SCOPE_BRANCH": branch,
             "RELEASE_SCOPE_SHA": sha,
+            "RELEASE_SCOPE_ALLOW_APPROVED": allow_approved,
             "RELEASE_SCOPE_OVERRIDE_LABELS": effective_override_labels,
             "RELEASE_SCOPE_OVERRIDE_LABEL_PREFIXES": effective_override_prefixes,
             "GITHUB_RUN_ATTEMPT": attempt,
@@ -631,6 +645,8 @@ def test_release_scope_action_keeps_new_inputs_optional_and_preserves_legacy_con
     inputs = action["inputs"]
     required_inputs = {name for name, spec in inputs.items() if spec.get("required") is True}
     assert required_inputs == {"profile", "branch"}
+    assert inputs["allow-approved-first-run"]["default"] == "false"
+    assert action["runs"]["steps"][0]["env"]["RELEASE_SCOPE_ALLOW_APPROVED"] == "${{ inputs.allow-approved-first-run }}"
     for name in ("override-labels", "override-label-prefixes"):
         assert inputs[name]["required"] is False
         assert inputs[name]["default"] == ""
@@ -639,3 +655,46 @@ def test_release_scope_action_keeps_new_inputs_optional_and_preserves_legacy_con
     assert outputs["release-only"]["value"] == "${{ steps.scope.outputs.release-only }}"
     assert outputs["version"]["value"] == "${{ steps.scope.outputs.version }}"
     assert action["runs"]["steps"][0]["uses"] == "actions/github-script@v9.0.0"
+
+def test_approved_bot_release_requires_an_empty_blocked_first_attempt(tmp_path: Path) -> None:
+    profile = "python-module"
+    base, head, merge = _make_python_release_repo(tmp_path, profile=profile)
+    context, live = _valid_fixture(base, head, merge)
+    context["runId"] = 100
+    bot = {"login": "github-actions[bot]"}
+    context["payload"]["pull_request"]["user"] = bot
+    repo = {"full_name": f"{OWNER}/{REPO}"}
+    first = {
+        "id": 100, "run_attempt": 1, "event": "pull_request", "status": "completed",
+        "conclusion": "action_required", "actor": bot, "head_sha": head,
+        "head_branch": RELEASE_BRANCH, "repository": repo, "head_repository": repo,
+        "pull_requests": [{"number": PR_NUMBER}],
+    }
+    empty = {"total_count": 0, "jobs": []}
+    live.update(first=first, jobs=empty)
+
+    def check(*, attempt: str = "2", enabled: str = "true", **changes: object) -> dict[str, str]:
+        return _run_action(
+            tmp_path, profile=profile, branch=RELEASE_BRANCH, sha=merge, attempt=attempt,
+            context=context, live=live | changes, allow_approved=enabled,
+        )
+
+    rejected = {"release-only": "false", "version": ""}
+    assert check() == {"release-only": "true", "version": RELEASE_VERSION}
+    assert check(enabled="false") == rejected
+    assert check(attempt="3") == rejected
+    for mismatch in (
+        {"conclusion": "failure"}, {"conclusion": "success"}, {"conclusion": "cancelled"},
+        {"actor": {"login": "user"}}, {"head_repository": {"full_name": "fork/project"}},
+        {"event": "push"}, {"status": "in_progress"}, {"head_branch": "unrelated"},
+        {"pull_requests": [{"number": PR_NUMBER + 1}]}, {"repository": {}},
+        {"head_sha": base}, {"id": 101}, {"run_attempt": 2}, {"pull_requests": []},
+    ):
+        assert check(first=first | mismatch) == rejected, mismatch
+    for jobs in ({"jobs": []}, {"total_count": 1, "jobs": []}, {"total_count": 0, "jobs": [{}]}):
+        assert check(jobs=jobs) == rejected
+    assert check(apiError="jobs") == rejected
+    assert check(pull=live["pull"] | {"labels": [{"name": "test:full"}]}) == rejected
+    assert check(branch={"commit": {"sha": head}}) == rejected
+    context["payload"]["pull_request"]["user"] = {"login": "other"}
+    assert check() == rejected

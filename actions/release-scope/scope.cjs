@@ -74,6 +74,7 @@ function validateEventPayload({
   branch,
   sha,
   attempt,
+  allowApprovedFirstRun = false,
   overrideLabels,
   overrideLabelPrefixes,
 }) {
@@ -88,11 +89,14 @@ function validateEventPayload({
     return { error: overrideConfig.error };
   }
   const overrideRules = overrideConfig.ok;
-  // INVARIANT: Only first-attempt pull_request runs are eligible; reruns and non-PR triggers run normal CI.
+  // INVARIANT: Only the first execution is eligible. An approval must be proved before classification.
   if (context?.eventName !== 'pull_request') {
     return { error: `event ${JSON.stringify(context?.eventName)} is not pull_request` };
   }
-  if (String(attempt) !== '1') {
+  const approvalCandidate = allowApprovedFirstRun === true && String(attempt) === '2'
+    && Number.isSafeInteger(context.runId) && context.runId > 0
+    && context.payload?.pull_request?.user?.login === 'github-actions[bot]';
+  if (String(attempt) !== '1' && !approvalCandidate) {
     return { error: `run attempt ${JSON.stringify(attempt)} is not first attempt` };
   }
 
@@ -148,6 +152,7 @@ function validateEventPayload({
       repo,
       repository,
       prNumber,
+      approvalCandidate,
       mergeSha,
       expectedBaseSha,
       expectedHeadSha,
@@ -155,6 +160,23 @@ function validateEventPayload({
       overrideRules,
     },
   };
+}
+
+async function blockedBeforeFirstJob(github, runId, branch, {
+  owner, repo, repository, prNumber, expectedHeadSha,
+}) {
+  const args = { owner, repo, run_id: runId, attempt_number: 1 };
+  const { data: prior } = await github.rest.actions.getWorkflowRunAttempt(args);
+  if (prior?.id !== runId || prior.run_attempt !== 1 || prior.event !== 'pull_request'
+      || prior.status !== 'completed' || prior.conclusion !== 'action_required'
+      || prior.actor?.login !== 'github-actions[bot]' || prior.head_sha !== expectedHeadSha
+      || prior.head_branch !== branch || prior.repository?.full_name !== repository
+      || prior.head_repository?.full_name !== repository || !Array.isArray(prior.pull_requests)
+      || prior.pull_requests.length !== 1 || prior.pull_requests[0]?.number !== prNumber) {
+    return false;
+  }
+  const { data } = await github.rest.actions.listJobsForWorkflowRunAttempt({ ...args, per_page: 1 });
+  return data?.total_count === 0 && Array.isArray(data.jobs) && data.jobs.length === 0;
 }
 
 async function verifyLivePullRequest({
@@ -256,6 +278,7 @@ async function classifyReleaseScope({
   branch,
   sha,
   attempt,
+  allowApprovedFirstRun = false,
   overrideLabels,
   overrideLabelPrefixes,
   pythonCommand = process.platform === 'win32' ? 'python' : 'python3',
@@ -268,10 +291,18 @@ async function classifyReleaseScope({
       branch,
       sha,
       attempt,
+      allowApprovedFirstRun,
       overrideLabels,
       overrideLabelPrefixes,
     });
     if (checked.error) return reject(core, checked.error);
+
+    if (checked.ok.approvalCandidate) {
+      if (!await blockedBeforeFirstJob(github, context.runId, branch, checked.ok)) {
+        return reject(core, 'cannot verify a blocked first attempt with zero jobs');
+      }
+      core?.info?.('Verified GitHub blocked attempt one before any jobs ran');
+    }
 
     const live = await verifyLivePullRequest({ github, ...checked.ok, branch });
     if (live.error) return reject(core, live.error, live.warn);
