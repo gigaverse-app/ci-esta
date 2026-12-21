@@ -226,6 +226,33 @@ def match_job_for_artifact(
     return candidates[0] if len(candidates) == 1 else None
 
 
+def shard_pool_jobs(pool: ShardPoolMeasurement, report: CiObservabilityReportV1) -> list[ObservedJobV1]:
+    """Resolve scoped producers first. Legacy pool names are valid only inside their own run."""
+    source = report.provenance
+    if pool.head_sha != source.head_sha:
+        return []
+    if pool.runner_name or pool.job or pool.started_at or pool.completed_at:
+        job = match_job_for_artifact(
+            report.latest_attempt_jobs, source.run_id, run_id=pool.run_id, run_attempt=pool.run_attempt,
+            runner_name=pool.runner_name, job_name=pool.job,
+            started_at=pool.started_at, completed_at=pool.completed_at,
+        )
+        return [job] if job is not None else []
+    candidates = [
+        job for job in report.latest_attempt_jobs
+        if (job.source_run_id or source.run_id) == pool.run_id and job.run_attempt == pool.run_attempt
+        and job.conclusion != "skipped"
+    ]
+    prefix, _, suffix = pool.pool.partition(":")
+    for key in (pool.pool, f"{prefix} ({suffix})", prefix):
+        if matches := [job for job in candidates if job.name == key]:
+            return matches
+    # The workflow key can differ in case from its displayed job. A matrix
+    # family sharing the key is ambiguous even when one entry has no suffix.
+    family = [job for job in candidates if job.name.casefold().split(" (", 1)[0] == prefix.casefold()]
+    return family if len(family) == 1 and family[0].name.casefold() == prefix.casefold() else []
+
+
 def parse_operation_markers(log: str) -> list[tuple[datetime, OperationMarker]]:
     """Parse validated [ci-esta-op] markers from an already-read GitHub Actions job log."""
     if OPERATION_MARKER_PREFIX not in log:
@@ -579,10 +606,10 @@ def _interpret_cache_operation(
         else:
             if restore_match is not None:
                 dur = item.restore_seconds if item.restore_seconds is not None else restore_match.wall_seconds
-                explicit.append((restore_match, item.restore_seconds, None, dur))
+                explicit.append((restore_match, dur, None, dur))
             if save_match is not None:
                 dur = item.save_seconds if item.save_seconds is not None else save_match.wall_seconds
-                explicit.append((save_match, None, item.save_seconds, dur))
+                explicit.append((save_match, None, dur, dur))
         if explicit:
             return [
                 (
@@ -788,3 +815,11 @@ def interpret_workloads(
         run_scoped_operations=run_ops,
         activities=_sort_activities(all_activities),
     )
+
+
+def workload_jobs(report: CiObservabilityReportV1) -> dict[int, JobWorkload]:
+    """Keep partial reports useful when their provenance cannot identify a workload."""
+    try:
+        return interpret_workloads(report).jobs
+    except ValidationError:
+        return {}

@@ -79,6 +79,19 @@ def main(argv: list[str] | None = None) -> int:
     render.add_argument("report", type=Path)
     render.add_argument("--markdown", required=True, type=Path)
     render.add_argument("--prometheus", required=True, type=Path)
+    diagnose = commands.add_parser(
+        "diagnose",
+        help="Compute structured per-phase CPU, duration and bottleneck diagnostics from a saved JSON report",
+    )
+    diagnose.add_argument("report", type=Path)
+    diagnose.add_argument("--output", type=Path, default=None, help="Optional JSON output path; prints to stdout when omitted")
+    diagnose.add_argument(
+        "--phase-override",
+        action="append",
+        default=[],
+        metavar="STEP=PHASE",
+        help="Explicitly map a step name to setup, work, wait, teardown, or unknown; repeat for multiple steps",
+    )
     commands.add_parser(
         "lanes", add_help=False, help="Show the lanes, where each came from, and why a plan runs or skips them"
     )
@@ -146,6 +159,29 @@ def main(argv: list[str] | None = None) -> int:
         for path, content in ((args.markdown, render_markdown(report)), (args.prometheus, render_prometheus(report))):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+        return 0
+    if args.command == "diagnose":
+        from ci_esta.ci_observability.bottlenecks import StepPhase, analyze_report
+
+        overrides: dict[str, StepPhase] = {}
+        for item in args.phase_override:
+            step_name, sep, raw_phase = item.partition("=")
+            if not sep or not step_name:
+                print(f"ci-esta diagnose: invalid --phase-override {item!r}; expected STEP=PHASE", file=sys.stderr)
+                return 2
+            try:
+                overrides[step_name] = StepPhase(raw_phase.strip().lower())
+            except ValueError:
+                valid = ", ".join(phase.value for phase in StepPhase)
+                print(f"ci-esta diagnose: unknown phase {raw_phase!r}; expected one of {valid}", file=sys.stderr)
+                return 2
+        report = CiObservabilityReportV1.model_validate_json(args.report.read_bytes())
+        payload = analyze_report(report, step_phase_overrides=overrides).model_dump_json(indent=2) + "\n"
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(payload, encoding="utf-8")
+        else:
+            print(payload, end="")
         return 0
     # Credentials stay in environment/process memory; the CLI never accepts or prints a token.
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")

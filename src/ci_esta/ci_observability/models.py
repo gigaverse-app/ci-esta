@@ -39,6 +39,21 @@ class TimingStatus(StrEnum):
     NOT_TIMED = "not_timed"
 
 
+class CpuScope(StrEnum):
+    JOB = "job"
+    STEP = "step"
+    UNKNOWN = "unknown"
+
+
+class CpuSource(StrEnum):
+    PROVIDER_TELEMETRY = "provider_telemetry"
+    JOB_COUNTER = "job_counter"
+    RESOURCE_LOG = "resource_log"
+    PROMETHEUS = "prometheus"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
+
+
 class GateKind(StrEnum):
     ACTIONS_JOB = "actions_job"
     COMMIT_STATUS = "commit_status"
@@ -210,6 +225,25 @@ class ObservedStepV1(GitHubStepV1):
     wall_seconds: float | None
 
 
+class StepCpuAllocation(BaseModel):
+    """Measured CPU usage scoped to one observed step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    step_number: int = Field(ge=1)
+    step_name: str | None = None
+    covered_seconds: float = Field(default=0.0, ge=0)
+    used_core_seconds: float | None = Field(default=None, ge=0)
+    peak_sampled_cores: float | None = Field(default=None, ge=0)
+    source: CpuSource = CpuSource.UNKNOWN
+
+    @property
+    def average_cores(self) -> float | None:
+        if self.used_core_seconds is None or self.covered_seconds <= 0:
+            return None
+        return round(self.used_core_seconds / self.covered_seconds, 3)
+
+
 class RunnerCpuAllocation(BaseModel):
     """Whole job reservation; usage is known only for covered counter intervals."""
     pool: str
@@ -218,6 +252,13 @@ class RunnerCpuAllocation(BaseModel):
     covered_seconds: float = 0
     used_core_seconds: float | None = None
     peak_sampled_cores: float | None = None
+    coverage_scope: CpuScope | None = None
+    source: CpuSource | None = None
+    peak_scope: CpuScope | None = None
+    peak_step_number: int | None = Field(default=None, ge=1)
+    peak_step_name: str | None = None
+    peak_source: CpuSource | None = None
+    steps: list[StepCpuAllocation] = Field(default_factory=list)
 
     @computed_field
     @property
