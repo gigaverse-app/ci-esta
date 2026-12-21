@@ -5,6 +5,15 @@ Use `gigaverse-app/ci-esta/actions/ci-observability@v1` for reports. All actions
 this toolkit or a Python package installation to load an action. Actions that
 analyze your project still need your project's checkout.
 
+## Which retry do I need?
+
+| Situation | Use |
+| --- | --- |
+| A Playwright case flakes while the job is still running | Playwright’s built-in `retries` |
+| A long browser job failed or timed out and the same build is still available | [Resume a Playwright run with `test-recovery`](../actions/test-recovery/README.md) |
+| A new commit might fix a red test | [Run previously failing files first](failed-first.md) |
+| A whole job already passed and its inputs still match | [Reuse successful job evidence](evidence-reuse.md) |
+
 ## Availability and pinning
 
 For scheduled full validation, use [`weekly-checkpoint`](weekly-checkpoints.md).
@@ -98,6 +107,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/lint-ci-code@v1` | [lint-ci-code](../actions/lint-ci-code/action.yml) |
 | `gigaverse-app/ci-esta/actions/native-windows-git@v1` | [native-windows-git](../actions/native-windows-git/action.yml) |
 | `gigaverse-app/ci-esta/actions/observe-deployment@v1` | [observe-deployment](../actions/observe-deployment/action.yml) |
+| `gigaverse-app/ci-esta/actions/test-recovery@v1` | [test-recovery](../actions/test-recovery/README.md) |
 | `gigaverse-app/ci-esta/actions/plan-pytest-shards@v1` | [plan-pytest-shards](../actions/plan-pytest-shards/action.yml) |
 | `gigaverse-app/ci-esta/actions/plan-runner-pools@v1` | [plan-runner-pools](../actions/plan-runner-pools/action.yml) |
 | `gigaverse-app/ci-esta/actions/postgres-client@v1` | [postgres-client](../actions/postgres-client/action.yml) |

@@ -7,3 +7,7 @@ dependencies:
     inputs: ["//actions/observe-deployment/run.mjs"]
     kind: import
     reason: The test launches the deployment observer in a child Node process with a temporary gh executable and output files.
+  - readers: ["test-recovery.test.mjs"]
+    inputs: ["//actions/test-recovery/*.mjs", "//actions/test-recovery/recover.py"]
+    kind: import
+    reason: Playwright exercises the reporter and Python recovery CLI in isolated child processes.
