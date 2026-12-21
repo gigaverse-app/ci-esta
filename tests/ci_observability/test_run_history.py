@@ -46,7 +46,7 @@ def test_jobs_of_many_runs_take_one_query_per_hundred_runs(api, runs):
     for run_id in range(1, 251):
         api.add(run_id, [job(run_id * 10), job(run_id * 10 + 1, "deploy", "skipped")])
     rows, err = runs(*SINCE)
-    assert [row["id"] for row in rows] == list(range(250, 0, -1))
+    assert [row["run"]["id"] for row in rows] == list(range(250, 0, -1))
     assert {len(row["jobs"]) for row in rows} == {2}
     assert api.queries == {"jobs": 3} and len(api.requests) == 3
     assert "250 runs (0 from cache), 500 jobs" in err
@@ -72,8 +72,7 @@ def test_facts_that_were_not_read_are_absent_rather_than_empty(api, runs):
     assert not {"steps", "labels", "runner_name", "created_at"} & first["jobs"][0].keys()
     # GraphQL cannot say which attempt ran a job, so only a run with one attempt states it.
     assert first["jobs"][0]["run_attempt"] == 1
-    assert rerun["run_attempt"] == 2 and "run_attempt" not in rerun["jobs"][0]
-    assert "node_id" not in first
+    assert rerun["run"]["run_attempt"] == 2 and "run_attempt" not in rerun["jobs"][0]
     (listed, _), _ = runs(*SINCE, "--no-jobs")
     assert "jobs" not in listed
 
@@ -99,7 +98,7 @@ def test_a_query_github_stops_is_repeated_in_smaller_batches(api, runs):
         api.add(run_id, [job(run_id)])
     api.slow_above = 20
     rows, _ = runs(*SINCE)
-    assert [row["jobs"][0]["id"] for row in rows] == [row["id"] for row in rows] == list(range(80, 0, -1))
+    assert [row["jobs"][0]["id"] for row in rows] == [row["run"]["id"] for row in rows] == list(range(80, 0, -1))
     assert api.batches == [80, 40, 20, 20, 40, 20, 20]
 
 
@@ -108,7 +107,7 @@ def test_a_period_with_more_runs_than_one_listing_serves_is_complete(api, runs):
         # Several runs per second, so windows meet inside one second.
         api.add(run_id, [], created=CREATED + timedelta(seconds=run_id // 7))
     rows, _ = runs(*SINCE, "--no-jobs")
-    assert [row["id"] for row in rows] == list(range(2300, 0, -1))
+    assert [row["run"]["id"] for row in rows] == list(range(2300, 0, -1))
     assert len(api.requests) <= 25
     api.requests.clear()
     assert len(runs(*SINCE, "--no-jobs", "--limit", "150")[0]) == 150
@@ -136,7 +135,7 @@ def test_a_rerun_replaces_the_cached_jobs(api, runs, tmp_path, by_id):
     assert [item["id"] for item in runs(*selection)[0][0]["jobs"]] == [10]
     api.add(1, [job(10, conclusion="failure"), job(11)], attempt=2)
     (row,), err = runs(*selection)
-    assert [item["id"] for item in row["jobs"]] == [10, 11] and row["conclusion"] == "success"
+    assert [item["id"] for item in row["jobs"]] == [10, 11] and row["run"]["conclusion"] == "success"
     assert "(0 from cache)" in err
 
 
@@ -161,10 +160,10 @@ def test_run_ids_report_missing_runs_and_keep_their_order(api, runs, tmp_path):
     for run_id in (1, 2, 3):
         api.add(run_id, [job(run_id * 10)])
     rows, err = runs(*id_file(tmp_path, 3, 404, 1, 3))
-    assert [row["id"] for row in rows] == [3, 1]
+    assert [row["run"]["id"] for row in rows] == [3, 1]
     assert "1 not found" in err
-    assert (rows[0]["path"], rows[0]["conclusion"]) == (".github/workflows/ci.yml", "success")
-    assert "run_attempt" not in rows[0], "GraphQL does not say how often a run was attempted"
+    assert (rows[0]["run"]["path"], rows[0]["run"]["conclusion"]) == (".github/workflows/ci.yml", "success")
+    assert "run_attempt" not in rows[0]["run"], "GraphQL does not say how often a run was attempted"
     assert api.requests == []
 
 
@@ -172,7 +171,7 @@ def test_run_ids_fall_back_to_rest_when_github_changes_its_id_format(api, runs, 
     api.add(1, [job(10)])
     api.runs[1]["node_id"] = "WFR_new_format"
     rows, err = runs(*id_file(tmp_path, 1, 404), "--no-jobs")
-    assert [row["id"] for row in rows] == [1]
+    assert [row["run"]["id"] for row in rows] == [1]
     assert "asking REST instead, 2 requests" in err
     (row,), _ = runs(*id_file(tmp_path, 1))
     assert row["jobs"][0]["id"] == 10
@@ -238,6 +237,16 @@ def test_a_secondary_limit_is_waited_out(path, status, body, headers, waited):
     with metered(lambda request: next(answers), notes, clock) as client:
         assert client.post(path, json={"query": "{}"}).json() == {"data": {}}
     assert clock.now == waited and len(notes) == 1
+
+
+def test_the_lowest_allowance_seen_is_reported():
+    answers = iter("1360 4814 1355".split())
+    transport = MeteredTransport(httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"x-ratelimit-remaining": next(answers)}, json={"data": {}})))
+    with httpx.Client(transport=transport, base_url="https://api.github.test") as client:
+        for expected in (1360, 1360, 1355):
+            client.post("/graphql")
+            assert transport.remaining == {"graphql": expected}
 
 
 def test_a_secondary_limit_that_never_lifts_stops_the_command():

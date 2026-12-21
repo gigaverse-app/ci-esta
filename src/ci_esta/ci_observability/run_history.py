@@ -22,10 +22,10 @@ from threading import Lock
 from typing import Any, Literal, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ci_esta.ci_observability.github import GitHubActionsClient, GitHubGraphQLError
-from ci_esta.ci_observability.models import GitHubJobV1, GitHubPullRequestV1, GitHubRunV1
+from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunJobsV1, GitHubRunV1, RunWithoutAttemptV1
 from ci_esta.testing.persistence import write_atomic_text
 
 T = TypeVar("T")
@@ -54,40 +54,6 @@ class JobDetail(StrEnum):
         return levels.index(self) >= levels.index(other)
 
 
-class RunHistoryV1(BaseModel):
-    """
-    One run in the output of `ci-esta runs`.
-
-    The REST listing and GraphQL know different facts about a run, and each job detail level reads
-    different facts about a job. A field that was not read is left unset and out of the output, so
-    a reader can tell "not collected" from a value GitHub reports as null.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    repository: str
-    id: int
-    node_id: str = Field(exclude=True)
-    name: str
-    path: str | None = None
-    display_title: str | None = None
-    event: str | None = None
-    status: str
-    conclusion: str | None = None
-    head_branch: str | None = None
-    head_sha: str
-    pull_requests: list[GitHubPullRequestV1] = Field(default_factory=list)
-    run_attempt: int | None = None
-    created_at: datetime
-    run_started_at: datetime | None = None
-    updated_at: datetime
-    jobs: list[GitHubJobV1] | None = None
-
-    @classmethod
-    def from_listing(cls, repository: str, run: GitHubRunV1) -> RunHistoryV1:
-        return cls.model_validate({**run.model_dump(exclude_unset=True), "repository": repository})
-
-
 class CachedJobsV1(BaseModel):
     """`updated_at` is the run's own: a rerun changes it, so an older entry stops matching."""
 
@@ -100,27 +66,27 @@ class CachedJobsV1(BaseModel):
 
 
 class JobCache:
-    """One file per finished run. An unreadable or outdated file is a miss, never an error."""
+    """One repository's jobs, one file per finished run. An unreadable or outdated file is a miss, never an error."""
 
     def __init__(self, folder: Path) -> None:
         self._folder = folder
 
-    def load(self, run: RunHistoryV1, detail: JobDetail) -> list[GitHubJobV1] | None:
+    def load(self, run: GitHubRunV1, detail: JobDetail) -> list[GitHubJobV1] | None:
         try:
             entry = CachedJobsV1.model_validate_json(self._path(run).read_bytes())
         except (OSError, ValidationError):
             return None
         return entry.jobs if entry.updated_at == run.updated_at and entry.detail.includes(detail) else None
 
-    def store(self, run: RunHistoryV1, detail: JobDetail, jobs: list[GitHubJobV1]) -> None:
+    def store(self, run: GitHubRunV1, detail: JobDetail, jobs: list[GitHubJobV1]) -> None:
         # A rerun can start between reading the run and reading its jobs.
-        if run.status != "completed" or any(job.status != "completed" for job in jobs):
+        if run.updated_at is None or run.status != "completed" or any(job.status != "completed" for job in jobs):
             return
         entry = CachedJobsV1(version=1, updated_at=run.updated_at, detail=detail, jobs=jobs)
         write_atomic_text(entry.model_dump_json(exclude_unset=True), self._path(run))
 
-    def _path(self, run: RunHistoryV1) -> Path:
-        return self._folder / run.repository.lower() / f"{run.id}.json"
+    def _path(self, run: GitHubRunV1) -> Path:
+        return self._folder / f"{run.id}.json"
 
 
 class RunHistoryCollector:
@@ -136,7 +102,7 @@ class RunHistoryCollector:
         self.points = 0
         self.reused = 0
 
-    def runs_by_id(self, run_ids: Sequence[int]) -> list[RunHistoryV1]:
+    def runs_by_id(self, run_ids: Sequence[int]) -> list[GitHubRunV1]:
         """Read runs known only by ID, leaving out any that do not exist."""
         owner, name = self._client.repository.split("/")
         repository_id = self._query(REPOSITORY_QUERY, {"owner": owner, "name": name})["repository"]["databaseId"]
@@ -150,9 +116,14 @@ class RunHistoryCollector:
         self._notify(f"no run matched its computed GraphQL ID; asking REST instead, {len(run_ids)} requests")
         return [run for run in self._parallel(self._run_from_rest, run_ids, self._concurrency) if run is not None]
 
-    def with_jobs(self, runs: Sequence[RunHistoryV1], detail: JobDetail) -> list[RunHistoryV1]:
+    def with_jobs(self, runs: Sequence[GitHubRunV1], detail: JobDetail) -> list[GitHubRunJobsV1]:
+        """
+        Add the jobs of every attempt. GraphQL knows fewer facts about a job than REST, and each
+        detail level reads different ones. A fact that was not read stays unset, so a reader who
+        excludes unset fields can tell "not collected" from a value GitHub reports as null.
+        """
         jobs: dict[int, list[GitHubJobV1]] = {}
-        todo: list[RunHistoryV1] = []
+        todo: list[GitHubRunV1] = []
         for run in runs:
             if (cached := self._cache.load(run, detail)) is None:
                 todo.append(run)
@@ -164,19 +135,19 @@ class RunHistoryCollector:
         for run, found in fetched:
             self._cache.store(run, detail, found)
             jobs[run.id] = found
-        return [run.model_copy(update={"jobs": jobs[run.id]}) for run in runs]
+        return [GitHubRunJobsV1(run=run, jobs=jobs[run.id]) for run in runs]
 
-    def uncached(self, runs: Sequence[RunHistoryV1], detail: JobDetail) -> int:
+    def uncached(self, runs: Sequence[GitHubRunV1], detail: JobDetail) -> int:
         return sum(self._cache.load(run, detail) is None for run in runs)
 
-    def _from_rest(self, runs: Sequence[RunHistoryV1]) -> Iterator[tuple[RunHistoryV1, list[GitHubJobV1]]]:
-        def read(run: RunHistoryV1) -> tuple[RunHistoryV1, list[GitHubJobV1]]:
+    def _from_rest(self, runs: Sequence[GitHubRunV1]) -> Iterator[tuple[GitHubRunV1, list[GitHubJobV1]]]:
+        def read(run: GitHubRunV1) -> tuple[GitHubRunV1, list[GitHubJobV1]]:
             return run, self._client.list_jobs(run.id, include_all_attempts=True)
 
         return self._parallel(read, runs, self._concurrency)
 
-    def _from_graphql(self, runs: Sequence[RunHistoryV1],
-                      detail: JobDetail) -> Iterator[tuple[RunHistoryV1, list[GitHubJobV1]]]:
+    def _from_graphql(self, runs: Sequence[GitHubRunV1],
+                      detail: JobDetail) -> Iterator[tuple[GitHubRunV1, list[GitHubJobV1]]]:
         """Yield each run once everything asked about its jobs has arrived."""
         listed = self._connections(JOBS_QUERY, [run.node_id for run in runs], RUN_BATCH,
                                    lambda node: node["checkSuite"]["checkRuns"], self._concurrency)
@@ -236,18 +207,19 @@ class RunHistoryCollector:
         finally:
             pool.shutdown(cancel_futures=True)
 
-    def _run(self, node: dict[str, Any]) -> RunHistoryV1:
+    @staticmethod
+    def _run(node: dict[str, Any]) -> RunWithoutAttemptV1:
         suite, workflow, file = node["checkSuite"], node["workflow"], node["file"]
-        return RunHistoryV1(
-            repository=self._client.repository, id=node["databaseId"], node_id=node["id"], name=workflow["name"],
+        return RunWithoutAttemptV1(
+            id=node["databaseId"], node_id=node["id"], name=workflow["name"],
             path=file["path"] if file else None, event=node["event"], status=suite["status"].lower(),
             conclusion=_lower(suite["conclusion"]), head_branch=suite["branch"]["name"] if suite["branch"] else None,
             head_sha=suite["commit"]["oid"], created_at=node["createdAt"], updated_at=node["updatedAt"],
         )
 
-    def _run_from_rest(self, run_id: int) -> RunHistoryV1 | None:
+    def _run_from_rest(self, run_id: int) -> GitHubRunV1 | None:
         try:
-            return RunHistoryV1.from_listing(self._client.repository, self._client.get_run(run_id))
+            return self._client.get_run(run_id)
         except httpx.HTTPStatusError as error:
             if error.response.status_code == 404:
                 return None
@@ -273,7 +245,7 @@ def _msgpack_integer(value: int) -> bytes:
     return bytes([marker]) + value.to_bytes(size, "big")
 
 
-def _job(run: RunHistoryV1, check: dict[str, Any], steps: list[dict[str, Any]] | None) -> GitHubJobV1:
+def _job(run: GitHubRunV1, check: dict[str, Any], steps: list[dict[str, Any]] | None) -> GitHubJobV1:
     """A GraphQL check run in REST's vocabulary, setting only the fields GraphQL has."""
     job = {"id": check["databaseId"], **_timing(check)}
     if run.run_attempt == 1:

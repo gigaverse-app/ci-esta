@@ -16,7 +16,8 @@ import httpx
 
 from ci_esta.ci_observability.github import GitHubActionsClient, GitHubGraphQLError, token_from_environment
 from ci_esta.ci_observability.github_limits import GitHubRateLimitError, MeteredTransport
-from ci_esta.ci_observability.run_history import JobCache, JobDetail, RunHistoryCollector, RunHistoryV1
+from ci_esta.ci_observability.models import GitHubRunJobsV1
+from ci_esta.ci_observability.run_history import JobCache, JobDetail, RunHistoryCollector
 from ci_esta.timing import parse_iso_utc
 
 PROG = "ci-esta runs"
@@ -85,8 +86,8 @@ def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None
     started = perf_counter()
     meter = MeteredTransport(transport, notify=note)
     client = GitHubActionsClient(args.repository, token, args.api_url, transport=meter)
-    collector = RunHistoryCollector(client, JobCache(args.cache_dir / (urlsplit(args.api_url).hostname or "")),
-                                    concurrency=args.concurrency, notify=note)
+    cache = JobCache(args.cache_dir / (urlsplit(args.api_url).hostname or "") / args.repository.lower())
+    collector = RunHistoryCollector(client, cache, concurrency=args.concurrency, notify=note)
     missing = 0
     try:
         if args.run_ids:
@@ -94,24 +95,27 @@ def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None
             runs = collector.runs_by_id(wanted)
             missing = len(wanted) - len(runs)
         else:
-            listed = client.runs_created_between(
+            runs = client.runs_created_between(
                 args.since, args.until or datetime.now(timezone.utc), workflow=args.workflow, limit=args.limit,
                 concurrency=args.concurrency, **filters)
-            runs = [RunHistoryV1.from_listing(args.repository, run) for run in listed]
-        if not args.no_jobs:
+        if args.no_jobs:
+            collected = [GitHubRunJobsV1(run=run, jobs=[]) for run in runs]
+        else:
             if args.detail is JobDetail.RUNNERS and (needed := collector.uncached(runs, args.detail)):
                 left = f"{meter.remaining['core']} left" if "core" in meter.remaining else "allowance not read yet"
                 note(f"--runners will make at least {needed} REST requests ({left})")
-            runs = collector.with_jobs(runs, args.detail)
+            collected = collector.with_jobs(runs, args.detail)
     except (GitHubRateLimitError, GitHubGraphQLError, httpx.HTTPError, ValueError) as error:
         note(f"{error}\nNothing was printed. Runs already read are cached: the same command continues from there.")
         note(spend(meter, collector, perf_counter() - started))
         return 1
     finally:
         client.close()
-    for run in runs:
-        print(json.dumps(run.model_dump(mode="json", exclude_unset=True)))
-    note(f"{len(runs)} runs ({collector.reused} from cache), {sum(len(run.jobs or []) for run in runs)} jobs"
+    for item in collected:
+        row = item.model_dump(mode="json", exclude_unset=True, exclude={"jobs"} if args.no_jobs else None)
+        print(json.dumps({"repository": args.repository, **row}))
+    jobs = "" if args.no_jobs else f" ({collector.reused} from cache), {sum(len(item.jobs) for item in collected)} jobs"
+    note(f"{len(runs)} runs{jobs}"
          + (f", {missing} not found" if missing else ""))
     note(spend(meter, collector, perf_counter() - started))
     return 0

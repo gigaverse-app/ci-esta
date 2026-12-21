@@ -18,7 +18,8 @@ export GH_TOKEN="$(gh auth token)"
 ci-esta runs --repository OWNER/NAME --since 7d --steps > runs.jsonl
 ```
 
-Each output line is one run with its jobs. The [agent skill](../skills/ci-esta/SKILL.md#investigate-ci-efficiency-across-many-runs)
+Each output line is one run with its jobs: `{"repository": ..., "run": {...}, "jobs": [...]}`, in the vocabulary of
+GitHub's REST API. The [agent skill](../skills/ci-esta/SKILL.md#investigate-ci-efficiency-across-many-runs)
 has ready queries for the slowest jobs and steps, cancelled and superseded work, repeated failures and queue time.
 
 | Read | Adds | Cost |

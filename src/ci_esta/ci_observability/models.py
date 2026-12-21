@@ -180,6 +180,12 @@ class GitHubPullRequestV1(BaseModel):
     number: int
 
 
+class RunWithoutAttemptV1(GitHubRunV1):
+    """A run read through GraphQL, which does not say how often the run was attempted."""
+
+    run_attempt: int | None = None
+
+
 class GitHubPRRepositoryV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     full_name: str

@@ -70,7 +70,8 @@ human keeps merging, required-check settings, runner groups and secrets.
   --exit-status` spends REST requests, 5,000 an hour, shared by every session signed in as the same user. If `gh`
   reports a rate limit, read `x-ratelimit-remaining` and `x-ratelimit-reset` from a real response, `gh api -i user`,
   and wait until then instead of retrying. Do not trust `gh api rate_limit`: it can show a different counter from the
-  one that refuses calls. GraphQL has its own headers: `gh api graphql -i -f query='{viewer{login}}'`.
+  one that refuses calls. GraphQL has its own headers: `gh api graphql -i -f query='{viewer{login}}'`. Its answers can
+  alternate between two counters; go by the lower.
 
 ## Investigate CI efficiency across many runs
 
@@ -79,11 +80,11 @@ per request, finished runs cached, so ask about the full period and all workflow
 
 ```bash
 export GH_TOKEN="$(gh auth token)"
-ci-esta runs --repository "$REPO" --since 7d --steps > runs.jsonl    # one JSON object per run
+ci-esta runs --repository "$REPO" --since 7d --steps > runs.jsonl    # one line per run: {repository, run, jobs}
 cat > ci.jq <<'EOF'
 def secs(a; b): (b | fromdate) - (a | fromdate);
 def pct(p): sort | .[((length - 1) * p) | round];
-def work: .path as $path | .jobs | unique_by([.name, .started_at, .completed_at])[]
+def work: .run.path as $path | .jobs | unique_by([.name, .started_at, .completed_at])[]
   | select(.conclusion != "skipped" and .steps != [] and .started_at and .completed_at) | . + {path: $path};
 def rank: group_by(.k) | map({k: .[0].k, n: length, s: map(.s)}) | sort_by(-(.s | add))[:20][]
   | [(.s | add), .n, (.s | pct(.5)), (.s | pct(.9)), .k] | @tsv;
@@ -100,12 +101,12 @@ ask '.[] | work | {k: "\(.path) \(.name)", s: secs(.started_at; .completed_at)}'
 ask '.[] | work | .name as $job | .steps[] | select(.started_at and .completed_at)
   | {k: "\($job) / \(.name)", s: secs(.started_at; .completed_at)}'
 # How long does a workflow take from start to finish?
-ask '.[] | select(.run_attempt == 1 and .conclusion == "success") | {k: .path, s: secs(.run_started_at; .updated_at)}'
+ask '.[].run | select(.run_attempt == 1 and .conclusion == "success") | {k: .path, s: secs(.run_started_at; .updated_at)}'
 # How much runner time went to cancelled and failed runs?
-ask '.[] | .conclusion as $end | select($end == "cancelled" or $end == "failure") | work
+ask '.[] | .run.conclusion as $end | select($end == "cancelled" or $end == "failure") | work
   | {k: "\($end) \(.path)", s: secs(.started_at; .completed_at)}'
 # Which pull request runs kept going after a newer push, and for how long?
-ask 'map(select(.event == "pull_request")) | group_by([.path, .head_branch])[] | sort_by(.created_at) | . as $r
+ask 'map(.run | select(.event == "pull_request")) | group_by([.path, .head_branch])[] | sort_by(.created_at) | . as $r
   | range(length - 1) | select($r[. + 1].created_at < $r[.].updated_at)
   | {k: $r[.].path, s: secs($r[. + 1].created_at; $r[.].updated_at)}'
 # Which steps fail repeatedly? The count is the number of failures.
@@ -118,9 +119,9 @@ Which jobs decide the wait: take a run near the median and run `ci-esta report -
 
 What the fields mean:
 
-- `created_at` on a run is when it was triggered; `run_started_at` is when its latest attempt began. A job's
+- `run.created_at` is when the run was triggered; `run.run_started_at` is when its latest attempt began. A job's
   `created_at` is when it was queued, after the jobs it needs, so `started_at - created_at` is the wait for a runner.
-- Group workflows by `path`. `name` changes from run to run when a workflow sets `run-name`.
+- Group workflows by `run.path`. `run.name` changes from run to run when a workflow sets `run-name`.
 - An absent field was not read; `null` means GitHub has no value. After "re-run failed jobs", the new attempt repeats
   the jobs it kept, with the same times: `work` counts each once.
 - A job with `steps: []` never ran: it was skipped, cancelled while queued, or is a check that an action added, such as
@@ -133,7 +134,7 @@ Choose the runs that matter, by filter or by ID, and use `--runners`, which incl
 first, and reads about 10 runs per second, faster than `--steps` (about 10 jobs per second) while REST requests last:
 
 ```bash
-jq -r 'select(.path == ".github/workflows/ci.yml" and .conclusion == "success") | .id' runs.jsonl | head -100 \
+jq -r '.run | select(.path == ".github/workflows/ci.yml" and .conclusion == "success") | .id' runs.jsonl | head -100 \
   | ci-esta runs --repository "$REPO" --run-ids - --runners > runners.jsonl
 # How long do jobs wait for a runner, by runner label?
 ask '.[] | work | {k: (.labels | join(",")), s: secs(.created_at; .started_at)}' runners.jsonl

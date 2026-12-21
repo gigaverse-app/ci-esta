@@ -24,8 +24,8 @@ class MeteredTransport(httpx.BaseTransport):
     Wrap a transport for a command that makes many requests, from many threads.
 
     GitHub has two kinds of limit. A secondary limit reacts to bursts and passes in seconds or
-    minutes, so every thread waits and the request is repeated. A primary allowance refills once an hour, so
-    this stops and reports when. Numbers come from each response's `x-ratelimit-*` headers.
+    minutes, so every thread waits and the request is repeated. A primary allowance refills once an
+    hour, so this stops and reports when. Numbers come from each response's `x-ratelimit-*` headers.
     """
 
     def __init__(self, inner: httpx.BaseTransport | None = None, *, notify: Callable[[str], None] = lambda _: None,
@@ -76,7 +76,8 @@ class MeteredTransport(httpx.BaseTransport):
         with self._lock:
             self.requests[resource] += 1
             if (remaining := response.headers.get("x-ratelimit-remaining")) is not None:
-                self.remaining[resource] = int(remaining)
+                # GitHub can answer from two counters for one account; the lower one refuses first.
+                self.remaining[resource] = min(int(remaining), self.remaining.get(resource, int(remaining)))
 
     @staticmethod
     def _limit(resource: str, response: httpx.Response) -> str | None:
