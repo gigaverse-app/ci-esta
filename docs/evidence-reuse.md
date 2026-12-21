@@ -182,3 +182,71 @@ CI on the same code is still running, finds no receipt, and executes every lane.
 Trigger Release Please with `workflow_run` after a successful push CI on `main`.
 `ci-esta adoption` reports `release-refresh-timing` when version-only reuse is
 enabled and Release Please runs on push.
+
+## Early Release Please scope classification
+
+`gigaverse-app/ci-esta/actions/release-scope@v1` classifies a Release Please
+pull request right after `actions/checkout` inside the existing planner job,
+before installing runtimes, restoring selector caches, or planning test shards.
+It runs with `actions/github-script` and the runner's standard-library Python
+3.11+, adds no runner job, and always fails closed to `release-only: 'false'`
+when anything is uncertain.
+
+```yaml
+# Requires contents: read and pull-requests: read.
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 2 # or 0 when the planner also needs full history
+- uses: gigaverse-app/ci-esta/actions/release-scope@v1
+  id: release
+  with:
+    profile: python # or 'services'
+    branch: release-please--branches--main
+```
+
+### Profiles
+
+- **`python`** reuses `actions/resolve-lane-evidence/release_version.py` directly.
+  The diff between the merge base and merge head must modify only regular
+  (`100644`) UTF-8 files from `pyproject.toml`, `uv.lock`,
+  `.release-please-manifest.json`, and optional `CHANGELOG.md`, with a strict
+  canonical SemVer (`X.Y.Z`) increase matching `[project].version`, the unique
+  editable/virtual root package in `uv.lock`, and `"."` in the manifest. Every
+  other byte of `pyproject.toml` and `uv.lock` (including dependencies, comments,
+  and formatting) must remain identical.
+- **`services`** validates a root `.release-please-manifest.json` whose keys are
+  exclusively `.releases/<service>` entries with an unchanged service set (no
+  services added or removed) and non-decreasing canonical SemVer values with at
+  least one strict increase. Every bumped service must modify its existing
+  regular `100644` `.releases/<service>/version.txt` to the exact matching
+  version string (optional trailing newline only) and may modify (`M`) or create
+  (`A`, for an already-registered service's first release) a regular `100644`
+  UTF-8 `.releases/<service>/CHANGELOG.md`. Any edit to `release-please-config.json`,
+  unbumped services, other files, file modes, symlinks, or binary blobs returns
+  `'false'`.
+
+### Verification and trust boundary
+
+`release-scope` returns `release-only: 'true'` only when all of the following hold:
+
+- First-attempt `pull_request` run (`GITHUB_RUN_ATTEMPT == 1`); pushes, schedules,
+  manual dispatches, workflow calls, and reruns return `'false'`.
+- Same-repository open PR (`head.repo` and `base.repo` match the repository)
+  targeting the live default branch from the exact configured `branch` head ref.
+- No `test:*` override label (such as `test:full`, `test:affected-deep`, or
+  `test:deep`) on either the triggering event payload or the live pull request.
+- Exact live SHA agreement across `pulls.get`, `repos.get`, `repos.getBranch`,
+  and local Git: `HEAD` equals the live `merge_commit_sha`, its exact parents
+  are `[base.sha, head.sha]`, `base.sha` matches the live default-branch tip,
+  and tracked working-tree status is clean. Shallow `fetch-depth: 1` checkouts,
+  direct head checkouts, dirty tracked files (such as a tracked `.test-impact/`
+  cache), stale runs, conflicts, and GitHub API errors all return `'false'`.
+
+**Trust boundary for callers.** `release-only: 'true'` proves only that the PR
+merge tree is a fresh, strictly bounded release-metadata transition on the
+expected Release Please branch. It does **not** prove base-branch CI freshness,
+issue or verify completion receipts, or replace packaging, distribution, or
+publication checks. Callers remain responsible for base-branch evidence or
+freshness policies, mandatory package/release checks, and gating on any
+workflow-specific override inputs or non-`test:*` labels.
+

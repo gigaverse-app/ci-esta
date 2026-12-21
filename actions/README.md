@@ -48,6 +48,7 @@ Each piece is matched to the shape of the shared work:
 | `pytest-failure-canary` | composite action | bounded whole-file retries from prior JUnit failures |
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
+| [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python` or `services`) |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
 For stale-rerun safety, first PR attempts use a PR-number concurrency group and
@@ -382,3 +383,28 @@ The exclusion list is copied locally when setting up the existing Semgrep
 wrapper. It adds no runner, registry request or separate scan. Version upgrades
 may change download and execution times; CI-esta measurements, rather than a
 zero-cost promise, determine their effect on the critical path.
+
+## `release-scope`
+
+Early fail-closed classifier for Release Please pull requests. Run it directly
+after `actions/checkout` (`fetch-depth: 2` or `0`) in the existing planner job
+with `contents: read` and `pull-requests: read` permissions; it uses only
+`actions/github-script@v9` and the runner's standard-library Python 3.11+ with
+no heavyweight installs or extra jobs.
+
+```yaml
+- uses: gigaverse-app/ci-esta/actions/release-scope@v1
+  id: release
+  with:
+    profile: python # 'python' or 'services'
+    branch: release-please--branches--main
+```
+
+`steps.release.outputs.release-only` is `'true'` only for first-attempt,
+same-repository, open `pull_request` runs targeting the live default branch
+from `branch`, with no `test:*` override labels, exact live `base`/`merge`/`head`
+SHA agreement against the live default-branch tip and local 2-parent merge
+checkout, and a strict release-metadata diff (`actions/resolve-lane-evidence/release_version.py`).
+Callers still own base-branch CI proof, freshness checks, packaging/publication
+validation, and any workflow-specific override inputs or non-`test:*` labels.
+See [Early Release Please scope classification](../docs/evidence-reuse.md#early-release-please-scope-classification).
