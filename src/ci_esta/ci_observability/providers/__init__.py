@@ -1,9 +1,18 @@
 """Only packaged providers can be selected. Workflow data never names code to import."""
 
+from collections.abc import Iterable
+
 from pydantic import ValidationError
 
 from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1, RunnerSkuRateV1
-from ci_esta.ci_observability.providers.base import PluginRate, ProviderEvidence
+from ci_esta.ci_observability.providers.base import (
+    JobEvidence,
+    PluginRate,
+    ProviderEvidence,
+    ResourceSample,
+    StepResourceEvidence,
+    clip_resource_samples,
+)
 from ci_esta.ci_observability.providers.jog import JogRate
 
 PLUGINS: dict[str, type[PluginRate]] = {JogRate.name: JogRate}
@@ -68,3 +77,49 @@ def read_evidence(report: CiObservabilityReportV1) -> list[ProviderEvidence]:
                 except ValidationError:
                     continue
     return result
+
+
+def evidence_jobs(evidence: Iterable[ProviderEvidence]) -> dict[int, JobEvidence]:
+    """Flatten provider-keyed evidence into a job-ID lookup; each job matches at most one provider."""
+    return {job_id: row for data in evidence for job_id, row in data.jobs.items()}
+
+
+def read_job_evidence(report: CiObservabilityReportV1) -> dict[int, JobEvidence]:
+    """Read all validated provider job observations from a saved report, offline."""
+    return evidence_jobs(read_evidence(report))
+
+
+def read_job_samples(report: CiObservabilityReportV1, job_id: int) -> tuple[ResourceSample, ...]:
+    """Read native provider interval samples for one job from a saved report, offline."""
+    for data in read_evidence(report):
+        if job_id in data.jobs:
+            return data.job_samples(job_id)
+    return ()
+
+
+def read_job_step_resources(report: CiObservabilityReportV1, job_id: int) -> tuple[StepResourceEvidence, ...]:
+    """Read native provider per-step resource summaries for one job from a saved report, offline."""
+    for data in read_evidence(report):
+        if job_id in data.jobs:
+            return data.job_step_resources(job_id)
+    return ()
+
+
+__all__ = [
+    "EXTENSION",
+    "PLUGINS",
+    "JobEvidence",
+    "PluginRate",
+    "ProviderEvidence",
+    "ResourceSample",
+    "StepResourceEvidence",
+    "clip_resource_samples",
+    "collect_evidence",
+    "evidence_jobs",
+    "parse_plugins",
+    "plugin_rate",
+    "read_evidence",
+    "read_job_evidence",
+    "read_job_samples",
+    "read_job_step_resources",
+]

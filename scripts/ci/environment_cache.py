@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -104,10 +105,11 @@ def main() -> None:
     root = Path(os.environ.get("CACHE_WORKING_DIRECTORY", ".")).resolve()
     args = os.environ.get("CACHE_SYNC_ARGS", "")
     if sys.argv[1] == "identity":
+        started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         key = identity(manifests=os.environ.get("CACHE_MANIFESTS", ""), sync_args=args,
                        root=root, variant=os.environ.get("CACHE_VARIANT", ""))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"key={key}\n")
+            output.write(f"key={key}\nstarted-at={started_at}\n")
     else:
         started = time.monotonic()
         usable = validate(root)

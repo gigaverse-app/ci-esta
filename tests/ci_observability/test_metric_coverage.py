@@ -163,6 +163,7 @@ def test_execution_falls_back_to_started_jobs_with_an_explicit_unit_and_scope():
     sticky = render_markdown(measured)
     assert "![executed: 1 job]" in sticky
     assert "includes setup, checks and reporting" in sticky
+    assert "Shard balance" not in sticky
     assert "Sharding &amp; runner efficiency" not in sticky
     assert "publish-shard-measurements" not in sticky
 
@@ -205,14 +206,62 @@ def test_jog_bills_each_attempt_before_summing_and_keeps_github_minutes():
 
 
 def test_plugins_can_use_different_billing_rules_in_one_report(monkeypatch):
-    from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, read_evidence
-    from ci_esta.ci_observability.providers.base import JobEvidence, ProviderEvidence
+    from ci_esta.ci_observability.providers import (
+        EXTENSION,
+        collect_evidence,
+        read_evidence,
+        read_job_samples,
+        read_job_step_resources,
+    )
+    from ci_esta.ci_observability.providers.base import (
+        JobEvidence,
+        ProviderEvidence,
+        ResourceSample,
+        StepResourceEvidence,
+    )
     from ci_esta.cli import main
 
+    class BlockJobEvidence(JobEvidence):
+        samples: list[ResourceSample] = []
+        steps: list[StepResourceEvidence] = []
+
+        def resource_samples(self) -> tuple[ResourceSample, ...]:
+            return tuple(self.samples)
+
+        def step_resources(self) -> tuple[StepResourceEvidence, ...]:
+            return tuple(self.steps)
+
     class BlockEvidence(ProviderEvidence):
+        jobs: dict[int, BlockJobEvidence] = {}
+
         @classmethod
         def collect(cls, repository, workflow, jobs):
-            return cls(jobs={job.job_id: JobEvidence(billed_cost_usd="0.05") for job in jobs})
+            return cls(
+                jobs={
+                    job.job_id: BlockJobEvidence(
+                        billed_cost_usd="0.05",
+                        samples=[
+                            ResourceSample(
+                                start_seconds=job.started_at.timestamp(),
+                                end_seconds=job.started_at.timestamp() + 30.0,
+                                avg_cores=2.5,
+                                step_number=1,
+                                step_name="Run",
+                            )
+                        ],
+                        steps=[
+                            StepResourceEvidence(
+                                step_number=1,
+                                step_name="Run",
+                                measured_seconds=30.0,
+                                avg_cores=2.5,
+                                peak_cores=2.5,
+                            )
+                        ],
+                    )
+                    for job in jobs
+                }
+            )
 
         def section(self, jobs):
             return ["Block provider measurements"]
@@ -254,6 +303,8 @@ def test_plugins_can_use_different_billing_rules_in_one_report(monkeypatch):
     replay = type(sample).model_validate_json(enriched.model_dump_json())
     assert replay.runner_cost.estimated_cost_usd == Decimal("0.05")
     assert read_evidence(replay) == [data]
+    assert len(read_job_samples(replay, sample.billing_jobs[0].job_id)) == 1
+    assert read_job_step_resources(replay, sample.billing_jobs[0].job_id)[0].peak_cores == pytest.approx(2.5)
     assert "Block provider measurements" in render_markdown(replay)
     job = sample.billing_jobs[0]
     jobs = [job.model_copy(update={"runner_labels": [label]}) for label in ["jog-8vcpu", "ubuntu-latest"]]

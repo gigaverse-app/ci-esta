@@ -36,7 +36,7 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
-from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, parse_plugins
+from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -47,6 +47,7 @@ from ci_esta.ci_observability.report import (
     sticky_snapshot,
 )
 from ci_esta.ci_observability.work_selection import WorkSelectionV1
+from ci_esta.ci_observability.workload import JobMarkers, parse_operation_markers, with_operation_markers
 
 GATE_SELECTORS_ADAPTER = TypeAdapter(list[GateSelectorV1])
 EXTENSIONS_ADAPTER = TypeAdapter(dict[str, JsonValue])
@@ -473,7 +474,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         from ci_esta.ci_observability.allocation import collect
         private = run_metadata.repository.private if run_metadata.repository else None
         evidence = collect_evidence(report, run_metadata.path, config.runner_sku_rates, private, config.pricing_plugins)
-        samples = {key: row for data in evidence.values() for key, row in data.jobs.items()}
+        samples = evidence_jobs(evidence.values())
         if evidence:
             extensions = {**report.extensions, EXTENSION: {
                 name: data.model_dump(mode="json") for name, data in evidence.items()
@@ -481,13 +482,21 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             cost = _runner_cost(report.billing_jobs, config.runner_sku_rates, private,
                                 pricing_plugins=config.pricing_plugins, evidence=samples)
             report = report.model_copy(update={"extensions": extensions, "runner_cost": cost})
+        job_markers: JobMarkers = {}
+
+        def read_job_log(job_id: int) -> str:
+            log = client.job_log(job_id, max_bytes=16 * 1024 * 1024)
+            if markers := parse_operation_markers(log):
+                job_markers[job_id] = markers
+            return log
+
         allocated_jobs = collect(report.billing_jobs, config.runner_sku_rates, os.environ.get("INPUT_RUNNER_PROMETHEUS_URL"),
                                  os.environ.get("INPUT_RUNNER_NAMESPACE") or "arc-runners",
                                  repository_private=private, evidence=samples,
                                  pricing_plugins=config.pricing_plugins,
                                  resource_steps=set(os.environ.get("INPUT_RUNNER_CPU_LOG_STEPS", "").splitlines()),
-                                 read_job_log=lambda job_id: client.job_log(job_id, max_bytes=16 * 1024 * 1024))
-        report = report.model_copy(update={"billing_jobs": allocated_jobs})
+                                 read_job_log=read_job_log)
+        report = with_operation_markers(report.model_copy(update={"billing_jobs": allocated_jobs}), job_markers)
         reference_to_record = _own_reference(report, config, run_metadata, observed_at)
     except Exception as error:
         report = build_unavailable_report(

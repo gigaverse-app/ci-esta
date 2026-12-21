@@ -34,9 +34,13 @@ jobs:
 The enabled plugin uses the [Jog API](https://usejog.com/docs/api/) only when
 a token is available. The reusable workflow passes the optional secret directly
 to the reporter. Keep it out of jobs executing untrusted code. The provider
-stores measurements in `extensions["ci-esta.runner-providers"]["jog"]` so
-`ci-esta render` can replay them offline. The reporter uses four workers and
-stops starting lookups after 12 seconds. Missing observations retain estimates.
+stores measurements (including native interval samples and per-step peaks) in
+`extensions["ci-esta.runner-providers"]["jog"]` so `ci-esta render` and generic
+evidence readers can replay them offline. Collection starts with one bounded
+repository list request, then fetches per-job resource samples for up to 24
+prioritized jobs across four workers within a 12-second budget, tripping a
+circuit breaker on auth, rate-limit, or repeated transport errors. Missing
+observations retain estimates and log fallbacks.
 
 
 - **Authoritative charges and resource telemetry (`GET /api/orgs/{org}/advice/runs?jobId=...`, route version 5):**

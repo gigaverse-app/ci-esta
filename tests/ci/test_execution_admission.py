@@ -39,15 +39,14 @@ def test_runtime_commands_have_selection_and_failure_fallback():
                 if not any(marker in command for marker in RUNTIME):
                     continue
                 admission = job.get("if", "") + " " + step.get("if", "")
-                if name == "quint":
-                    assert not job.get("needs"), "contract must remain independent of unrelated validation failures"
-                    assert "steps.selection.outcome != 'success'" in admission
-                    assert "!cancelled()" in admission
-                    assert any(item.get("id") == "selection" and item.get("uses") == "./actions/plan-work"
-                               for item in job["steps"])
-                else:
-                    assert "needs." in admission and "result != 'success'" in admission, (path.name, name, command)
+                assert "needs." in admission and "result != 'success'" in admission, (path.name, name, command)
                 assert "lanes" in admission, (path.name, name, command)
+                if name == "quint":
+                    # Quint shares `plan` to avoid duplicate planning while staying independent of
+                    # unrelated validation jobs (tests/compat/contracts/quality) and falling back if plan fails.
+                    assert job.get("needs") == "plan", "quint must depend only on plan"
+                    assert "!cancelled()" in admission
+                    assert not any(item.get("uses") == "./actions/plan-work" for item in job["steps"])
 
 
 def test_admission_names_only_configured_lanes():

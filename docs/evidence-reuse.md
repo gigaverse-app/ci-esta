@@ -58,12 +58,44 @@ CI-esta cannot infer external dependencies, changed services, floating container
 
 | Condition | Result |
 | --- | --- |
-| Same-repository automatic PR, matching receipt, passing first-attempt lane, evidence younger than 24 hours | Eligible for reuse |
+| Same-repository automatic PR (or first-attempt branch push with `reuse-after-merge: 'true'` and complete `input-paths`), matching receipt, passing first-attempt lane, evidence within `max-age-hours` (default 24h, bounded up to 168h) | Eligible for reuse |
 | Another lane failed or the overall workflow was cancelled | This lane can still prove its own completed work |
-| Missing receipt, failed/cancelled lane, stale or unrelated PR evidence | Execute the lane |
+| Missing receipt, failed/cancelled lane, stale, out-of-bounds `max-age-hours`, or unrelated PR evidence | Execute the lane |
 | Newer contradictory failure | Older evidence is revoked according to receipt/head ownership |
-| Explicit rerun, manual dispatch, schedule, fork PR | Execute the lane |
-| API unavailable | Conservative fallback |
+| Explicit rerun, manual dispatch, schedule, tag push, fork PR | Execute the lane |
+| API unavailable or search limit exceeded | Conservative fallback |
+
+### Bounded freshness (`max-age-hours`)
+
+`resolve-lane-evidence` defaults to `max-age-hours: '24'` so jobs that may depend
+on mutable external state, live services, floating container images, or security
+advisories stay conservative by default. For deterministic jobs with complete
+declared `input-paths` (such as unit, compatibility, and contract test suites),
+callers may opt into a longer window up to `168` hours (7 days, matching the
+weekly full-validation checkpoint cadence). Values `<= 0`, `> 168`, or non-numeric
+strings conservatively disable reuse and execute fresh. Do not raise
+`max-age-hours` on security inventory scans, live probes, or jobs with undeclared
+external dependencies.
+
+### Per-lane decision explanations (`decisions`)
+
+Every invocation emits a `decisions` JSON output mapping each lane key to its
+structured decision and logs one summary line per lane without extra API calls:
+
+- Reused lanes report exact provenance (`source`, `run_id`, `run_attempt`,
+  `head_sha`, `completed_at`, `age_hours`, `max_age_hours`, and `pull_request`
+  or `branch`).
+- Executed lanes report the specific observed `reason_code` and per-source detail
+  (such as `expired_candidates`, `receipt_mismatch`, `contradicted_pr_evidence`,
+  `contradicted_default_branch`, `revoked_by_older_rerun`, `unverified_pr_ownership`,
+  `fork_pull_request`, `non_branch_push`, `rerun_attempt`, `api_limit_exceeded`,
+  `rate_limited`, `job_inspection_limit`, or `inputs_mismatch_local`). Runs whose
+  jobs were not fetched (for example expired candidates) are explicitly marked
+  uninspected rather than claiming a receipt or ownership mismatch.
+
+The oldest matching job completion bounds reuse, so a later workflow update
+cannot renew an earlier result. If a job lacks its own timestamp the resolver
+uses the run timestamp. Invalid or future completion times require fresh work.
 
 `resolve-incremental-pr-base` is a separate lower-level action for scanners that accept a comparison base. It finds a proven successful ancestor of this PR, defaults to a 168-hour freshness window, and returns the supplied PR base when uncertain. It narrows a scan range; it does not justify skipping an entire test suite.
 
@@ -144,12 +176,13 @@ executes fresh on the push.
 
 A pull request's runs prove a lane only for that pull request. The default
 branch's own push runs execute its merged, trusted workflow, so CI-esta also
-accepts a successful first-attempt push run from the last 24 hours whose job
-carries the identical receipt: the same inputs, execution context and format.
-The newest such run decides, so a newer failure of that job for those inputs
-revokes older proof. This covers a release whose base pull request changed only
-documentation and so never ran the lane, while an earlier push proved the same
-inputs.
+accepts a successful first-attempt push run within `max-age-hours` (default 24h,
+bounded up to 168h) whose job carries the identical receipt: the same inputs,
+execution context and format. The newest such run decides, so a newer failure of
+that job for those inputs revokes older proof. Fork PRs, tag pushes, reruns,
+schedules, and manual dispatches never consume default-branch proof. This covers
+a release whose base pull request changed only documentation and so never ran
+the lane, while an earlier push proved the same inputs.
 
 ## Root Python release versions
 
@@ -182,3 +215,71 @@ CI on the same code is still running, finds no receipt, and executes every lane.
 Trigger Release Please with `workflow_run` after a successful push CI on `main`.
 `ci-esta adoption` reports `release-refresh-timing` when version-only reuse is
 enabled and Release Please runs on push.
+
+## Early Release Please scope classification
+
+`gigaverse-app/ci-esta/actions/release-scope@v1` classifies a Release Please
+pull request right after `actions/checkout` inside the existing planner job,
+before installing runtimes, restoring selector caches, or planning test shards.
+It runs with `actions/github-script` and the runner's standard-library Python
+3.11+, adds no runner job, and always fails closed to `release-only: 'false'`
+when anything is uncertain.
+
+```yaml
+# Requires contents: read and pull-requests: read.
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 2 # or 0 when the planner also needs full history
+- uses: gigaverse-app/ci-esta/actions/release-scope@v1
+  id: release
+  with:
+    profile: python # or 'services'
+    branch: release-please--branches--main
+```
+
+### Profiles
+
+- **`python`** reuses `actions/resolve-lane-evidence/release_version.py` directly.
+  The diff between the merge base and merge head must modify only regular
+  (`100644`) UTF-8 files from `pyproject.toml`, `uv.lock`,
+  `.release-please-manifest.json`, and optional `CHANGELOG.md`, with a strict
+  canonical SemVer (`X.Y.Z`) increase matching `[project].version`, the unique
+  editable/virtual root package in `uv.lock`, and `"."` in the manifest. Every
+  other byte of `pyproject.toml` and `uv.lock` (including dependencies, comments,
+  and formatting) must remain identical.
+- **`services`** validates a root `.release-please-manifest.json` whose keys are
+  exclusively `.releases/<service>` entries with an unchanged service set (no
+  services added or removed) and non-decreasing canonical SemVer values with at
+  least one strict increase. Every bumped service must modify its existing
+  regular `100644` `.releases/<service>/version.txt` to the exact matching
+  version string (optional trailing newline only) and may modify (`M`) or create
+  (`A`, for an already-registered service's first release) a regular `100644`
+  UTF-8 `.releases/<service>/CHANGELOG.md`. Any edit to `release-please-config.json`,
+  unbumped services, other files, file modes, symlinks, or binary blobs returns
+  `'false'`.
+
+### Verification and trust boundary
+
+`release-scope` returns `release-only: 'true'` only when all of the following hold:
+
+- First-attempt `pull_request` run (`GITHUB_RUN_ATTEMPT == 1`); pushes, schedules,
+  manual dispatches, workflow calls, and reruns return `'false'`.
+- Same-repository open PR (`head.repo` and `base.repo` match the repository)
+  targeting the live default branch from the exact configured `branch` head ref.
+- No `test:*` override label (such as `test:full`, `test:affected-deep`, or
+  `test:deep`) on either the triggering event payload or the live pull request.
+- Exact live SHA agreement across `pulls.get`, `repos.getBranch`,
+  and local Git: `HEAD` equals the live `merge_commit_sha`, its exact parents
+  are `[base.sha, head.sha]`, `base.sha` matches the live default-branch tip,
+  and tracked working-tree status is clean. Shallow `fetch-depth: 1` checkouts,
+  direct head checkouts, dirty tracked files (such as a tracked `.test-impact/`
+  cache), stale runs, conflicts, and GitHub API errors all return `'false'`.
+
+**Trust boundary for callers.** `release-only: 'true'` proves only that the PR
+merge tree is a fresh, strictly bounded release-metadata transition on the
+expected Release Please branch. It does **not** prove base-branch CI freshness,
+issue or verify completion receipts, or replace packaging, distribution, or
+publication checks. Callers remain responsible for base-branch evidence or
+freshness policies, mandatory package/release checks, and gating on any
+workflow-specific override inputs or non-`test:*` labels.
+

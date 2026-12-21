@@ -10,9 +10,10 @@ event payloads and assert the *decision* — "does this job run when a PR is
 synchronized while carrying a perf label?" — which is the real invariant.
 
 Supports only what the workflows use: string literals, `true`/`false`, context
-paths (incl. the ``labels.*.name`` object-filter), ``==`` ``!=`` ``&&`` ``||``,
-parentheses, and ``contains(seq, item)``. Missing context paths resolve to
-``None`` (GitHub's ``null``).
+paths (incl. the ``labels.*.name`` object-filter and postfix ``.field`` on
+call results), unary ``!``, ``==`` ``!=`` ``&&`` ``||``, parentheses,
+``contains(seq, item)``, ``fromJSON``/``toJSON``, and ``cancelled()``. Missing
+context paths resolve to ``None`` (GitHub's ``null``).
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ _TOKEN = re.compile(
       \s+                         # whitespace (skipped)
     | (?P<str>'(?:[^']*)')        # 'single-quoted string'
     | (?P<op>==|!=|&&|\|\|)       # binary operators
+    | (?P<bang>!)                 # unary negation
     | (?P<number>-?\d+(?:\.\d+)?) # decimal literals
     | (?P<punc>[(),])             # parens / comma
+    | (?P<dot>\.)                 # postfix property separator
     | (?P<name>[A-Za-z_][\w.*\-]*)  # path / function / true / false
     """,
     re.VERBOSE,
@@ -54,8 +57,8 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _resolve(path: str, ctx: Context) -> object:
-    """Walk a dotted context path; ``*`` maps the rest over a list."""
+def _resolve_from(path: str, root: object) -> object:
+    """Walk a dotted path from ``root``; ``*`` maps the rest over a list."""
 
     def walk(parts: list[str], val: object) -> object:
         if not parts:
@@ -69,7 +72,12 @@ def _resolve(path: str, ctx: Context) -> object:
             return walk(rest, val.get(head, _MISSING) if head in val else None)
         return None
 
-    return walk(path.split("."), ctx)
+    return walk(path.split("."), root)
+
+
+def _resolve(path: str, ctx: Context) -> object:
+    """Walk a dotted context path; ``*`` maps the rest over a list."""
+    return _resolve_from(path, ctx)
 
 
 class _Parser:
@@ -117,14 +125,32 @@ class _Parser:
             val = rhs if bool(val) else val
         return val
 
-    # cmp := primary (('==' | '!=') primary)?
+    # cmp := unary (('==' | '!=') unary)?
     def parse_cmp(self) -> object:
-        lhs = self.parse_primary()
+        lhs = self.parse_unary()
         if self.peek()[1] in ("==", "!="):
             op = self.next()[1]
-            rhs = self.parse_primary()
+            rhs = self.parse_unary()
             return (lhs == rhs) if op == "==" else (lhs != rhs)
         return lhs
+
+    # unary := '!' unary | postfix
+    def parse_unary(self) -> object:
+        if self.peek()[0] == "bang":
+            self.next()
+            return not bool(self.parse_unary())
+        return self.parse_postfix()
+
+    # postfix := primary ('.' name)*
+    def parse_postfix(self) -> object:
+        val = self.parse_primary()
+        while self.peek()[0] == "dot":
+            self.next()
+            kind, field = self.next()
+            if kind != "name":
+                raise ValueError(f"expected property name after '.', got {field!r}")
+            val = _resolve_from(field, val)
+        return val
 
     def parse_primary(self) -> object:
         kind, text = self.next()
@@ -141,6 +167,10 @@ class _Parser:
                 return True
             if text == "false":
                 return False
+            if text == "cancelled" and self.peek()[1] == "(":
+                self.expect("(")
+                self.expect(")")
+                return bool(self.ctx.get("cancelled", False))
             if text in {"toJSON", "fromJSON"} and self.peek()[1] == "(":
                 self.expect("(")
                 value = self.parse_or()
