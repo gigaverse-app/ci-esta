@@ -4,6 +4,7 @@ import pytest
 
 from ci_esta.ci_observability import allocation
 from ci_esta.ci_observability.models import GitHubJobV1, RunnerCpuAllocation, RunnerSkuRateV1
+from ci_esta.ci_observability.providers.base import ResourceSample
 from ci_esta.ci_observability.report import _observe_job
 
 
@@ -53,3 +54,17 @@ def test_absent_or_ambiguous_pod_data_preserves_reservation_without_claiming_zer
     assert "unknown" in allocation.section(rows)[0]
     assert allocation.metrics(rows) == ['ci_runner_cpu_allocated_core_seconds{pool="light"} 30',
                                        'ci_runner_cpu_covered_core_seconds{pool="light"} 0']
+
+
+def test_measure_samples_clips_to_job_window_and_never_double_counts_overlaps():
+    a = RunnerCpuAllocation(pool="jog-8vcpu", cores=8, occupied_seconds=20)
+    samples = [
+        ResourceSample(start_seconds=95, end_seconds=105, avg_cores=4.0),  # 5s in [100, 120]
+        ResourceSample(start_seconds=103, end_seconds=110, avg_cores=6.0),  # 5s non-overlapping [105, 110]
+        ResourceSample(start_seconds=105, end_seconds=108, avg_cores=8.0),  # nested duplicate, skipped
+        ResourceSample(start_seconds=115, end_seconds=125, avg_cores=2.0),  # 5s in [115, 120]
+    ]
+    allocation.measure_samples(samples, 100, 120, a)
+    assert a.covered_seconds == pytest.approx(15.0)
+    assert a.used_core_seconds == pytest.approx(5 * 4.0 + 5 * 6.0 + 5 * 2.0)
+    assert a.peak_sampled_cores == pytest.approx(6.0)
