@@ -409,12 +409,16 @@ no heavyweight installs or extra jobs.
       risk:
 ```
 
-`steps.release.outputs.release-only` is `'true'` only for first-attempt,
+`steps.release.outputs.release-only` is `'true'` only on the first execution of
 same-repository, open `pull_request` runs targeting the live default branch
 from `branch`, with no `test:*` or configured override labels (checked across
 the PR payload, event label, and live PR state), exact live `base`/`merge`/`head`
 SHA agreement against the live default-branch tip and local 2-parent merge
 checkout, and a strict release-metadata diff (`actions/resolve-lane-evidence/release_version.py`).
+By default, only attempt 1 qualifies. For PRs opened by `github-actions[bot]`,
+`allow-approved-first-run: 'true'` with `actions: read` also permits attempt 2
+when GitHub reports attempt 1 required approval and ran zero jobs. This option
+does not change evidence reuse or base validation.
 `steps.release.outputs.version` emits the verified canonical SemVer string from
 the shared classifier for single-version profiles when `release-only` is `'true'`, and
 an empty string for `'false'` or `profile: services`.
