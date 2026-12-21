@@ -107,7 +107,17 @@ read. Declare computed imports, filesystem reads and subprocess inputs that the
 native graph cannot see. Keep full checkpoints and separate policies for external
 state. Invalid declarations fail with their source location. Environment changes,
 preload dependencies, removed files and unmodeled non-import inputs run the full
-inventory. The legacy `policy` JSON is deprecated and warns in Actions;
+inventory.
+
+An edit to a Python CI test directly under `.github/tests/test_*.py` or to
+steps after an unchanged CI-esta validation gate in a terminal job does not
+by itself trigger every Bun test. The gate must depend on upstream jobs and
+have no dependents. Changes to the gate action, its inputs, earlier steps,
+helpers or other unknown files retain the full fallback. Explicit lane rules,
+imports, declared file reads, preloads and prior failures still apply.
+The repository must run its Python tests separately.
+
+The legacy `policy` JSON is deprecated and warns in Actions;
 [migrate it to declarations](dependency-declarations.md#migrate-from-a-reviewedreaders-policy).
 
 3. Invoke after dependency installation and inventory generation:

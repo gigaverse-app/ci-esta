@@ -259,6 +259,33 @@ def observes_completion(document: dict[str, Any]) -> bool:
     return isinstance(subscription, dict) and subscription.get("types") == ["completed"]
 
 
+def downstream_workflow_edit(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """A completion observer, or edits strictly after a terminal validation gate."""
+    if observes_completion(before) and observes_completion(after):
+        return True
+    old, new = before.get("jobs"), after.get("jobs")
+    if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() != new.keys():
+        return False
+    if before != {**after, "jobs": old}:
+        return False
+    changed = [name for name in old if old[name] != new[name]]
+    if len(changed) != 1:
+        return False
+    name = changed[0]
+    a, b = old[name], new[name]
+    if not isinstance(a, dict) or not isinstance(b, dict) or not job_needs(a):
+        return False
+    if any(name in job_needs(job) for job in new.values()):
+        return False
+    steps, updated = a.get("steps"), b.get("steps")
+    if not isinstance(steps, list) or not isinstance(updated, list) or a != {**b, "steps": steps}:
+        return False
+    for index, step in enumerate(steps):
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith("gigaverse-app/ci-esta/actions/validation-gate@"):
+            return steps[:index + 1] == updated[:index + 1]
+    return False
+
+
 class WorkflowGraph:
     """The jobs of every workflow at one revision, with the files each executes."""
 
