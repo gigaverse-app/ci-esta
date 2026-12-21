@@ -9,6 +9,10 @@ from pathlib import Path
 import yaml
 
 from ci_esta.testing.lane_inference import EXTENDS, resolve
+from ci_esta.testing.workflow_policy import (
+    find_implicit_success_in_workflow,
+    find_release_scope_issues_in_workflow,
+)
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 
 DEFAULT_GATE = "Validation gate"
@@ -40,6 +44,7 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
         # A plain gate: no job is selected by lanes, so every job must reach the gate and succeed.
         _check_every_job_reaches(jobs, gate_id)
         _check_no_unmapped_skips(jobs, gate_id)
+        _check_workflow_wiring_invariants(workflow.name, parsed)
         return "Aggregate-gate contract passed: every job reaches the gate (no lanes)"
     document = json.loads(lanes.read_text()) if lanes is not None else None
     # A complete lane file names its lanes; an extending file or none needs the workflow's inferred lanes.
@@ -63,7 +68,24 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
     _check_every_job_reaches(jobs, gate_id)
     _check_no_unmapped_skips(jobs, gate_id)
     _check_reuse_coverage(parsed.get("env") or {}, jobs, planner)
+    _check_workflow_wiring_invariants(workflow.name, parsed)
     return "Workflow lane and aggregate-gate contracts passed"
+
+
+def _check_workflow_wiring_invariants(workflow_name: str, parsed: dict[object, object]) -> None:
+    implicit_jobs = find_implicit_success_in_workflow(workflow_name, parsed)
+    if implicit_jobs:
+        listed = "; ".join(
+            f"{job.job_id} (skipped ancestors: {', '.join(job.skipped_ancestors)})" for job in implicit_jobs
+        )
+        raise ValueError(
+            f"Implicit success() on jobs behind a skip-tolerant ancestor will skip them on normal runs: {listed}. "
+            "Add !cancelled() and explicit direct-need checks"
+        )
+    scope_issues = find_release_scope_issues_in_workflow(workflow_name, parsed)
+    if scope_issues:
+        listed = "; ".join(f"{issue.job_id} ({issue.code}: {issue.detail})" for issue in scope_issues)
+        raise ValueError(f"actions/release-scope wiring issues will force fail-closed fallback: {listed}")
 
 
 def _check_every_job_reaches(jobs: dict, gate_id: str) -> None:

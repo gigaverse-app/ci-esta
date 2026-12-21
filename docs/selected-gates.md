@@ -44,6 +44,48 @@ only when every corresponding value is the boolean `false`. The existing
 `required` boolean-map input remains available for receipt-based admission.
 Do not combine receipt reuse with the lane example by silently omitting jobs.
 
+## Release-only waiver
+
+When an early classifier job such as [`actions/release-scope`](evidence-reuse.md#early-release-please-scope-classification)
+verifies a strict release-only metadata diff and skips downstream planners or test
+jobs, pass its job ID, exact boolean output, and explicit list of waivable direct
+prerequisites to `validation-gate`:
+
+```yaml
+validation-gate:
+  name: Validation gate
+  needs: [release-scope, plan, test, metadata]
+  if: ${{ !cancelled() }}
+  runs-on: ubuntu-latest
+  steps:
+    - id: gate
+      uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+      with:
+        needs: ${{ toJSON(needs) }}
+        required: >-
+          {"release-scope":false,"plan":true,"test":${{ needs.plan.outputs.shard-count != '0' }},"metadata":true}
+        release-job: release-scope
+        release-only: ${{ needs.release-scope.outputs.release-only }}
+        release-waive: '["plan","test"]'
+```
+
+The release waiver works with either `required` or `lane-jobs` (never both together)
+and fails closed on every unsafe configuration:
+
+- `release-job` must be a direct prerequisite in `needs` and must finish with
+  result `success` and exact `release-only: 'true'` before any job is waived.
+- Only `skipped` jobs explicitly listed in `release-waive` are waived. Failed,
+  cancelled, missing, or unknown job results, the classifier job itself, and
+  required prerequisites outside `release-waive` are never waived.
+- `steps.gate.outputs.release-only` is `'true'` only when the gate passes with
+  an accepted release waiver that actually waived at least one required skipped
+  job in `release-waive`; otherwise it is `'false'`. Downstream status publishers
+  can read that output to publish a truthful non-reusable skip description instead
+  of reusable test proof.
+- When a release waiver is accepted, the action appends a truthful step summary
+  listing the classifier, waived skipped jobs, and succeeded prerequisites, and
+  noting that skipped jobs do not prove test or scan execution.
+
 ## Partial reruns and lane artifacts
 
 GitHub retains successful prerequisite jobs and their outputs when you rerun a failed

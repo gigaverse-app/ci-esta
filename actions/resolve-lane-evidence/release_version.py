@@ -46,18 +46,17 @@ def _semver_key(version: object) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
 
 
-def _read_utf8_bytes(blob_sha: str) -> bytes:
+def _read_blob_bytes(blob_sha: str) -> bytes:
     if not SHA_RE.fullmatch(blob_sha):
         raise ValueError("Invalid blob SHA")
     raw = subprocess.check_output(["git", "cat-file", "blob", blob_sha], stderr=subprocess.DEVNULL)
     if b"\x00" in raw:
         raise ValueError("Binary blob is not allowed")
-    raw.decode("utf-8")
     return raw
 
 
 def _read_utf8_blob(blob_sha: str) -> str:
-    return _read_utf8_bytes(blob_sha).decode("utf-8")
+    return _read_blob_bytes(blob_sha).decode("utf-8")
 
 
 def _validate_changelog_entry(entry: DiffEntry, *, allow_add: bool = False) -> bool:
@@ -300,7 +299,7 @@ def _classify_python(changes: list[DiffEntry], *, require_module_init: bool = Fa
             if module_init_entry.path != _module_init_path(project.get("name")):
                 return {"version_only": False}
             module_sha = module_init_entry.dst_sha if is_head else module_init_entry.src_sha
-            module_init_normalized = _module_init_bytes(_read_utf8_bytes(module_sha), version)
+            module_init_normalized = _module_init_bytes(_read_blob_bytes(module_sha), version)
         values.append((
             semver,
             version,

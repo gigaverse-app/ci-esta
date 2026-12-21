@@ -8,7 +8,8 @@ inputs:
     description: >-
       Release format profile to classify: 'python' (root Python package with
       pyproject.toml, uv.lock, .release-please-manifest.json, and CHANGELOG.md)
-      or 'services' (root .release-please-manifest.json and
+      or 'python-module' (also verify the package __version__ literal),
+      'simple' (root manifest and optional changelog), or 'services' (root .release-please-manifest.json and
       .releases/<service>/{version.txt,CHANGELOG.md}).
     required: true
   branch:
@@ -16,12 +17,33 @@ inputs:
       Exact expected Release Please pull request head branch ref (for example,
       release-please--branches--main).
     required: true
+  override-labels:
+    description: >-
+      Optional newline-separated exact pull request label names that force
+      normal CI ('false'). Entries are trimmed and matched case-insensitively;
+      blank lines are ignored. test:* labels always override regardless of this
+      input.
+    required: false
+    default: ''
+  override-label-prefixes:
+    description: >-
+      Optional newline-separated pull request label prefixes that force normal
+      CI ('false'). Entries are trimmed and matched case-insensitively; blank
+      lines are ignored. The test: prefix is always enforced regardless of this
+      input.
+    required: false
+    default: ''
 outputs:
   release-only:
     description: >-
       'true' only when every repository, pull request, merge tree, and
       release-metadata invariant holds; otherwise 'false' to run normal CI.
     value: ${{ steps.scope.outputs.release-only }}
+  version:
+    description: >-
+      Verified version for a single-version release. Empty string when
+      release-only is 'false' or profile is 'services'.
+    value: ${{ steps.scope.outputs.version }}
 runs:
   using: composite
   steps:
@@ -31,6 +53,8 @@ runs:
         RELEASE_SCOPE_PROFILE: ${{ inputs.profile }}
         RELEASE_SCOPE_BRANCH: ${{ inputs.branch }}
         RELEASE_SCOPE_SHA: ${{ github.sha }}
+        RELEASE_SCOPE_OVERRIDE_LABELS: ${{ inputs.override-labels }}
+        RELEASE_SCOPE_OVERRIDE_LABEL_PREFIXES: ${{ inputs.override-label-prefixes }}
       with:
         retries: 2
         script: |
@@ -44,5 +68,8 @@ runs:
             branch: process.env.RELEASE_SCOPE_BRANCH,
             sha: process.env.RELEASE_SCOPE_SHA,
             attempt: process.env.GITHUB_RUN_ATTEMPT,
+            overrideLabels: process.env.RELEASE_SCOPE_OVERRIDE_LABELS,
+            overrideLabelPrefixes: process.env.RELEASE_SCOPE_OVERRIDE_LABEL_PREFIXES,
           });
           core.setOutput('release-only', result.releaseOnly ? 'true' : 'false');
+          core.setOutput('version', result.releaseOnly ? (result.version || '') : '');
