@@ -803,8 +803,8 @@ def _sticky_with_selection(**report_changes: object) -> str:
 def test_collapsed_sections_keep_titles_separate_from_visible_metrics_and_details() -> None:
     sticky = _sticky_with_selection(extensions={"pytest": {"shard_count": 4, "wall_seconds": 10}})
     summaries = re.findall(r"<summary>(.*?)</summary>", sticky, re.DOTALL)
-    for title in ("Test selection", "What else avoided work?", "Sharding &amp; runner efficiency", "CI time and cost"):
-        summary = next(value for value in summaries if f"<strong>{title}</strong>" in value)
+    for title in ("Test selection", "What else avoided work?", "Shard balance", "CI time and cost"):
+        summary = next(value for value in summaries if f"<strong>{title}" in value)
         assert "<br>" in summary
         assert summary.count("<strong>") >= 2
     assert sticky.count("\n---\n") >= 5
@@ -932,7 +932,7 @@ def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_select
 
     assert "_Coverage: 81%._" in sticky
     assert sticky.count("pytest: 4 shards · 1m 18s wall.") == 1
-    assert sticky.index("Sharding &amp; runner efficiency") < sticky.index("pytest: 4 shards") < sticky.index("CI time and cost")
+    assert sticky.index("Shard balance") < sticky.index("pytest: 4 shards") < sticky.index("CI time and cost")
     assert "pytest: 4 shards · 1m 18s wall." in render_markdown(report)
 
 

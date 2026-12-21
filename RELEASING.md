@@ -10,8 +10,10 @@ workflow `release.yml`, and GitHub environment `pypi`. No API token is needed.
    changelog and the root package entry in `uv.lock`. Review it and require green CI.
 2. Merge the release PR when ready to publish. After successful main CI,
    Release Please creates the version-matching tag and GitHub release.
-3. The publish workflow repeats the full Python test lanes without evidence
-   reuse, checks metadata, and installs both wheel and source distribution.
+3. The publish workflow validates the exact tag and version metadata, then runs
+   the full Python test suites (both supported Python versions), runtime contracts,
+   Quint contract replay, package metadata checks, and wheel/sdist installs once
+   without diff planning or evidence reuse.
 4. Only the tested artifacts are uploaded to PyPI with attestations. The
    publishing job has no checkout or build and alone receives OIDC permission.
 5. Verify a clean install of the exact version and exercise `ci-esta --help`
@@ -68,8 +70,8 @@ GitHub release even when the release branch contains them.
 
 ```text
 Conventional Commit -> successful main CI -> Release Please release PR
-Maintainer merges release PR -> successful main CI -> tag + GitHub release
-GitHub release -> Publish -> exact-tag full CI -> tested artifacts -> PyPI OIDC
+Maintainer merges release PR -> release-only CI (lint, version, build, wheel/sdist) -> tag + GitHub release
+GitHub release -> Publish -> exact-tag full CI (both Pythons once) -> tested artifacts -> PyPI OIDC
 ```
 
 The Python release strategy updates `pyproject.toml` and `CHANGELOG.md`; its
@@ -106,13 +108,18 @@ and changelog together; no permanent version override is needed in its config.
 
 ## Avoiding duplicate validation
 
-Ordinary main pushes can reuse the merged PR's successful test and public-action
-receipts when the complete declared inputs match. A strict version-only release
-PR can reuse the same runtime proof from its validated base. Dependency, source,
-test, workflow or inconsistent version changes retain full validation; so do
-missing proof, newer failures, API uncertainty and explicit full reruns.
+Ordinary main pushes can reuse the merged PR's successful test, contract, Quint,
+and public-action receipts when the complete declared inputs match. Strict
+version-only Release Please PRs and release merges verify the exact same-repo
+branch and diff before diff planning, avoiding redundant planning, application
+regression suites, runtime contracts, and Quint contract replay while keeping
+lint, import boundaries, version consistency, package build, metadata checks,
+and wheel/source-distribution installation mandatory. Dependency, source, test,
+workflow, fork, wrong-branch, or inconsistent version changes retain normal
+validation; so do `test:full`, manual reruns, schedules, and explicit full
+checkpoints.
 
-Release PRs still build and validate package metadata and install both wheel and
-source distribution. The Publish workflow continues to validate the exact tag
-and run full CI before uploading its distributions. See the opt-in contracts in
+The Publish workflow validates the exact tag and version metadata and executes
+the full validation suite once across both supported Python versions before
+uploading its tested distributions. See the opt-in contracts in
 [the evidence reuse guide](docs/evidence-reuse.md).

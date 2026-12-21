@@ -28,6 +28,21 @@ class TestComparisonAndLiterals:
         assert not evaluate("github.run_attempt == 1", {"github": {"run_attempt": 2}})
         assert evaluate_value("toJSON(fromJSON('[1,2]'))", {}) == "[1, 2]"
 
+    def test_unary_negation_cancelled_and_json_property_access(self) -> None:
+        context = {
+            "cancelled": False,
+            "needs": {"plan": {"outputs": {"lanes": '{"tests":false,"quint":true}', "reused": '{"quint":true}'}}},
+        }
+        assert evaluate("!cancelled()", context)
+        assert not evaluate("!cancelled()", context | {"cancelled": True})
+        assert evaluate("!!true && !(false && true)", context)
+        assert evaluate("toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) == 'false'", context)
+        assert not evaluate("!fromJSON(needs.plan.outputs.reused || '{}').quint", context)
+        assert evaluate("!fromJSON(needs.plan.outputs.reused || '{}').missing", context)
+        assert evaluate("fromJSON('{\"a\":{\"b\":\"ok\"}}').a.b == 'ok'", context)
+        with pytest.raises(ValueError, match="expected property name"):
+            evaluate("fromJSON('{}').", context)
+
     def test_string_equality_matches_context_value(self) -> None:
         context = pull_request_event("opened")
 
