@@ -334,3 +334,8 @@ Pin both invariants across `.github/workflows` in your CI policy tests using
 `ci_esta.testing.workflow_policy` (also checked automatically by
 `ci-esta check-workflow`).
 
+To waive skipped planners or test jobs at the aggregate gate without duplicating
+shell checks, wire `release-job`, `release-only`, and `release-waive` directly
+into [`actions/validation-gate`](selected-gates.md#release-only-waiver) and read
+its `release-only` output in any downstream status publisher.
+
