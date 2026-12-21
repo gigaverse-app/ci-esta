@@ -16,6 +16,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Pack short matrix jobs onto fewer runners](https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/): when per-job setup dominates many short jobs (tox, nox, uv)
 - [Cache Python environments](https://ci-esta.readthedocs.io/en/latest/docs/environment-cache/): when dependency installation dominates
 - [Balance tests with timing data](https://ci-esta.readthedocs.io/en/latest/docs/learned-test-timings/): when one test shard dominates
+- [Resume a Playwright run](https://ci-esta.readthedocs.io/en/latest/docs/test-recovery/): retry failed or unfinished browser tests across CI attempts on one unchanged deployment
 - [Reuse successful job evidence](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/): when identical declared work already passed
 - [Validate skipped test lanes](https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/): aggregate gates that fail on missing, failed or skipped work
 
