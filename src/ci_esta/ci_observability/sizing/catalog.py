@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from decimal import Decimal
+from fractions import Fraction
 
 from ci_esta.ci_observability.models import RunnerSkuRateV1
 from ci_esta.ci_observability.pricing import (
@@ -204,13 +205,16 @@ def resolve_runner_spec(
     )
 
 
-def unrounded_cost_usd(spec: RunnerSpecV1, wall_seconds: float) -> Decimal | None:
-    """Return exact unrounded USD cost for one attempt before billing rounding."""
+def unrounded_cost_fraction(spec: RunnerSpecV1, wall_seconds: float) -> Fraction | None:
     if spec.usd_per_minute is None or wall_seconds < 0 or not math.isfinite(wall_seconds):
         return None
-    if spec.usd_per_minute == 0:
-        return Decimal("0")
-    return Decimal(str(wall_seconds)) * spec.usd_per_minute / Decimal(60)
+    return Fraction(Decimal(str(wall_seconds))) * Fraction(spec.usd_per_minute) / 60
+
+
+def unrounded_cost_usd(spec: RunnerSpecV1, wall_seconds: float) -> Decimal | None:
+    """Decimal display value. Thresholds use the exact fraction."""
+    cost = unrounded_cost_fraction(spec, wall_seconds)
+    return Decimal(cost.numerator) / Decimal(cost.denominator) if cost is not None else None
 
 
 def charge_runner_spec(spec: RunnerSpecV1, wall_seconds: float) -> Decimal | None:

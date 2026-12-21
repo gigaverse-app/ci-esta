@@ -16,6 +16,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ci_esta.ci_observability.bottlenecks import StepPhase as StepPhase
+
 
 class _SizingContract(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -24,13 +26,6 @@ class _SizingContract(BaseModel):
 class BillingUnit(StrEnum):
     PER_SECOND = "per_second"
     PER_MINUTE = "per_minute"
-    UNKNOWN = "unknown"
-
-
-class StepPhase(StrEnum):
-    SETUP = "setup"
-    WORK = "work"
-    TEARDOWN = "teardown"
     UNKNOWN = "unknown"
 
 
@@ -69,6 +64,7 @@ class GuardSeverity(StrEnum):
 
 
 class GuardCode(StrEnum):
+    UNKNOWN_WORKLOAD_SCOPE = "unknown_workload_scope"
     SPARSE_SAMPLES = "sparse_samples"
     MISSING_CPU_TELEMETRY = "missing_cpu_telemetry"
     LOW_CPU_COVERAGE = "low_cpu_coverage"
@@ -385,7 +381,7 @@ class SizingSummaryV1(_SizingContract):
 class SizingPlanV1(_SizingContract):
     """Top-level structured output of historical runner sizing and ranking."""
 
-    schema_version: Literal["ci-esta/runner-sizing/v1"] = "ci-esta/runner-sizing/v1"
+    schema_version: Literal["ci-esta/sizing-plan/v1"] = "ci-esta/sizing-plan/v1"
     policy: SizingPolicyV1
     summary: SizingSummaryV1
     opportunities: list[SizingDecisionV1] = Field(default_factory=list)

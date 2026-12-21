@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 
+from ci_esta.ci_observability.allocation import provider_identity_matches
+from ci_esta.ci_observability.bottlenecks import ClassificationBasis, JobDiagnosticsV1, analyze_report
 from ci_esta.ci_observability.job_names import job_family
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
@@ -14,7 +16,7 @@ from ci_esta.ci_observability.models import (
 )
 from ci_esta.ci_observability.pricing import PUBLIC_FREE_SKUS
 from ci_esta.ci_observability.providers import read_evidence
-from ci_esta.ci_observability.providers.jog_api import JogEvidence, JogJobTelemetryV1, JogStepResourcesV1
+from ci_esta.ci_observability.providers.jog_api import JogEvidence, JogJobTelemetryV1
 from ci_esta.ci_observability.sizing.catalog import (
     charge_runner_spec,
     resolve_runner_spec,
@@ -26,7 +28,6 @@ from ci_esta.ci_observability.sizing.models import (
     StepSizingSampleV1,
     WorkloadScope,
 )
-from ci_esta.measurements import ShardPoolMeasurement
 
 
 def _infer_report_privacy(report: CiObservabilityReportV1) -> bool | None:
@@ -56,90 +57,33 @@ def _recorded_rates(report: CiObservabilityReportV1) -> tuple[list[RunnerSkuRate
     return rates, plugin_recorded
 
 
-def _report_workload_scope(report: CiObservabilityReportV1) -> WorkloadScope:
-    if report.work_selection is not None:
-        ws = report.work_selection
-        if ws.fallback:
-            return WorkloadScope.FULL
-        if any(
-            item.decision != "run"
-            or (item.execution is not None and item.execution.mode in {"scoped", "none", "reused"})
-            for item in ws.decisions
-        ):
-            return WorkloadScope.SELECTED
-        if all(
-            item.decision == "run" and item.execution is not None and item.execution.mode == "full"
-            for item in ws.decisions
-        ):
-            return WorkloadScope.FULL
-    if report.test_selection is not None:
-        dumped = report.test_selection if isinstance(report.test_selection, dict) else report.test_selection.model_dump(mode="python")
-        explanation = dumped.get("explanation")
-        if isinstance(explanation, dict):
-            sel, total = explanation.get("selected"), explanation.get("total")
-            if isinstance(sel, int) and isinstance(total, int) and total > 0:
-                return WorkloadScope.FULL if sel >= total else WorkloadScope.SELECTED
-    if report.lane_selection is not None:
-        dumped = report.lane_selection if isinstance(report.lane_selection, dict) else report.lane_selection.model_dump(mode="python")
-        plan = dumped.get("plan")
-        if isinstance(plan, dict) and isinstance(plan.get("lanes"), dict) and plan["lanes"]:
-            if all(isinstance(v, bool) for v in plan["lanes"].values()):
-                return WorkloadScope.FULL if all(plan["lanes"].values()) else WorkloadScope.SELECTED
-    return WorkloadScope.UNKNOWN
+def _workload_scope(report: CiObservabilityReportV1, job: ObservedJobV1) -> WorkloadScope:
+    """A full workflow or lane choice alone does not establish what a job executed."""
+    selection = report.work_selection
+    if (selection is None or selection.run_id != (job.source_run_id or report.provenance.run_id)
+            or selection.run_attempt != job.run_attempt or selection.head_sha != report.provenance.head_sha):
+        return WorkloadScope.UNKNOWN
+    matches = [item for item in selection.decisions if item.name == job.name]
+    if len(matches) != 1 or matches[0].execution is None:
+        return WorkloadScope.UNKNOWN
+    item = matches[0]
+    return WorkloadScope.FULL if item.decision == "run" and item.execution.mode == "full" else WorkloadScope.SELECTED
 
 
-def _merge_steps(job: ObservedJobV1, jog_telemetry: JogJobTelemetryV1 | None) -> list[StepSizingSampleV1]:
-    """Merge GitHub step timings with optional Jog step resources.
-
-    Step phase stays ``StepPhase.UNKNOWN`` unless explicit phase evidence is
-    supplied upstream; step names alone never authorize phase discounting.
-    """
-    jog_by_num: dict[int, JogStepResourcesV1] = (
-        {step.step_number: step for step in jog_telemetry.steps} if jog_telemetry is not None else {}
-    )
-    merged: list[StepSizingSampleV1] = []
-    seen_numbers: set[int] = set()
-
-    for step in job.steps:
-        if step.conclusion == "skipped":
-            continue
-        jog_step = jog_by_num.get(step.number)
-        wall = step.wall_seconds if step.wall_seconds is not None else (jog_step.measured_seconds if jog_step else None)
-        if wall is None:
-            continue
-        seen_numbers.add(step.number)
-        merged.append(
-            StepSizingSampleV1(
-                step_number=step.number,
-                step_name=step.name,
-                phase=StepPhase.UNKNOWN,
-                wall_seconds=wall,
-                avg_cores=jog_step.avg_cores if jog_step else None,
-            )
+def _step_samples(diag: JobDiagnosticsV1 | None) -> list[StepSizingSampleV1]:
+    if diag is None:
+        return []
+    trusted = {ClassificationBasis.STRUCTURED_EVIDENCE, ClassificationBasis.EXPLICIT_OVERRIDE}
+    return [
+        StepSizingSampleV1(
+            step_number=step.number,
+            step_name=step.name,
+            phase=step.phase if step.classification_basis in trusted else StepPhase.UNKNOWN,
+            wall_seconds=step.wall_seconds,
+            avg_cores=step.average_cores if step.cpu_covered_seconds >= 0.8 * step.wall_seconds else None,
         )
-
-    for number, jog_step in sorted(jog_by_num.items()):
-        if number in seen_numbers:
-            continue
-        merged.append(
-            StepSizingSampleV1(
-                step_number=number,
-                step_name=jog_step.step_name or f"step #{number}",
-                phase=StepPhase.UNKNOWN,
-                wall_seconds=jog_step.measured_seconds,
-                avg_cores=jog_step.avg_cores,
-            )
-        )
-    return merged
-
-
-def _matching_shard_pool(job: ObservedJobV1, pools: Sequence[ShardPoolMeasurement]) -> ShardPoolMeasurement | None:
-    exact = [pool for pool in pools if pool.pool == job.name]
-    if len(exact) == 1:
-        return exact[0]
-    fam = job_family(job.name)
-    by_family = [pool for pool in pools if job_family(pool.pool) == fam]
-    return by_family[0] if len(by_family) == 1 else None
+        for step in diag.steps if step.conclusion != "skipped" and step.wall_seconds is not None
+    ]
 
 
 def _extract_cpu_fields(
@@ -147,12 +91,12 @@ def _extract_cpu_fields(
     jog: JogJobTelemetryV1 | None,
 ) -> tuple[float | None, float | None, float | None]:
     cpu = job.cpu_allocation
+    if cpu is not None and cpu.covered_seconds > 0 and cpu.used_core_seconds is not None:
+        return cpu.covered_seconds, cpu.used_core_seconds, cpu.peak_sampled_cores
     if jog is not None and jog.covered_seconds > 0 and jog.used_core_seconds is not None:
         covered = min(jog.covered_seconds, job.wall_seconds) if job.wall_seconds else jog.covered_seconds
         used = jog.used_core_seconds * covered / jog.covered_seconds
         return covered, used, jog.peak_cores
-    if cpu is not None and cpu.covered_seconds > 0 and cpu.used_core_seconds is not None:
-        return cpu.covered_seconds, cpu.used_core_seconds, cpu.peak_sampled_cores
     if jog is not None and jog.peak_cores is not None:
         return None, None, jog.peak_cores
     return None, None, None
@@ -180,7 +124,16 @@ def deduplicate_samples(samples: Iterable[JobSizingSampleV1]) -> list[JobSizingS
     for sample in samples:
         key = (sample.repository, sample.run_id, sample.job_id, sample.run_attempt)
         existing = best_by_key.get(key)
-        if existing is None or _sample_completeness_key(sample) > _sample_completeness_key(existing):
+        if existing is None:
+            best_by_key[key] = sample
+            continue
+        candidate = _sample_completeness_key(sample)
+        previous = _sample_completeness_key(existing)
+        # Never let input order erase a kill or make ties nondeterministic.
+        if (sample.memory_kills, candidate) > (existing.memory_kills, previous) or (
+            sample.memory_kills == existing.memory_kills and candidate == previous
+            and sample.model_dump_json() > existing.model_dump_json()
+        ):
             best_by_key[key] = sample
     return sorted(
         best_by_key.values(),
@@ -193,17 +146,15 @@ def _extract_job_sample(
     job: ObservedJobV1,
     *,
     jog: JogJobTelemetryV1 | None,
-    shard_pools: Sequence[ShardPoolMeasurement],
-    cp_slacks: dict[str, float],
-    cp_exec_set: set[str],
-    cp_obs_set: set[str],
+    diag: JobDiagnosticsV1 | None,
     effective_rates: Sequence[RunnerSkuRateV1],
     plugin_recorded: dict[str, tuple[str, str, Decimal]],
     effective_private: bool | None,
     pricing_plugins: tuple[str, ...],
-    scope: WorkloadScope,
     has_explicit_rates: bool,
 ) -> JobSizingSampleV1:
+    if jog is not None and not provider_identity_matches(job, jog, report.provenance.run_id):
+        jog = None
     labels = [jog.size] if (jog is not None and not job.runner_labels) else list(job.runner_labels)
     recorded_plugin = plugin_recorded.get(labels[0]) if len(labels) == 1 else None
     spec = resolve_runner_spec(
@@ -222,13 +173,13 @@ def _extract_job_sample(
     covered_cpu, used_core_s, peak_cores = _extract_cpu_fields(job, jog)
     wall_seconds = job.wall_seconds if job.timing_status == TimingStatus.COMPLETE else None
     billed_cost = jog.billed_cost_usd if jog is not None else None
-    pool = _matching_shard_pool(job, shard_pools)
-    is_latest = job.parent_run_attempt is None and job.run_attempt == report.provenance.run_attempt
-    cp_slack = cp_slacks.get(job.name) if is_latest else None
+    pool = diag.shard_pools[0] if diag and len(diag.shard_pools) == 1 else None
+    path = diag.critical_path if diag else None
+    cp_slack = path.observed_slack_seconds if path else None
 
     return JobSizingSampleV1(
         repository=report.provenance.repository,
-        workflow_name=report.provenance.workflow_name,
+        workflow_name=report.provenance.workflow_name or "",
         run_id=job.source_run_id or report.provenance.run_id,
         job_id=job.job_id,
         run_attempt=job.run_attempt,
@@ -261,14 +212,14 @@ def _extract_job_sample(
         billed_cost_usd=billed_cost,
         estimated_cost_usd=charge_runner_spec(spec, wall_seconds) if wall_seconds is not None else None,
         cost_is_authoritative=billed_cost is not None,
-        slot_occupancy=pool.active_seconds / pool.capacity_seconds if pool is not None and pool.capacity_seconds > 0 else None,
+        slot_occupancy=pool.slot_occupancy if pool else None,
         configured_shards=pool.configured_shards if pool is not None else None,
         critical_path_complete=cp_slack is not None,
-        on_execution_path=(job.name in cp_exec_set) if cp_slack is not None else None,
-        on_observed_path=(job.name in cp_obs_set) if cp_slack is not None else None,
+        on_execution_path=path.on_execution_critical_path if path else None,
+        on_observed_path=path.on_observed_critical_path if path else None,
         slack_seconds=cp_slack,
-        workload_scope=scope,
-        steps=_merge_steps(job, jog),
+        workload_scope=_workload_scope(report, job),
+        steps=_step_samples(diag),
     )
 
 
@@ -283,33 +234,24 @@ def extract_report_samples(
     effective_private = repository_private if repository_private is not None else _infer_report_privacy(report)
     recorded_rates, plugin_recorded = _recorded_rates(report)
     effective_rates = list(rates) if rates else recorded_rates
-    scope = _report_workload_scope(report)
 
     jog_by_job_id: dict[int, JogJobTelemetryV1] = {}
     for evidence in read_evidence(report):
         if isinstance(evidence, JogEvidence):
             jog_by_job_id.update(evidence.jobs)
 
-    shard_pools = [m for m in report.measurements if isinstance(m, ShardPoolMeasurement)]
-    cp = report.critical_path if report.critical_path and report.critical_path.status == "complete" else None
-    cp_slacks: dict[str, float] = {node.name: node.slack_seconds for node in cp.nodes} if cp is not None else {}
-    cp_exec_set = set(cp.execution_path) if cp is not None else set()
-    cp_obs_set = set(cp.observed_path) if cp is not None else set()
+    diagnostics = {(item.job_id, item.run_attempt): item for item in analyze_report(report).jobs}
 
     return [
         _extract_job_sample(
             report,
             job,
             jog=jog_by_job_id.get(job.job_id),
-            shard_pools=shard_pools,
-            cp_slacks=cp_slacks,
-            cp_exec_set=cp_exec_set,
-            cp_obs_set=cp_obs_set,
+            diag=diagnostics.get((job.job_id, job.run_attempt)),
             effective_rates=effective_rates,
             plugin_recorded=plugin_recorded,
             effective_private=effective_private,
             pricing_plugins=pricing_plugins,
-            scope=scope,
             has_explicit_rates=bool(rates),
         )
         for job in report.billing_jobs

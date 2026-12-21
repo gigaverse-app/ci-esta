@@ -1,16 +1,32 @@
 # Historical runner sizing and opportunity ranking
 
 `ci-esta sizing` analyzes saved `ci-observability/v1` reports (or `JobSizingSampleV1`
-arrays) offline and outputs structured `SizingPlanV1` JSON (`schema_version: "ci-esta/runner-sizing/v1"`).
-It owns historical runner sizing, tradeoff quantification, safety guards, and
-deterministic opportunity ranking only; downstream renderers consume its single
-narrow `SizingOutcomeV1` contract (`plan.outcomes` / `decision.outcome`),
-keeping offline analysis separate from live rendering.
+arrays) offline and outputs structured `SizingPlanV1` JSON (`schema_version: "ci-esta/sizing-plan/v1"`).
+The CLI ranks potential changes and explains each decision in `plan.decisions`.
+It never changes runner labels.
+
+## Sticky comment
+
+Set `runner-sizing-history` on the CI observability action to a local directory
+of trusted prior report JSON files. Keep one report per file directly in that
+directory and select a time window with comparable workloads. The action
+reads these files locally and makes no extra API requests. It compares earlier
+runs of the same repository and workflow, includes the current attempt, and
+uses only unambiguous successful jobs with matching runner and measured CPU.
+A full workload requires a matching execution decision for the job, run,
+attempt and commit. Unknown or selective scope cannot justify downsizing.
+A memory kill remains evidence even when workload scope is unknown.
+
+The sticky comment shows the lower of the estimated and billed cost reductions
+when both reach 10% after overhead. Historical comparisons are observational.
+Use a paired benchmark before changing a runner. Missing or invalid history
+leaves the current report intact. Explicit `ci-esta.runner-sizing` extensions
+take precedence. The CLI plan and this presentation extension have distinct schemas.
 
 ## Proven savings vs candidates
 
 Every job decision separates its action (`keep`, `downsize`, `upsize`, `switch_provider`, `hold`)
-from its epistemic tier (`proven`, `candidate`, `insufficient`):
+from the strength of its evidence (`proven`, `candidate`, `insufficient`):
 
 | Tier | Meaning | Summary accounting |
 | --- | --- | --- |
@@ -32,7 +48,7 @@ from its epistemic tier (`proven`, `candidate`, `insufficient`):
   `setup_peak_isolated` and `setup_dominated` activate only when explicit
   `StepPhase` classifications are present.
 - **Savings threshold (`P >= 10%` inclusive):** Cost-saving moves must achieve
-  `P >= min_savings_ratio` (default `10%`, inclusive) in exact `Decimal` on
+  `P >= min_savings_ratio` (default `10%`, inclusive) using exact fractions for
   estimated unrounded savings after slowdown and retry overhead on the affected
   job, in addition to positive billed savings after per-minute / per-second
   billing rounding (`minute_rounding_cliff`, `price_break_eliminates_savings`,

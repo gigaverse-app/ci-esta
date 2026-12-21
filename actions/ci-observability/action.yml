@@ -39,6 +39,10 @@ inputs:
       sanitized direct prerequisites. Never pass arbitrary needs outputs.
     required: false
     default: "[]"
+  runner-sizing-history:
+    description: Directory of trusted prior ci-observability/v1 JSON reports for runner sizing.
+    required: false
+    default: ""
   extensions-file:
     description: Optional JSON object containing typed consumer enrichment.
     required: false
@@ -188,6 +192,7 @@ runs:
         INPUT_REQUIRED_GATES_JSON: ${{ inputs.required-gates-json }}
         INPUT_JOB_DEPENDENCIES_JSON: ${{ inputs.job-dependencies-json }}
         INPUT_ANALYZE_CRITICAL_PATH: ${{ inputs.analyze-critical-path }}
+        INPUT_RUNNER_SIZING_HISTORY: ${{ inputs.runner-sizing-history }}
         INPUT_EXTENSIONS_FILE: ${{ inputs.extensions-file }}
         INPUT_REPOSITORY_SIGNALS_FILE: ${{ inputs.repository-signals-file }}
         INPUT_REPORT_OUTPUT: ${{ inputs.report-output }}

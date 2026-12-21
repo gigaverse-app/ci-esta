@@ -15,6 +15,7 @@ from ci_esta.ci_observability.sizing.catalog import (
     candidate_runners_for,
     charge_runner_spec,
     resolve_runner_spec,
+    unrounded_cost_fraction,
     unrounded_cost_usd,
 )
 from ci_esta.ci_observability.sizing.extract import deduplicate_samples, extract_reports
@@ -51,6 +52,7 @@ _INSUFFICIENCY_CODES = frozenset(
         GuardCode.MISSING_MEMORY_TELEMETRY,
         GuardCode.UNPRICED_RUNNER,
         GuardCode.SELECTIVE_ONLY_COHORT,
+        GuardCode.UNKNOWN_WORKLOAD_SCOPE,
     }
 )
 _TNum = TypeVar("_TNum", int, float)
@@ -64,12 +66,6 @@ class _CostRollup:
     median_pass_cost: Decimal | None
     effective_cost_per_pass: Decimal | None
     effective_unrounded_cost_per_pass: Decimal | None
-
-
-def _exact_unrounded_fraction(spec: RunnerSpecV1, wall_seconds: float) -> Fraction | None:
-    if spec.usd_per_minute is None or wall_seconds < 0 or not math.isfinite(wall_seconds):
-        return None
-    return Fraction(Decimal(str(wall_seconds))) * Fraction(spec.usd_per_minute) / 60
 
 
 def _guard(
@@ -156,7 +152,10 @@ def _step_setup_profile(sample: JobSizingSampleV1, policy: SizingPolicyV1) -> tu
     setup_share = min(sum(step.wall_seconds for step in setup_steps) / total_wall, 1.0)
     setup_cores = [step.avg_cores for step in setup_steps if step.avg_cores is not None]
     work_cores = [step.avg_cores for step in work_steps if step.avg_cores is not None]
-    if not setup_cores or not work_cores:
+    if not setup_cores or not work_cores or any(
+        step.wall_seconds > 0 and (step.phase not in {StepPhase.SETUP, StepPhase.WORK} or step.avg_cores is None)
+        for step in sample.steps
+    ):
         return setup_share, False
     max_setup, max_work = max(setup_cores), max(work_cores)
     peak_matches_setup = sample.peak_cores is None or max_setup >= 0.70 * sample.peak_cores
@@ -187,7 +186,11 @@ def _select_comparable_scope(
             observed=float(len(selected_samples)),
         )
         return WorkloadScope.SELECTED, selected_samples, [guard]
-    return (WorkloadScope.FULL if full_samples else WorkloadScope.UNKNOWN), list(full_samples or samples), []
+    if full_samples:
+        return WorkloadScope.FULL, full_samples, []
+    return WorkloadScope.UNKNOWN, list(samples), [
+        _guard(GuardCode.UNKNOWN_WORKLOAD_SCOPE, GuardSeverity.BLOCKER, "Workload scope is unavailable.")
+    ]
 
 
 def _summarize_costs(
@@ -231,6 +234,8 @@ def _summarize_cohort(
     scope: WorkloadScope,
     samples: Sequence[JobSizingSampleV1],
     policy: SizingPolicyV1,
+    *,
+    all_attempts: Sequence[JobSizingSampleV1],
 ) -> CohortStatsV1:
     non_skipped = [s for s in samples if s.conclusion != "skipped"]
     passes = [s for s in non_skipped if _sample_is_pass(s)]
@@ -291,7 +296,8 @@ def _summarize_cohort(
         memory_samples=len(mem_peaks),
         p95_memory_peak_bytes=_quantile(mem_peaks, 0.95),
         max_memory_peak_bytes=max(mem_peaks) if mem_peaks else None,
-        memory_kills=sum(s.memory_kills for s in non_skipped),
+        # A kill on a partial or unknown workload remains relevant to the same runner.
+        memory_kills=sum(s.memory_kills for s in all_attempts),
         occupancy_samples=len(occupancies),
         median_slot_occupancy=round(statistics.median(occupancies), 4) if occupancies else None,
         max_configured_shards=max(shard_counts) if shard_counts else None,
@@ -398,7 +404,7 @@ def _cost_savings_guards(
     # INVARIANT I5 (enforcement point): P >= min_savings_ratio (default 10%) inclusive is checked
     # in exact rational arithmetic on estimated unrounded savings after overhead on the affected job.
     min_ratio = Fraction(Decimal(str(policy.min_savings_ratio)))
-    effective_ratio = unrounded_ratio if unrounded_ratio is not None else Fraction(savings_pp, current_cost)
+    effective_ratio = unrounded_ratio if unrounded_ratio is not None else Fraction(savings_pp) / Fraction(current_cost)
     if effective_ratio < min_ratio or savings_pp < policy.min_savings_per_pass_usd:
         return [
             _guard(
@@ -493,8 +499,8 @@ def _project_cohort_samples(
             cliff_hits += 1
         c_cur = sample.effective_cost_usd or charge_runner_spec(current.runner, sample.wall_seconds)
         c_exp, c_wc = charge_runner_spec(target, exp_w), charge_runner_spec(target, wc_w)
-        u_cur = _exact_unrounded_fraction(current.runner, sample.billed_seconds or sample.wall_seconds)
-        u_wc = _exact_unrounded_fraction(target, wc_w)
+        u_cur = unrounded_cost_fraction(current.runner, sample.billed_seconds or sample.wall_seconds)
+        u_wc = unrounded_cost_fraction(target, wc_w)
         if c_cur is not None and c_exp is not None and c_wc is not None:
             cur_costs.append(c_cur)
             exp_costs.append(c_exp)
@@ -542,7 +548,7 @@ def _project_cohort_samples(
         expected_wall_delta_seconds=exp_delta, worst_case_wall_delta_seconds=wc_delta,
         current_cost_per_pass_usd=cur_cost_pp, expected_cost_per_pass_usd=exp_pp, worst_case_cost_per_pass_usd=wc_pp,
         expected_savings_per_pass_usd=exp_sav, conservative_savings_per_pass_usd=cons_sav,
-        estimated_unrounded_savings_ratio=round(float(unrounded_ratio), 6) if unrounded_ratio is not None else None,
+        estimated_unrounded_savings_ratio=float(unrounded_ratio) if unrounded_ratio is not None else None,
         expected_savings_ratio=round(float(exp_sav / cur_cost_pp), 4) if cur_cost_pp > 0 else 0.0,
         conservative_savings_ratio=round(float(cons_sav / cur_cost_pp), 4) if cur_cost_pp > 0 else 0.0,
         expected_window_savings_usd=_quantize_usd(exp_sav * Decimal(len(passes))),
@@ -562,7 +568,7 @@ def _comparative_unrounded_ratio(
         if passes <= 0 or not samples:
             return None
         timed = [s for s in samples if s.conclusion != "skipped" and s.wall_seconds is not None and s.wall_seconds > 0]
-        parts = [_exact_unrounded_fraction(spec, s.billed_seconds or s.wall_seconds or 0.0) for s in timed]
+        parts = [unrounded_cost_fraction(spec, s.billed_seconds or s.wall_seconds or 0.0) for s in timed]
         if not timed or any(p is None for p in parts):
             return None
         return sum((p for p in parts if p is not None), start=Fraction(0)) / passes
@@ -594,8 +600,10 @@ def _comparative_reliability_guards(current: CohortStatsV1, target: CohortStatsV
                 threshold=float(policy.min_comparative_samples),
             )
         )
-    if current.workload_scope == WorkloadScope.FULL and target.workload_scope == WorkloadScope.SELECTED:
-        guards.append(_guard(GuardCode.SELECTIVE_ONLY_COHORT, GuardSeverity.BLOCKER, "Observed target runs cover only selective scope, not full scope."))
+    if WorkloadScope.UNKNOWN in (current.workload_scope, target.workload_scope):
+        guards.append(_guard(GuardCode.UNKNOWN_WORKLOAD_SCOPE, GuardSeverity.BLOCKER, "Cannot verify comparable workload scope."))
+    if WorkloadScope.SELECTED in (current.workload_scope, target.workload_scope):
+        guards.append(_guard(GuardCode.SELECTIVE_ONLY_COHORT, GuardSeverity.BLOCKER, "Selective runs cannot establish full-suite savings."))
     if target.memory_kills > 0:
         guards.append(_guard(GuardCode.OOM_KILLS_OBSERVED, GuardSeverity.BLOCKER, f"Target runner observed {target.memory_kills} OOM kill(s).", observed=float(target.memory_kills), threshold=0.0))
     if current.pass_rate is not None and target.pass_rate is not None and target.pass_rate < current.pass_rate - policy.max_failure_rate_regression:
@@ -617,6 +625,9 @@ def _evaluate_comparative(
     target = target_cohort.runner
     action = _action_for_transition(current.runner, target)
     guards = _comparative_reliability_guards(current, target_cohort, policy)
+    if current.memory_kills and action != SizingAction.UPSIZE:
+        guards.append(_guard(GuardCode.OOM_KILLS_OBSERVED, GuardSeverity.BLOCKER,
+                             "Current runner observed an OOM kill. Only larger runners are eligible."))
 
     wall_delta = round(target_cohort.median_wall_seconds - current.median_wall_seconds, 2) if target_cohort.median_wall_seconds is not None and current.median_wall_seconds is not None else None
     queue_delta = round(target_cohort.median_queue_seconds - current.median_queue_seconds, 2) if target_cohort.median_queue_seconds is not None and current.median_queue_seconds is not None else None
@@ -645,9 +656,7 @@ def _evaluate_comparative(
             guards.append(_guard(GuardCode.INSUFFICIENT_SAVINGS, GuardSeverity.BLOCKER, "Larger runner did not fix OOM kills, meet critical-path threshold, or reduce cost."))
 
     has_blocker = any(g.severity == GuardSeverity.BLOCKER for g in guards)
-    sparse_codes = {GuardCode.TARGET_OBSERVATIONS_SPARSE, GuardCode.UNPRICED_RUNNER, GuardCode.SELECTIVE_ONLY_COHORT}
-    # INVARIANT I2 (enforcement point): PROVEN requires direct comparable runs on both runners with zero blockers.
-    tier = EvidenceTier.INSUFFICIENT if any(g.code in sparse_codes for g in guards) else EvidenceTier.PROVEN
+    tier = EvidenceTier.INSUFFICIENT if has_blocker else EvidenceTier.PROVEN
     return CandidateEvaluationV1(
         target=target, action=action, evidence_tier=tier, confidence=DecisionConfidence.HIGH if not has_blocker else DecisionConfidence.LOW,
         eligible=not has_blocker, comparative_samples=target_cohort.completed_passes,
@@ -656,7 +665,7 @@ def _evaluate_comparative(
         projected_critical_path_delta_seconds=cp_delta, current_cost_per_pass_usd=cur_cost,
         expected_cost_per_pass_usd=tgt_cost, worst_case_cost_per_pass_usd=tgt_cost,
         expected_savings_per_pass_usd=savings_pp, conservative_savings_per_pass_usd=savings_pp,
-        estimated_unrounded_savings_ratio=round(float(unrounded_ratio), 6) if unrounded_ratio is not None else None,
+        estimated_unrounded_savings_ratio=float(unrounded_ratio) if unrounded_ratio is not None else None,
         expected_savings_ratio=savings_ratio, conservative_savings_ratio=savings_ratio,
         expected_window_savings_usd=window_savings, conservative_window_savings_usd=window_savings,
         break_even_slowdown_multiplier=break_even, guards=guards,
@@ -929,7 +938,7 @@ def _decide_job(
     current_label = max(by_runner, key=lambda lbl: (max(_sample_timestamp(s) for s in by_runner[lbl][1]), len(by_runner[lbl][1]), lbl))
     current_spec, current_raw = by_runner[current_label]
     scope, current_scoped, scope_guards = _select_comparable_scope(current_raw)
-    current_stats = _summarize_cohort(current_spec, scope, current_scoped, policy)
+    current_stats = _summarize_cohort(current_spec, scope, current_scoped, policy, all_attempts=current_raw)
     current_passes = [s for s in current_scoped if _sample_is_pass(s)]
 
     alt_cohorts: dict[str, CohortStatsV1] = {}
@@ -937,7 +946,7 @@ def _decide_job(
     for label, (spec, alt_samples) in sorted(by_runner.items()):
         if label != current_label:
             alt_scope, alt_scoped, _ = _select_comparable_scope(alt_samples)
-            alt_cohorts[label] = _summarize_cohort(spec, alt_scope, alt_scoped, policy)
+            alt_cohorts[label] = _summarize_cohort(spec, alt_scope, alt_scoped, policy, all_attempts=alt_samples)
             alt_scoped_by_label[label] = alt_scoped
 
     privacy_values = {s.repository_private for s in job_samples if s.repository_private is not None}
@@ -950,7 +959,7 @@ def _decide_job(
     evaluations: list[CandidateEvaluationV1] = []
     for target in candidates:
         alt = alt_cohorts.get(target.runner_label)
-        if alt is not None and alt.completed_passes >= policy.min_comparative_samples:
+        if alt is not None and (alt.memory_kills or alt.completed_passes >= policy.min_comparative_samples):
             evaluations.append(
                 _evaluate_comparative(
                     current_stats,

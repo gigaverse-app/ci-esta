@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from ci_esta.ci_observability.models import CiObservabilityReportV1, RunnerSkuRateV1
+from ci_esta.ci_observability.models import CiObservabilityReportV1, RunnerCpuAllocation, RunnerSkuRateV1
 from ci_esta.ci_observability.sizing import (
     BillingUnit,
     DecisionConfidence,
@@ -142,6 +142,7 @@ class TestEndToEndReportPipelineAndCli:
                 run_id=3000 + i,
                 job_id=7000 + i,
                 job_name="lint-check",
+                selected_work=(10, 10),
                 size="jog-8vcpu",
                 wall_seconds=120.0,
                 avg_cores=0.9,
@@ -1069,3 +1070,88 @@ class TestStabilityRankingAndContractInvariants:
         gh_spec = resolve_runner_spec(["ubuntu-latest"], repository_private=True, pricing_plugins=())
         assert gh_spec.billing_unit == BillingUnit.PER_MINUTE
         assert charge_runner_spec(gh_spec, 61.0) == Decimal("0.012")
+
+
+@pytest.mark.parametrize("current_scope,target_scope", [
+    (WorkloadScope.SELECTED, WorkloadScope.SELECTED),
+    (WorkloadScope.SELECTED, WorkloadScope.FULL),
+    (WorkloadScope.FULL, WorkloadScope.UNKNOWN),
+    (WorkloadScope.UNKNOWN, WorkloadScope.UNKNOWN),
+])
+def test_direct_comparison_cannot_prove_full_suite_savings_on_unverified_scope(
+    current_scope: WorkloadScope, target_scope: WorkloadScope,
+) -> None:
+    target = make_sizing_cohort(6, start_job_id=5, start_run_id=1, start_hour=0,
+                                runner_label="jog-4vcpu", workload_scope=target_scope)
+    current = make_sizing_cohort(6, start_job_id=25, start_run_id=21, start_hour=10,
+                                 runner_label="jog-8vcpu", workload_scope=current_scope)
+    decision = analyze_sizing(target + current).decisions[0]
+    assert decision.outcome.evidence_tier != EvidenceTier.PROVEN
+    assert not next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu").eligible
+    if current_scope != WorkloadScope.FULL:
+        assert decision.outcome.action != SizingAction.DOWNSIZE
+
+
+def test_equally_complete_duplicate_samples_preserve_oom_regardless_of_input_order() -> None:
+    first = make_sizing_sample()
+    oom = first.model_copy(update={"memory_kills": 1})
+    assert deduplicate_samples([first, oom]) == deduplicate_samples([oom, first]) == [oom]
+
+def test_step_proof_and_provider_identity_are_bound_to_the_same_attempt() -> None:
+    from ci_esta.measurements import CacheMeasurement
+
+    report = make_jog_observability_report(run_id=701, job_id=42, selected_work=(10, 10))
+    job = report.latest_attempt_jobs[0]
+    step = job.steps[0]
+    cache = CacheMeasurement(
+        job=job.name, scope="uv", run_id=701, run_attempt=1, head_sha=report.provenance.head_sha,
+        runner_name=job.runner_name, started_at=step.started_at, completed_at=step.completed_at,
+        outcome="hit", sync_seconds=step.wall_seconds,
+    )
+    report = report.model_copy(update={"measurements": [cache]})
+    sample, peer, _ = extract_report_samples(report)
+    assert sample.steps[0].phase == StepPhase.SETUP and sample.steps[0].avg_cores == 2.2
+    assert sample.steps[1].phase == StepPhase.UNKNOWN
+    assert peer.workload_scope == WorkloadScope.UNKNOWN
+    report.extensions["ci-esta.runner-providers"]["jog"]["jobs"]["42"]["run_attempt"] = 2
+    stale = extract_report_samples(report)[0]
+    assert not stale.cost_is_authoritative and stale.peak_cores is None
+    assert stale.steps[0].avg_cores is None
+
+
+def test_sticky_history_prices_only_matching_full_jobs(tmp_path: Path) -> None:
+    from ci_esta.ci_observability.report import render_markdown
+    from ci_esta.ci_observability.sizing.sticky import with_sizing_history
+
+    for i in range(5):
+        prior = make_jog_observability_report(run_id=300+i, job_id=500+i, offset_hours=i, selected_work=(10, 10))
+        (tmp_path / f"{i}.json").write_text(prior.model_dump_json(), encoding="utf-8")
+    for selected, killed, expected in [(10, 0, True), (2, 0, False), (10, 1, False)]:
+        report = make_jog_observability_report(
+            run_id=306, job_id=506, offset_hours=6, selected_work=(selected, 10), memory_kills=killed,
+        )
+        allocation = RunnerCpuAllocation(pool="jog-8vcpu", cores=8, occupied_seconds=120,
+                                         covered_seconds=120, used_core_seconds=192, peak_sampled_cores=2.2)
+        jobs = list(report.billing_jobs)
+        jobs[0] = jobs[0].model_copy(update={"cpu_allocation": allocation})
+        report = report.model_copy(update={"billing_jobs": jobs, "latest_attempt_jobs": jobs})
+        assert "lower cost" not in render_markdown(report)
+        enriched = with_sizing_history(report, tmp_path)
+        assert ("lower cost" in render_markdown(enriched)) == expected
+        if expected:
+            assert "jog-8vcpu → jog" in render_markdown(enriched)
+            other = report.model_copy(update={"provenance": report.provenance.model_copy(update={"repository": "else/other"})})
+            assert with_sizing_history(other, tmp_path) is other
+            assert with_sizing_history(enriched, tmp_path) is enriched
+
+
+@pytest.mark.parametrize("killed_runner,passes", [("jog-4vcpu", 1), ("jog-4vcpu", 6), ("jog-8vcpu", 6)])
+def test_filtered_attempts_still_block_unsafe_downsizes(killed_runner: str, passes: int) -> None:
+    prior = make_sizing_cohort(passes, start_run_id=1, start_job_id=10, runner_label="jog-4vcpu")
+    current = make_sizing_cohort(6, start_hour=15, runner_label="jog-8vcpu")
+    failed = make_sizing_sample(run_id=30, job_id=40, offset_hours=10, runner_label=killed_runner,
+                                conclusion="failure", memory_kills=1, workload_scope=WorkloadScope.UNKNOWN)
+    decision = analyze_sizing([*prior, failed, *current]).decisions[0]
+    candidate = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
+    assert not candidate.eligible
+    assert any(g.code == GuardCode.OOM_KILLS_OBSERVED for g in candidate.guards)
