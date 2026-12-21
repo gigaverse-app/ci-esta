@@ -11,6 +11,7 @@ from ci_esta.ci_observability.providers.base import (
     ProviderEvidence,
     ResourceSample,
     StepResourceEvidence,
+    clip_resource_samples,
 )
 from ci_esta.ci_observability.providers.jog import JogRate
 
@@ -112,6 +113,7 @@ __all__ = [
     "ProviderEvidence",
     "ResourceSample",
     "StepResourceEvidence",
+    "clip_resource_samples",
     "collect_evidence",
     "evidence_jobs",
     "parse_plugins",

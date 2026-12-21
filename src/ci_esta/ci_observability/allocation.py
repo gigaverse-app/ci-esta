@@ -14,7 +14,7 @@ from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.models import ObservedJobV1, RunnerCpuAllocation, RunnerSkuRateV1
 from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
 from ci_esta.ci_observability.providers import PluginRate
-from ci_esta.ci_observability.providers.base import JobEvidence, ResourceSample
+from ci_esta.ci_observability.providers.base import JobEvidence, ResourceSample, clip_resource_samples
 
 
 class CounterSeries(BaseModel):
@@ -47,21 +47,10 @@ def measure_samples(
     end: float,
     allocation: RunnerCpuAllocation,
 ) -> None:
-    """Integrate non-overlapping provider samples clipped to [start, end].
-
-    INVARIANT (I3): A monotonic cursor prevents double-counting overlapping or duplicate
-    samples, and clipping to [start, end] keeps covered_seconds <= occupied_seconds.
-    """
-    if end <= start:
-        return
-    cursor = start
-    for sample in sorted(samples, key=lambda item: (item.start_seconds, item.end_seconds)):
-        lo = max(sample.start_seconds, cursor)
-        hi = min(sample.end_seconds, end)
-        if hi <= lo:
-            continue
-        overlap = hi - lo
-        cursor = hi
+    """Integrate non-overlapping provider samples clipped to [start, end] via the canonical clipper."""
+    normalized, _ = clip_resource_samples(samples, window_start=start, window_end=end)
+    for sample in normalized:
+        overlap = sample.duration_seconds
         allocation.covered_seconds += overlap
         allocation.used_core_seconds = (allocation.used_core_seconds or 0.0) + sample.avg_cores * overlap
         allocation.peak_sampled_cores = max(sample.avg_cores, allocation.peak_sampled_cores or 0.0)

@@ -1163,11 +1163,20 @@ def test_allocation_prefers_native_samples_avoids_double_counting_and_falls_back
                         {"startMs": epoch_ms + 20_000, "endMs": epoch_ms + 45_000, "stepNumber": 2, "cpuMillicpus": 2000},
                     ]
                 },
-            }
+            },
+            window_start=start,
+            window_end=end,
+            job_id=1,
+            run_attempt=1,
         ),
         2: parse_job_run_telemetry(
-            {"size": "jog-8vcpu", "seconds": 50, "cost": 3667, "cpuPeakMillicpus": 656, "resources": {"samples": [], "steps": []}}
+            {"size": "jog-8vcpu", "seconds": 50, "cost": 3667, "cpuPeakMillicpus": 656, "resources": {"samples": [], "steps": []}},
+            window_start=start,
+            window_end=end,
+            job_id=2,
+            run_attempt=1,
         ),
+        # Exercises the real windowed JogEvidence.collect path where all samples fall outside [start, end].
         3: parse_job_run_telemetry(
             {
                 "size": "jog-8vcpu",
@@ -1175,9 +1184,14 @@ def test_allocation_prefers_native_samples_avoids_double_counting_and_falls_back
                 "cost": 3667,
                 "cpuPeakMillicpus": 7700,
                 "resources": {"samples": [{"startMs": 0, "endMs": 30_000, "cpuMillicpus": 5000}]},
-            }
+            },
+            window_start=start,
+            window_end=end,
+            job_id=3,
+            run_attempt=1,
         ),
     }
+    assert ev[3].peak_cores is None and ev[3].samples == []
     log = f"2026-12-20T10:00:49Z [ci-esta-job-cpu] start_ms={epoch_ms + 500} end_ms={epoch_ms + 49000} used_usec=90000000"
     read_log = Mock(return_value=log)
     rows = allocation.collect(
@@ -1233,7 +1247,136 @@ def test_legacy_saved_jog_report_without_samples_or_step_peaks_replays_offline()
     replayed = CiObservabilityReportV1.model_validate_json(saved.model_dump_json())
     assert len(read_evidence(replayed)) == 1
     assert read_job_evidence(replayed)[9001].billed_cost_usd == Decimal("0.004400")
+    assert read_job_evidence(replayed)[9001].provider is None
     assert read_job_samples(replayed, 9001) == ()
     steps = read_job_step_resources(replayed, 9001)
     assert len(steps) == 1 and isinstance(steps[0], StepResourceEvidence) and steps[0].peak_cores is None
     assert "Jog runner telemetry" in render_markdown(replayed)
+
+
+def test_step_number_alignment_rejects_unknown_skipped_and_time_misaligned_steps() -> None:
+    """INVARIANT (Step alignment): Unaligned step numbers clear step attribution without dropping job CPU."""
+    start = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    t0 = int(start.timestamp() * 1000)
+    job = _observe_job(
+        GitHubJobV1(
+            id=801,
+            name="Tests",
+            run_attempt=2,
+            source_run_id=9999,
+            labels=["jog-8vcpu"],
+            runner_name="jog-801",
+            status="completed",
+            conclusion="success",
+            started_at=start,
+            completed_at=end,
+            steps=[
+                GitHubStepV1(number=1, name="Setup", status="completed", conclusion="success", started_at=start, completed_at=start + timedelta(seconds=10)),
+                GitHubStepV1(number=2, name="Skipped step", status="completed", conclusion="skipped", started_at=start + timedelta(seconds=10), completed_at=start + timedelta(seconds=10)),
+                GitHubStepV1(number=3, name="Run suite", status="completed", conclusion="success", started_at=start + timedelta(seconds=10), completed_at=end),
+            ],
+        ),
+        start,
+        end,
+    )
+    payload = {
+        "size": "jog-8vcpu",
+        "seconds": 30,
+        "cost": 2200,
+        "resources": {
+            "samples": [
+                # Aligned with step 1 (0..10s)
+                {"startMs": t0 + 1000, "endMs": t0 + 5000, "stepNumber": 1, "cpuMillicpus": 6000},
+                # Misaligned: points to skipped step 2
+                {"startMs": t0 + 10_000, "endMs": t0 + 12_000, "stepNumber": 2, "cpuMillicpus": 2000},
+                # Misaligned: step 99 does not exist in job.steps
+                {"startMs": t0 + 12_000, "endMs": t0 + 15_000, "stepNumber": 99, "cpuMillicpus": 3000},
+                # Misaligned: claims step 1 (0..10s) but occurs at 20..25s
+                {"startMs": t0 + 20_000, "endMs": t0 + 25_000, "stepNumber": 1, "cpuMillicpus": 5000},
+                # Aligned with step 3 (10..30s)
+                {"startMs": t0 + 25_000, "endMs": t0 + 29_000, "stepNumber": 3, "cpuMillicpus": 4000},
+            ],
+            "steps": [
+                {"number": 1, "measuredMs": 9000, "cpuMillicpus": 5500},
+                {"number": 2, "measuredMs": 2000, "cpuMillicpus": 2000},
+                {"number": 99, "measuredMs": 3000, "cpuMillicpus": 3000},
+                {"number": 3, "measuredMs": 4000, "cpuMillicpus": 4000},
+            ],
+        },
+    }
+    telemetry = parse_job_run_telemetry(
+        payload,
+        observed_steps=job.steps,
+        window_start=job.started_at,
+        window_end=job.completed_at,
+        job_id=job.job_id,
+        run_attempt=job.run_attempt,
+        source_run_id=job.source_run_id,
+    )
+    # Job-level provenance and CPU coverage are preserved across all 5 in-window intervals (18s total).
+    assert (telemetry.provider, telemetry.job_id, telemetry.run_attempt, telemetry.source_run_id) == ("jog", 801, 2, 9999)
+    assert telemetry.covered_seconds == pytest.approx(18.0)
+    assert [s.step_number for s in telemetry.resource_samples()] == [1, None, None, None, 3]
+    assert [s.step_name for s in telemetry.resource_samples()] == ["Setup", None, None, None, "Run suite"]
+    # Step summaries include ONLY aligned steps 1 and 3 (never skipped step 2, nonexistent step 99, or 20..25s sample).
+    steps_by_num = {s.step_number: s for s in telemetry.step_resources()}
+    assert set(steps_by_num) == {1, 3}
+    assert steps_by_num[1].measured_seconds == pytest.approx(4.0)
+    assert steps_by_num[1].peak_cores == pytest.approx(6.0)
+    assert steps_by_num[3].measured_seconds == pytest.approx(4.0)
+    assert steps_by_num[3].peak_cores == pytest.approx(4.0)
+
+
+def test_jog_collect_ignores_non_jog_and_empty_label_jobs_even_when_list_is_truncated(monkeypatch) -> None:
+    """INVARIANT (I4/I6): Truncated Stage 1 pagination never crashes on empty labels or fetches non-Jog jobs."""
+    monkeypatch.setenv("INPUT_JOG_TOKEN", "jog_pat_secret")
+    start = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    empty_label_job = _observe_job(
+        GitHubJobV1(id=901, name="NoLabel", labels=[], runner_name=None, status="completed", started_at=start, completed_at=end),
+        start,
+        end,
+    )
+    ubuntu_job = _observe_job(
+        GitHubJobV1(id=902, name="Hosted", labels=["ubuntu-latest"], runner_name="GitHub Actions 1", status="completed", started_at=start, completed_at=end),
+        start,
+        end,
+    )
+    jog_job = _observe_job(
+        GitHubJobV1(id=903, name="JogJob", labels=["jog-4vcpu"], runner_name="jog-903", status="completed", started_at=start, completed_at=end),
+        start,
+        end,
+    )
+    detail_ids: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "repo" in request.url.params:
+            return httpx.Response(200, json={"runs": [], "next": "cursor-page-2"})
+        jid = int(request.url.params["jobId"])
+        detail_ids.append(jid)
+        return httpx.Response(
+            200,
+            json={
+                "runs": [
+                    {
+                        "jobId": jid,
+                        "job": {"repo": "acme/app", "name": "JogJob"},
+                        "at": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "size": "jog-4vcpu",
+                        "seconds": 30,
+                        "cost": 1200,
+                        "resources": {"samples": [], "steps": []},
+                    }
+                ]
+            },
+        )
+
+    with patch.object(jog_api_module, "JogApiClient", side_effect=_mock_jog_client(handler)):
+        evidence = JogEvidence.collect("acme/app", None, [empty_label_job, ubuntu_job, jog_job])
+
+    assert evidence is not None
+    assert evidence.provider == "jog"
+    assert detail_ids == [903]
+    assert set(evidence.jobs) == {903}
+    assert (evidence.jobs[903].provider, evidence.jobs[903].job_id, evidence.jobs[903].run_attempt) == ("jog", 903, 1)
