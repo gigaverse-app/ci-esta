@@ -82,6 +82,8 @@ extra:
   - docs/tutorials/adoption-checklist.md
   - docs/tutorials/measure-critical-path.md
   - docs/actions.md
+  - source: actions/test-recovery/README.md
+    as: docs/test-recovery.md
   - docs/agents.md
   - docs/alternatives.md
   - docs/benchmarks/2026-10-22.md
@@ -145,6 +147,7 @@ nav:
   - Balance tests with timing data: docs/learned-test-timings.md
   - Reuse successful job evidence: docs/evidence-reuse.md
   - Re-run what failed first: docs/failed-first.md
+  - Resume a Playwright run: docs/test-recovery.md
   - Evidence discovery internals: docs/evidence-discovery.md
   - Validate skipped test lanes: docs/selected-gates.md
 - Actions and integrations:

@@ -47,6 +47,10 @@ human keeps merging, required-check settings, runner groups and secrets.
   `run-bun-tests` `previous-failures`, or the pytest changed-files list plus `ci-esta-pytest canary-run`. Previous
   failures are re-selected even when untouched, and a still-red PR stops after that batch. Upload each run's JUnit so the
   next run can read it. See [failed-first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/).
+- For long, independently repeatable Playwright cases, consider [test-recovery](https://ci-esta.readthedocs.io/en/latest/docs/test-recovery/)
+  across CI attempts on the same commit and immutable deployment. Verify that only the failed case runs
+  again and that a changed target rejects reuse. Start fresh if the plan or fixtures changed. Use
+  Playwright retries for flakes within a single job.
 - A request for **full adoption** includes every applicable capability: selection, lane planning, validated
   evidence reuse, measured setup/cache, learned timing and scheduling, strict gates, PR reports, telemetry
   and full checkpoints. Track each through implementation and verification. Do not silently defer them.

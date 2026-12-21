@@ -1,7 +1,7 @@
-name: Test run recovery
+name: Resume failed or interrupted Playwright tests
 description: >-
-  Expose the Playwright test recovery reporter and CLI for
-  context-bound, per-test incremental state tracking and selective recovery.
+  Get a reporter and CLI to rerun outstanding cases on the same build
+  and verify the entire suite across GitHub Actions attempts.
 outputs:
   reporter:
     description: Absolute path to the Playwright-compatible test recovery reporter (.mjs).

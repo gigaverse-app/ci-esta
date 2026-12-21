@@ -6,6 +6,10 @@ branch's previous run, runs those files before anything else, and by default sto
 soon as they fail again. A still-red PR gets its answer from one small batch instead of
 a full run; a fixed one goes on to the rest of the suite.
 
+Retrying the **same commit and deployment** after a long browser job failed?
+[Resume the Playwright run](../actions/test-recovery/README.md) to keep completed
+cases and rerun only the outstanding work.
+
 It also closes a selection gap. Selection runs the tests a change can reach. A fix in a
 helper, a fixture or an unrelated module may not reach the test that failed, so
 selection alone would never re-run it and the PR could look green while that test is

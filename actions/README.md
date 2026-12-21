@@ -19,7 +19,7 @@ Each piece is matched to the shape of the shared work:
 | Piece | Kind | Reused by |
 |-------|------|-----------|
 | [`promote-merged-pr-timings`](../docs/merged-pr-evidence.md) | composite action + Python collector | Default shared timing learning from final green merged PR validation, with completion and catch-up recovery |
-| [`test-recovery`](test-recovery/README.md) | composite action + Playwright reporter | Resume failed and unfinished cases on the same deployed build |
+| [`test-recovery`](test-recovery/README.md) | Playwright reporter and recovery CLI | Retry failed or unfinished end-to-end tests in a later CI attempt on the same build. Verify the combined result. |
 | [`weekly-checkpoint`](../docs/weekly-checkpoints.md) | composite action + CLI | Scheduled full validation with configurable workflows, ref and inputs |
 | [`restore-lean-packages`](../docs/lean-packages.md) | composite action | Private copies of prehydrated Lake dependencies on ephemeral Linux runners |
 | [`setup-cached-bun`](../docs/environment-cache.md#bun-dependency-downloads) | composite action | Pinned Bun, locked installation and measured dependency downloads |
