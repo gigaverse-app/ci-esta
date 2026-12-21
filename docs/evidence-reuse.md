@@ -458,15 +458,20 @@ rerun, expired run, or GitHub API error fails closed (`proven: 'false'`, empty
 `proof-run-id`) so callers execute normal validation. Callers still own version
 and lockfile consistency checks, required gate enforcement, and publication checks.
 
-### Revalidate one stale squash
+### Revalidate stale squashes
 
-Set `recheck-parent: 'true'` and use checkout depth 4 or full history to recover
-a comparison base when the source PR passed against an older branch tip. This
-adds no searches on an ordinary exact match. Only a fresh successful first
-attempt with ownership evidence is eligible. The release head must directly
-follow the current base and have the merge tree. The action independently checks
-the immediate parent of the squash using the same direct or merged-PR rules.
-It never continues to a second ancestor.
+Set `recheck-parent: 'true'` to recover a comparison base when source PRs passed
+against an older branch tip. This adds no searches on an ordinary exact match.
+The release head must directly follow the current base and have the merge tree.
+The action then checks first parents one at a time, using the same direct or
+merged-PR rules, and returns the nearest proven one. It only steps past a squash
+whose own PR has a fresh successful first attempt with ownership evidence. A
+failed, rerun, unowned or missing run, a different landed tree, or an API error
+ends the search with an empty output.
+
+The search covers at most five commits and only the history you fetch. Going back
+`N` commits needs checkout depth `N + 3`: depth 4 checks the immediate parent,
+depth 8 or full history covers all five.
 
 Even on success, `proven` remains `'false'` and `proof-run-id` stays empty.
 `recheck-base` is the earlier validated SHA, **never a skip signal**. Plan the

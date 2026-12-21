@@ -519,7 +519,7 @@ def test_stale_base_squash_behind_intervening_pr_fails_while_updated_pr_passes(t
     assert recheck()["recheck-base"] == ""
     active["run_attempt"] = 1
     source["pullsByNumber"]["200"]["base"]["sha"] = "f" * 40
-    assert recheck()["recheck-base"] == ""  # two stale squashes cannot chain
+    assert recheck()["recheck-base"] == ""  # two stale squashes with no proven ancestor behind them
 
     # Fresh PR #201 is based on squash_199, so its checked head tree equals its squash tree.
     git(repo, "checkout", "-q", "main")
@@ -558,6 +558,110 @@ def test_stale_base_squash_behind_intervening_pr_fails_while_updated_pr_passes(t
     fresh_out = _run_action(repo, context=_base_context(fresh_shas), api_state=fresh_state)
     assert fresh_out["proven"] == "true"
     assert fresh_out["proof-run-id"] == "7701"
+
+
+def _build_stale_chain(repo: Path, stale_count: int) -> tuple[dict[str, str], list[str], dict]:
+    """main = proven commit, then ``stale_count`` squashes whose PRs all passed against an older tip."""
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    write(repo, "a.txt", "0\n")
+    commits = [_commit_at(repo, "root", BASE_TIME)]
+    for index in range(stale_count + 1):
+        write(repo, f"change_{index}.txt", "x\n")
+        commits.append(_commit_at(repo, f"squash {index}", BASE_TIME + timedelta(minutes=2 + index)))
+    git(repo, "checkout", "-q", "-b", RELEASE_BRANCH)
+    write(repo, "CHANGELOG.md", "## 1.0.1\n")
+    head = _commit_at(repo, "release", BASE_TIME + timedelta(minutes=40))
+    git(repo, "checkout", "-q", "main")
+    merge = git(repo, "commit-tree", f"{head}^{{tree}}", "-p", commits[-1], "-p", head, "-m", "merge")
+    git(repo, "checkout", "-q", "--detach", merge)
+
+    release = {"base_sha": commits[-1], "pr_head_sha": head, "merge_sha": merge}
+    state: dict = {}
+    for index, sha in enumerate(commits[1:]):
+        source = _merged_pr_state(
+            {
+                **release,
+                "base_sha": sha,
+                "base_tree": git(repo, "rev-parse", f"{sha}^{{tree}}"),
+                # Only the first commit's PR was tested on its real parent.
+                "parent_sha": commits[0],
+            },
+            source_pr_number=500 + index,
+            source_head_sha=f"{index + 1:040x}",
+            source_run_id=8000 + 10 * index,
+        )
+        for key, value in source.items():
+            state.setdefault(key, {}).update(value)
+    return release, commits, state
+
+
+def _recheck_chain(repo: Path, release: dict[str, str], state: dict) -> dict[str, str]:
+    result = _run_action(repo, context=_base_context(release), api_state=state, recheck_parent="true")
+    # ENFORCEMENT: an ancestor's success is a comparison base and never proof for the release base.
+    assert (result["proven"], result["proof-run-id"]) == ("false", "")
+    return result
+
+
+@pytest.mark.parametrize(("stale_count", "recovered"), [(1, True), (2, True), (5, True), (6, False)])
+def test_recheck_walks_stale_squashes_to_the_nearest_proven_ancestor_within_the_bound(
+    tmp_path: Path, stale_count: int, recovered: bool
+) -> None:
+    """INVARIANT: recheck-base is the nearest proven first-parent ancestor, at most five commits behind."""
+    release, commits, state = _build_stale_chain(tmp_path, stale_count)
+    result = _recheck_chain(tmp_path, release, state)
+    assert result["recheck-base"] == (commits[1] if recovered else "")
+    if recovered:
+        assert "run 8000" in result["reason"]
+        # Every skipped squash is named, so the summary explains the whole range.
+        assert all(f"#{500 + index} base" in result["reason"] for index in range(1, stale_count + 1))
+
+
+@pytest.mark.parametrize(
+    "doubt", ["failed", "rerun", "cancelled", "unowned", "forked", "no_pull_request", "tree", "main_failure", "api_error"]
+)
+@pytest.mark.parametrize("position", ["intermediate", "ancestor"])
+def test_recheck_never_walks_past_a_commit_with_doubtful_evidence(tmp_path: Path, doubt: str, position: str) -> None:
+    """INVARIANT: only a cleanly passing stale squash may be skipped; any other doubt ends the walk."""
+    release, commits, state = _build_stale_chain(tmp_path, 3)
+    index = {"intermediate": 2, "ancestor": 0}[position]
+    sha, head, run_id = commits[index + 1], f"{index + 1:040x}", 8000 + 10 * index
+    run = state["runsByHead"][head][1]
+    pull = state["pullsByNumber"][str(500 + index)]
+    if doubt == "failed":
+        run["conclusion"] = "failure"
+    elif doubt == "rerun":
+        run["run_attempt"] = 2
+    elif doubt == "cancelled":
+        run["conclusion"] = "cancelled"
+    elif doubt == "unowned":
+        state["jobsByRun"][str(run_id)][0]["steps"] = []
+    elif doubt == "forked":
+        pull["head"]["repo"] = {"id": 99, "full_name": "fork/project"}
+    elif doubt == "no_pull_request":
+        state["pullsByCommit"][sha] = []
+    elif doubt == "tree":
+        # Tested on the real parent, yet the landed tree is not the tested one.
+        pull["base"]["sha"] = commits[index]
+        state["gitCommits"][head]["tree"]["sha"] = "d" * 40
+    elif doubt == "main_failure":
+        state["runsByHead"][sha] = [{**run, "id": 9900, "head_sha": sha, "head_branch": "main", "event": "push", "conclusion": "failure"}]
+    else:
+        state["errors"]["listPullRequestsAssociatedWithCommit"] = {"status": 429}
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == ""
+
+
+@pytest.mark.parametrize(("depth", "recovered"), [("5", False), ("6", True)])
+def test_recheck_needs_history_through_the_ancestors_parent(tmp_path: Path, depth: str, recovered: bool) -> None:
+    """INVARIANT: checkout depth (commits behind + 3) bounds the walk; missing history fails closed."""
+    origin = tmp_path / "origin"
+    release, commits, state = _build_stale_chain(origin, 3)
+    git(origin, "branch", "release-merge", release["merge_sha"])
+    clone = tmp_path / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", depth, "--branch", "release-merge", f"file://{origin.as_posix()}", str(clone)],
+        check=True,
+    )
+    assert _recheck_chain(clone, release, state)["recheck-base"] == (commits[1] if recovered else "")
 
 
 @pytest.mark.parametrize(
