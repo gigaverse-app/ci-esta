@@ -10,7 +10,14 @@ ROOT = Path(__file__).resolve().parents[2]
 # an artifact aggregator). setup-uv warns "Empty workdir detected" on every such run unless told the workspace may be
 # empty. Actions that need the repository keep the warning: there it signals a missing checkout.
 CHECKOUT_FREE = ["plan-runner-pools", "ci-observability", "ci-observability-enrichment", "pytest-timings", "test-budget"]
-NEEDS_CHECKOUT = ["setup-cached-uv", "setup-python-uv", "plan-pytest-shards", "typecheck-scope", "run-bun-tests"]
+NEEDS_CHECKOUT = [
+    "setup-cached-uv",
+    "setup-python-uv",
+    "plan-pytest-shards",
+    "typecheck-scope",
+    "run-bun-tests",
+    "verify-release-lock",
+]
 
 
 def setup_uv(action: str) -> dict:

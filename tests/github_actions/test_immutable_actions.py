@@ -14,6 +14,7 @@ def test_shared_actions_use_published_versions() -> None:
     reviewed_tags = {
         "usejog/cache/restore@v1.0.1", "usejog/cache/save@v1.0.1",
         "actions/github-script@v9.0.0",
+        "actions/setup-python@v6.3.0",
     }
     invalid = [
         f"{path.relative_to(root)}: {reference}"
