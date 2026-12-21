@@ -107,6 +107,9 @@ test('verified release-only skip is green and never reusable', () => {
 
 test('unknown proof, failed gate, or inconsistent skip always fails closed and is never reusable', () => {
   const failingCases = [
+    { planResult: 'success', testResult: 'success', gateStatus: 'success', releaseOnly: true },
+    { planResult: 'success', testResult: 'skipped', gateStatus: 'success', shardCount: '0', releaseOnly: true },
+    { planResult: 'success', testResult: 'success', gateStatus: 'success', releaseOnly: 'unknown' },
     { planResult: 'skipped', testResult: 'skipped', gateStatus: 'success', releaseOnly: false },
     { planResult: 'skipped', testResult: 'failure', gateStatus: 'success', releaseOnly: true },
     { planResult: 'skipped', testResult: 'success', gateStatus: 'success', releaseOnly: true },

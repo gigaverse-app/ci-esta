@@ -88,13 +88,15 @@ function buildPytestEvidenceStatus({
   const isPullRequest = eventName === 'pull_request';
   const isReleaseOnly = releaseOnly === true || releaseOnly === 'true';
 
-  const verifiedReleaseOnly = isReleaseOnly && normalizedPlan === 'skipped';
+  // A partial waiver must never fall through to a reusable ordinary pass.
+  const ordinary = releaseOnly === false || releaseOnly === 'false' || releaseOnly === '';
+  const verifiedReleaseOnly = isReleaseOnly && normalizedPlan === 'skipped' && normalizedTest === 'skipped';
   const planSucceeded = normalizedPlan === 'success';
   const noTestsSelected = planSucceeded && normalizedShards === '0';
   const testsPassed = normalizedTest === 'success' || (noTestsSelected && normalizedTest === 'skipped');
   const gatePassed = normalizedGate === 'success';
 
-  let state = gatePassed && (verifiedReleaseOnly ? normalizedTest === 'skipped' : planSucceeded && testsPassed)
+  const state = gatePassed && (verifiedReleaseOnly || (ordinary && planSucceeded && testsPassed))
     ? 'success'
     : 'failure';
 
@@ -156,7 +158,9 @@ function buildPytestEvidenceStatus({
       : customFailure;
   } else if (!gatePassed) {
     description = sanitizeDescription(`Required validation: ${normalizedGate || 'unknown'}`);
-  } else if (!verifiedReleaseOnly && !planSucceeded) {
+  } else if (!ordinary) {
+    description = 'Inconsistent release waiver and job results';
+  } else if (!planSucceeded) {
     description = sanitizeDescription(`Test planning: ${normalizedPlan || 'unknown'}`);
   } else {
     description = sanitizeDescription(`Python test matrix: ${normalizedTest || 'unknown'}`);

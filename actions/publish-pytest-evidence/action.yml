@@ -84,7 +84,7 @@ runs:
             testResult: process.env.TEST_RESULT,
             gateStatus: process.env.GATE_STATUS,
             shardCount: process.env.SHARD_COUNT,
-            releaseOnly: process.env.RELEASE_ONLY === 'true',
+            releaseOnly: process.env.RELEASE_ONLY,
             statusContext: process.env.STATUS_CONTEXT,
             failureReason: process.env.FAILURE_REASON,
             runAttempt: process.env.GITHUB_RUN_ATTEMPT,

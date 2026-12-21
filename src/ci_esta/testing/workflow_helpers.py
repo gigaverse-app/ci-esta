@@ -258,6 +258,26 @@ def gate_requires(
     inputs = step.get("with")
     with_map: Mapping[str, Any] = inputs if isinstance(inputs, Mapping) else {}
 
+    classifier = with_map.get("release-job")
+    if classifier and _need_result(context, job_id) == "skipped":
+        direct = _normalize_needs(gate_job.get("needs"))
+        waived = json.loads(_render_string_input(with_map.get("release-waive", "[]"), eval_context))
+        if (
+            not isinstance(waived, list)
+            or not waived
+            or any(key not in direct for key in waived)
+            or len(set(waived)) != len(waived)
+            or classifier not in direct
+            or classifier in waived
+        ):
+            raise ValueError("invalid validation-gate release waiver")
+        if (
+            job_id in waived
+            and _need_result(context, classifier) == "success"
+            and _render_string_input(with_map.get("release-only"), eval_context) == "true"
+        ):
+            return False
+
     required_raw = with_map.get("required")
     if isinstance(required_raw, str) and required_raw.strip():
         stripped = required_raw.strip()
@@ -299,7 +319,11 @@ def gate_requires(
     if not isinstance(lanes, dict):
         raise ValueError("validation-gate lanes must resolve to a JSON object")
     mapped_lanes = lane_jobs[job_id]
-    if not isinstance(mapped_lanes, list) or not mapped_lanes or any(not isinstance(x, str) or not x for x in mapped_lanes):
+    if (
+        not isinstance(mapped_lanes, list)
+        or not mapped_lanes
+        or any(not isinstance(x, str) or not x for x in mapped_lanes)
+    ):
         raise ValueError(f"invalid lane-jobs mapping for {job_id!r}")
     # INVARIANT: Matches actions/validation-gate/gate.cjs selectedRequirements — a mapped
     # job may be skipped only when the planner succeeded and every affecting lane is literal false.

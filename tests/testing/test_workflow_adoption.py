@@ -326,3 +326,92 @@ def test_a_lane_gate_rejects_an_unmapped_job_its_condition_can_skip(tmp_path):
     workflow.write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError, match=f"which fails the gate: {unconditional} "):
         check(workflow, None, repo)
+
+
+def test_check_workflow_rejects_broken_release_scope_wiring_and_accepts_fixed(tmp_path):
+    """INVARIANT: check-workflow catches missing permissions and shallow checkouts on actions/release-scope."""
+    repo, workflow = gated_repository(tmp_path)
+    document = yaml.safe_load(workflow.read_text())
+    document["on"] = "pull_request"
+    document["permissions"] = {"contents": "read"}
+    document["jobs"]["select-tests"]["steps"] = [
+        {"uses": "actions/checkout@v7"},
+        {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1", "with": {"profile": "python", "branch": "rp"}},
+        *document["jobs"]["select-tests"]["steps"],
+    ]
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False))
+    with pytest.raises(ValueError, match="actions/release-scope wiring issues"):
+        check(workflow, None, repo)
+
+    document["permissions"] = {"contents": "read", "pull-requests": "read"}
+    document["jobs"]["select-tests"]["steps"][0]["with"] = {"fetch-depth": 2}
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False))
+    assert "contracts passed" in check(workflow, None, repo)
+
+
+def test_check_workflow_plain_gate_also_rejects_broken_release_scope_wiring(tmp_path):
+    """INVARIANT: plain-gate check-workflow enforces release-scope wiring too, not only lane-selected workflows."""
+    document = plain_gate_workflow(["tests", "typing"])
+    document["permissions"] = {"contents": "read"}
+    document["jobs"]["tests"]["steps"] = [
+        {"uses": "actions/checkout@v7"},
+        {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1", "with": {"profile": "python", "branch": "rp"}},
+        *document["jobs"]["tests"]["steps"],
+    ]
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="actions/release-scope wiring issues"):
+        check(workflow, None, tmp_path)
+
+    document["permissions"] = {"contents": "read", "pull-requests": "read"}
+    document["jobs"]["tests"]["steps"][0]["with"] = {"fetch-depth": 2}
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    assert "every job reaches the gate (no lanes)" in check(workflow, None, tmp_path)
+
+
+def test_check_workflow_rejects_implicit_success_behind_skip_tolerant_ancestor(tmp_path):
+    """INVARIANT: check-workflow catches implicit success() jobs suppressed by a skipped upstream lane."""
+    document = {
+        "on": "pull_request",
+        "jobs": {
+            "select-tests": {},
+            "early": {
+                "needs": "select-tests",
+                "if": "fromJSON(needs.select-tests.outputs.lanes).release",
+            },
+            "prepare": {
+                "needs": ["select-tests", "early"],
+                "if": "${{ !cancelled() && fromJSON(needs.select-tests.outputs.lanes).unit }}",
+            },
+            "unit": {
+                "needs": "prepare",
+                "if": "fromJSON(needs.select-tests.outputs.lanes).unit",
+            },
+            "gate": {
+                "name": "Validation gate",
+                "needs": ["select-tests", "early", "prepare", "unit"],
+                "if": "${{ !cancelled() }}",
+                "steps": [
+                    {
+                        "uses": "gigaverse-app/ci-esta/actions/validation-gate@v1",
+                        "with": {
+                            "needs": "${{ toJSON(needs) }}",
+                            "lanes": "${{ needs.select-tests.outputs.lanes || '{}' }}",
+                            "lane-jobs": '{"early":["release"],"prepare":["unit"],"unit":["unit"]}',
+                        },
+                    }
+                ],
+            },
+        },
+    }
+    lane_file = tmp_path / "lanes.json"
+    lane_file.write_text(json.dumps({"lanes": {"release": {}, "unit": {}}}))
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False))
+
+    with pytest.raises(ValueError, match=r"Implicit success\(\).*unit \(skipped ancestors: early\)"):
+        check(workflow, lane_file)
+
+    document["jobs"]["unit"]["if"] = "${{ !cancelled() && fromJSON(needs.select-tests.outputs.lanes).unit }}"
+    workflow.write_text(yaml.safe_dump(document, sort_keys=False))
+    assert "contracts passed" in check(workflow, lane_file)

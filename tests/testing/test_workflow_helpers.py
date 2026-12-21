@@ -73,8 +73,18 @@ class TestJobAdmitted:
     @pytest.mark.parametrize(
         ("condition", "upstream_result", "cancelled", "expected"),
         [
-            ("${{ !cancelled() && (needs.plan.result == 'skipped' || needs.plan.outputs.go == 'true') }}", "skipped", False, True),
-            ("${{ !cancelled() && (needs.plan.result == 'skipped' || needs.plan.outputs.go == 'true') }}", "skipped", True, False),
+            (
+                "${{ !cancelled() && (needs.plan.result == 'skipped' || needs.plan.outputs.go == 'true') }}",
+                "skipped",
+                False,
+                True,
+            ),
+            (
+                "${{ !cancelled() && (needs.plan.result == 'skipped' || needs.plan.outputs.go == 'true') }}",
+                "skipped",
+                True,
+                False,
+            ),
             ("${{ always() }}", "skipped", True, True),
             ("${{ always() && !cancelled() }}", "failure", False, True),
             ("${{ always() && !cancelled() }}", "failure", True, False),
@@ -106,9 +116,7 @@ class TestJobAdmitted:
             ),
         }
         empty_ctx = {"needs": {"admission": {"result": "skipped", "outputs": {"decision": ""}}}}
-        active_ctx = {
-            "needs": {"admission": {"result": "success", "outputs": {"decision": '{"should_run":"true"}'}}}
-        }
+        active_ctx = {"needs": {"admission": {"result": "success", "outputs": {"decision": '{"should_run":"true"}'}}}}
         assert job_admitted(job, empty_ctx) is False
         assert job_admitted(job, active_ctx) is True
 
@@ -130,8 +138,8 @@ class TestGateRequires:
                         "with": {
                             "required": (
                                 '{"release-scope": false,\n'
-                                ' "plan": ${{ needs.release-scope.result != \'success\' || needs.release-scope.outputs.release-only != \'true\' }},\n'
-                                ' "security": ${{ needs.admission.outputs.decision != \'\' && fromJson(needs.admission.outputs.decision).run == \'true\' }}}'
+                                " \"plan\": ${{ needs.release-scope.result != 'success' || needs.release-scope.outputs.release-only != 'true' }},\n"
+                                " \"security\": ${{ needs.admission.outputs.decision != '' && fromJson(needs.admission.outputs.decision).run == 'true' }}}"
                             )
                         },
                     }
@@ -183,9 +191,13 @@ class TestGateRequires:
                 ],
             }
         }
-        all_false = {"needs": {"plan": {"result": "success", "outputs": {"lanes": '{"unit":false,"integration":false}'}}}}
+        all_false = {
+            "needs": {"plan": {"result": "success", "outputs": {"lanes": '{"unit":false,"integration":false}'}}}
+        }
         one_true = {"needs": {"plan": {"result": "success", "outputs": {"lanes": '{"unit":false,"integration":true}'}}}}
-        failed_plan = {"needs": {"plan": {"result": "failure", "outputs": {"lanes": '{"unit":false,"integration":false}'}}}}
+        failed_plan = {
+            "needs": {"plan": {"result": "failure", "outputs": {"lanes": '{"unit":false,"integration":false}'}}}
+        }
         assert gate_requires(jobs, "tests", all_false, gate="validation-gate") is False
         assert gate_requires(jobs, "lint", all_false, gate="validation-gate") is True
         assert gate_requires(jobs, "tests", one_true, gate="validation-gate") is True
@@ -200,7 +212,7 @@ class TestGateRequires:
                         "uses": "./actions/validation-gate",
                         "with": {
                             "planner": "plan",
-                            "lanes": "${{ needs.plan.outputs.lanes || '{\"nested\":{\"unit\":false}}' }}",
+                            "lanes": '${{ needs.plan.outputs.lanes || \'{"nested":{"unit":false}}\' }}',
                             "lane-jobs": '{"plan":["unit"],"tests":["unit"]}',
                         },
                     }
@@ -244,3 +256,27 @@ class TestGateRequires:
         assert job_admitted(jobs["contracts"], context) is False
         assert gate_requires(jobs, "contracts", context, gate=gate_id) is False
         assert gate_requires(jobs, "quality", context, gate=gate_id) is True
+
+
+def test_release_waiver_only_allows_explicit_skips_after_verified_classification() -> None:
+    inputs = {
+        "release-job": "classify",
+        "release-only": "${{ needs.classify.outputs.verified }}",
+        "release-waive": '["plan"]',
+        "required": '{"classify":true,"plan":true,"lint":true}',
+    }
+    jobs = {
+        "gate": {
+            "needs": ["classify", "plan", "lint"],
+            "steps": [{"uses": "./actions/validation-gate", "with": inputs}],
+        }
+    }
+    for result, flag, plan, expected in [
+        ("success", "true", "skipped", False),
+        ("failure", "true", "skipped", True),
+        ("success", "false", "skipped", True),
+        ("success", "true", "failure", True),
+    ]:
+        context = {"needs": {"classify": {"result": result, "outputs": {"verified": flag}}, "plan": {"result": plan}}}
+        assert gate_requires(jobs, "plan", context) is expected
+        assert gate_requires(jobs, "lint", context)
