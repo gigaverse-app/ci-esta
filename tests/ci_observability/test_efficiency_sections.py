@@ -1042,3 +1042,145 @@ def test_sanitized_examples_helper_renders_all_scenarios() -> None:
     assert set(rendered) == {"realistic", "equal_time_8_to_4", "no_telemetry"}
     assert "Runner sizing · 🟡 Build container · up to 45% lower cost (equal-time)" in rendered["equal_time_8_to_4"]
     assert "Runner sizing · ⚪ No CPU telemetry" in rendered["no_telemetry"]
+
+
+def test_equal_time_opportunity_withheld_when_phase_evidence_or_coverage_is_absent() -> None:
+    job = _make_job(95, "Pytest", seconds=60.0)
+    # 1. Equal-time opportunity with unmeasured coverage (covered_seconds=None) must be withheld.
+    unmeasured_cov = RunnerSizingEvidenceV1(
+        phases=[
+            PhaseCpuSummaryV1(
+                job_id=95,
+                job_name="Pytest",
+                pool="jog-8vcpu",
+                reserved_cores=EIGHT_CORES,
+                avg_cores=2.0,
+                peak_cores=3.0,
+            )
+        ],
+        opportunities=[
+            SizingOpportunityV1(
+                job_id=95,
+                job_name="Pytest",
+                current_pool="jog-8vcpu",
+                recommended_pool="jog-4vcpu",
+                estimated_net_gain_pct=EXPECTED_8_TO_4_SAVING_PCT,
+                supported_cost_saving_pct=EXPECTED_8_TO_4_SAVING_PCT,
+                basis=SavingsBasis.EQUAL_TIME_PRICE,
+            )
+        ],
+    )
+    section = _details_block(
+        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: unmeasured_cov.model_dump(mode="json")})),
+        "Runner sizing",
+    )
+    assert "🟡" not in section
+    assert "lower cost" not in section
+
+    # 2. Equal-time opportunity with NO matching phase rows (empty job_phases) must be withheld.
+    other_job = _make_job(96, "Lint", seconds=30.0)
+    orphan_equal_time = RunnerSizingEvidenceV1(
+        phases=[
+            PhaseCpuSummaryV1(
+                job_id=96,
+                job_name="Lint",
+                pool="jog-8vcpu",
+                reserved_cores=EIGHT_CORES,
+                avg_cores=6.0,
+                peak_cores=7.0,
+                covered_seconds=30.0,
+                occupied_seconds=30.0,
+            )
+        ],
+        opportunities=[
+            SizingOpportunityV1(
+                job_id=95,
+                job_name="Pytest",
+                current_pool="jog-8vcpu",
+                recommended_pool="jog-4vcpu",
+                estimated_net_gain_pct=EXPECTED_8_TO_4_SAVING_PCT,
+                supported_cost_saving_pct=EXPECTED_8_TO_4_SAVING_PCT,
+                basis=SavingsBasis.EQUAL_TIME_PRICE,
+            )
+        ],
+    )
+    orphan_section = _details_block(
+        render_markdown(
+            _make_report([job, other_job], extensions={RUNNER_SIZING_EXTENSION: orphan_equal_time.model_dump(mode="json")})
+        ),
+        "Runner sizing",
+    )
+    assert "🟡" not in orphan_section
+    assert "lower cost" not in orphan_section
+
+
+def test_ambiguous_job_name_without_job_id_withholds_opportunity_on_matrix_failure() -> None:
+    failed_matrix = _make_job(97, "Build", seconds=60.0, conclusion="failure")
+    passed_matrix = _make_job(98, "Build", seconds=60.0, conclusion="success")
+    seam = RunnerSizingEvidenceV1(
+        phases=[
+            PhaseCpuSummaryV1(
+                job_id=97,
+                job_name="Build",
+                pool="jog-8vcpu",
+                reserved_cores=EIGHT_CORES,
+                avg_cores=2.0,
+                peak_cores=3.0,
+                covered_seconds=60.0,
+                occupied_seconds=60.0,
+            ),
+            PhaseCpuSummaryV1(
+                job_id=98,
+                job_name="Build",
+                pool="jog-8vcpu",
+                reserved_cores=EIGHT_CORES,
+                avg_cores=2.2,
+                peak_cores=3.2,
+                covered_seconds=60.0,
+                occupied_seconds=60.0,
+            ),
+        ],
+        opportunities=[
+            # No job_id on an ambiguous matrix job name: must NOT bypass the failure guard.
+            SizingOpportunityV1(
+                job_id=None,
+                job_name="Build",
+                current_pool="jog-8vcpu",
+                recommended_pool="jog-4vcpu",
+                estimated_net_gain_pct=Decimal("30"),
+                supported_cost_saving_pct=Decimal("30"),
+                basis=SavingsBasis.MODELED,
+            )
+        ],
+    )
+    section = _details_block(
+        render_markdown(
+            _make_report(
+                [failed_matrix, passed_matrix],
+                extensions={RUNNER_SIZING_EXTENSION: seam.model_dump(mode="json")},
+            )
+        ),
+        "Runner sizing",
+    )
+    assert "🟡" not in section
+    assert "lower cost" not in section
+
+
+def test_shard_balance_withholds_opportunity_when_job_wall_time_is_missing() -> None:
+    # Even with a 50s vs 10s shard pool, missing job wall time means overhead is unknown.
+    pool = ShardPoolMeasurement(
+        run_id=RUN_ID,
+        run_attempt=RUN_ATTEMPT,
+        head_sha=HEAD_SHA,
+        pool="pytest:1-2",
+        configured_shards=2,
+        cpu_count=EIGHT_CORES,
+        shards=[
+            ShardInterval(index=1, start_seconds=0.0, end_seconds=50.0, exit_code=0),
+            ShardInterval(index=2, start_seconds=0.0, end_seconds=10.0, exit_code=0),
+        ],
+    )
+    section = _details_block(render_markdown(_make_report([], measurements=[pool])), "Shard balance")
+    assert "<strong>Shard balance · 🟢 Even finish</strong>" in section
+    assert "Rebalancing" not in section
+    assert "🟡" not in section

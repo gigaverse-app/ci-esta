@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from decimal import Decimal
 from statistics import median
 from typing import TYPE_CHECKING
@@ -303,6 +304,14 @@ def _pool_finish_spread(pool: ShardPoolMeasurement) -> float | None:
     return max(ends) - min(ends)
 
 
+@dataclass(frozen=True)
+class _ShardBalanceSummary:
+    title: str
+    subtitle: str
+    opportunities: list[tuple[str, Decimal]]
+    globally_complete: bool
+
+
 def _match_pool_job(
     pool: ShardPoolMeasurement,
     jobs: list[ObservedJobV1],
@@ -312,7 +321,7 @@ def _match_pool_job(
     timed = [
         job
         for job in jobs
-        if job.run_attempt == run_attempt
+        if (job.parent_run_attempt or job.run_attempt) == run_attempt
         and job.conclusion != "skipped"
         and job.wall_seconds is not None
         and job.wall_seconds >= pool.wall_seconds
@@ -333,31 +342,27 @@ def _match_pool_job(
 def _pool_rebalance_net_gain(
     pool: ShardPoolMeasurement,
     matched_job: ObservedJobV1 | None,
-    *,
-    has_unmatched_jobs: bool,
-) -> tuple[Decimal | None, str]:
-    """Upper-bound wall-time reduction (%) from perfectly balancing this pool, after job overhead."""
-    if len(pool.shards) < 2:
-        return None, ""
+) -> Decimal | None:
+    """Upper-bound wall-time reduction (%) for the matched job after non-shard job overhead."""
+    if len(pool.shards) < 2 or matched_job is None or matched_job.wall_seconds is None:
+        return None
+    if matched_job.wall_seconds < pool.wall_seconds:
+        return None
     starts = [Decimal(str(shard.start_seconds)) for shard in pool.shards]
     ends = [Decimal(str(shard.end_seconds)) for shard in pool.shards]
     wall = max(ends) - min(starts)
     if wall <= 0:
-        return None, ""
+        return None
     active = sum((end - start for start, end in zip(starts, ends, strict=True)), start=Decimal(0))
     ideal = active / Decimal(len(pool.shards))
     saving = max(Decimal(0), wall - ideal)
-    if matched_job is not None and matched_job.wall_seconds is not None and matched_job.wall_seconds >= pool.wall_seconds:
-        return saving / Decimal(str(matched_job.wall_seconds)) * Decimal(100), "job time"
-    if not has_unmatched_jobs:
-        return saving / wall * Decimal(100), "pool time"
-    return None, ""
+    return saving / Decimal(str(matched_job.wall_seconds)) * Decimal(100)
 
 
 def _shard_balance_summary(
     pools: list[ShardPoolMeasurement],
     report: CiObservabilityReportV1,
-) -> tuple[str, str, list[tuple[str, Decimal, str]], bool]:
+) -> _ShardBalanceSummary:
     indices = [shard.index for pool in pools for shard in pool.shards]
     configured = {pool.configured_shards for pool in pools}
     globally_complete = len(configured) == 1 and sorted(indices) == list(range(1, next(iter(configured)) + 1))
@@ -373,24 +378,15 @@ def _shard_balance_summary(
         cpu_count = next(iter(cpus))
         cpu_text = f" on {cpu_count} {'CPU' if cpu_count == 1 else 'CPUs'}"
 
-    timed_jobs = [
-        job
-        for job in report.latest_attempt_jobs
-        if job.run_attempt == report.provenance.run_attempt
-        and job.conclusion != "skipped"
-        and job.wall_seconds is not None
-    ]
-    opportunities: list[tuple[str, Decimal, str]] = []
+    opportunities: list[tuple[str, Decimal]] = []
     if failed_count == 0 and complete:
         for pool in pools:
             matched = _match_pool_job(pool, report.latest_attempt_jobs, report.provenance.run_attempt, len(pools))
             if matched is not None and matched.conclusion not in (None, "success"):
                 continue
-            gain_pct, scope = _pool_rebalance_net_gain(
-                pool, matched, has_unmatched_jobs=bool(timed_jobs) and matched is None
-            )
+            gain_pct = _pool_rebalance_net_gain(pool, matched)
             if gain_pct is not None and meets_opportunity_threshold(gain_pct):
-                opportunities.append((pool.pool, gain_pct, scope))
+                opportunities.append((pool.pool, gain_pct))
 
     total_shards = len(indices)
     if failed_count > 0:
@@ -402,7 +398,7 @@ def _shard_balance_summary(
             )
         else:
             subtitle = f"{total_shards} shards across {len(pools)} pools{cpu_text} · {failed_count} failed"
-        return title, subtitle, [], globally_complete
+        return _ShardBalanceSummary(title, subtitle, [], globally_complete)
 
     if not complete:
         title = "Shard balance · ⚪ Partial shard data"
@@ -413,10 +409,10 @@ def _shard_balance_summary(
             )
         else:
             subtitle = f"{total_shards} shards across {len(pools)} pools{cpu_text} · incomplete coverage"
-        return title, subtitle, [], globally_complete
+        return _ShardBalanceSummary(title, subtitle, [], globally_complete)
 
     if opportunities:
-        _, best_gain, _ = max(opportunities, key=lambda item: item[1])
+        _, best_gain = max(opportunities, key=lambda item: item[1])
         title = f"Shard balance · 🟡 Uneven finish · {format_up_to_pct(best_gain)} faster"
     elif total_shards == 1:
         title = "Shard balance · 🟢 Single shard"
@@ -440,7 +436,7 @@ def _shard_balance_summary(
         if spreads:
             parts.append(f"up to {_format_spread(max(spreads))} between first and last finish")
         subtitle = " · ".join(parts)
-    return title, subtitle, opportunities, globally_complete
+    return _ShardBalanceSummary(title, subtitle, opportunities, globally_complete)
 
 
 def render_sharding(report: CiObservabilityReportV1) -> str:
@@ -455,8 +451,9 @@ def render_sharding(report: CiObservabilityReportV1) -> str:
 
     body: list[str] = []
     if pools:
-        title, subtitle, opportunities, globally_complete = _shard_balance_summary(pools, report)
-        if not globally_complete:
+        summary = _shard_balance_summary(pools, report)
+        title, subtitle = summary.title, summary.subtitle
+        if not summary.globally_complete:
             body += ["Overall occupancy unavailable (incomplete or overlapping pools).", ""]
         body += [
             "| Pool | Shards | CPUs | Elapsed | Finish spread | Slot occupancy | Idle slot-time | Tail / median |",
@@ -485,10 +482,10 @@ def render_sharding(report: CiObservabilityReportV1) -> str:
                     f"| {markdown.cell(markdown.code(pool.pool))} / {shard.index} | {shard.start_seconds:.2f}s | "
                     f"{shard.end_seconds:.2f}s | {shard.seconds:.2f}s | {shard.exit_code} |"
                 )
-        for pool_name, gain_pct, scope in opportunities:
+        for pool_name, gain_pct in summary.opportunities:
             body += [
                 "",
-                f"Rebalancing {markdown.code(pool_name)} could save {format_up_to_pct(gain_pct)} of {scope} "
+                f"Rebalancing {markdown.code(pool_name)} could save {format_up_to_pct(gain_pct)} of job time "
                 "(upper bound assuming an even split).",
             ]
         body += [

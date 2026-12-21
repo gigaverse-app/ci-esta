@@ -11,6 +11,7 @@ observations when no sizing-owner opportunity is available.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
@@ -44,6 +45,16 @@ HIGH_AVG_UTILIZATION_RATIO = 0.65
 WELL_UTILIZED_AVG_RATIO = 0.5
 
 JobIdentity = tuple[Literal["id"], int] | tuple[Literal["name"], str]
+
+
+@dataclass(frozen=True)
+class _CollectedSizingInputs:
+    phases: list[PhaseCpuSummaryV1]
+    earlier_jobs: list[ObservedJobV1]
+    latest_jobs: list[ObservedJobV1]
+    opportunities: list[SizingOpportunityV1]
+    kills_by_job: dict[int, int]
+    ambiguous: set[str]
 
 
 class SavingsBasis(StrEnum):
@@ -288,15 +299,19 @@ def _is_eligible_opportunity(
             return False
     else:
         lowered = opp.job_name.lower()
-        if lowered not in ambiguous and (
-            lowered in failed_unambiguous_names or kills_unambiguous_names.get(lowered, 0) > 0
-        ):
+        # Ambiguous job names without a job_id cannot prove which matrix/retry job succeeded or avoided OOM.
+        if lowered in ambiguous or lowered in failed_unambiguous_names or kills_unambiguous_names.get(lowered, 0) > 0:
             return False
     if not meets_opportunity_threshold(opp.estimated_net_gain_pct):
         return False
-    if opp.basis == SavingsBasis.EQUAL_TIME_PRICE and job_phases:
-        # Equal-time price scenarios cannot stand on sparse coverage or missing peak/setup telemetry.
-        if any(_is_sparse_phase(phase) for phase in job_phases):
+    if opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
+        # Equal-time price scenarios require measured non-sparse coverage and peak telemetry with headroom.
+        if not job_phases:
+            return False
+        if any(
+            (ratio := _coverage_ratio(phase)) is None or ratio < MIN_COMPLETE_COVERAGE_RATIO
+            for phase in job_phases
+        ):
             return False
         if not any(phase.peak_cores is not None for phase in job_phases):
             return False
@@ -426,14 +441,7 @@ def _collect_inputs(
     jobs: list[ObservedJobV1],
     report: CiObservabilityReportV1 | None,
     seam: RunnerSizingEvidenceV1 | None,
-) -> tuple[
-    list[PhaseCpuSummaryV1],
-    list[ObservedJobV1],
-    list[ObservedJobV1],
-    list[SizingOpportunityV1],
-    dict[int, int],
-    set[str],
-]:
+) -> _CollectedSizingInputs:
     allocated = [job for job in jobs if job.cpu_allocation is not None]
     latest_attempt = (
         report.provenance.run_attempt
@@ -510,7 +518,14 @@ def _collect_inputs(
             seen_opp_keys.add(opp.identity)
             opportunities.append(opp)
 
-    return phases, earlier_allocated, latest_jobs, opportunities, kills_by_job, ambiguous
+    return _CollectedSizingInputs(
+        phases=phases,
+        earlier_jobs=earlier_allocated,
+        latest_jobs=latest_jobs,
+        opportunities=opportunities,
+        kills_by_job=kills_by_job,
+        ambiguous=ambiguous,
+    )
 
 
 def _phases_for_opportunity(
@@ -647,78 +662,18 @@ def _render_diagnostics(
     return ["", *notes] if notes else []
 
 
-def render_runner_sizing(
-    jobs: list[ObservedJobV1],
-    *,
-    report: CiObservabilityReportV1 | None = None,
-    sizing: RunnerSizingEvidenceV1 | None = None,
-) -> list[str]:
-    """Render the closed ``Runner sizing`` details section when CPU evidence exists."""
-    seam = sizing if sizing is not None else (read_runner_sizing_evidence(report) if report is not None else None)
-    phases, earlier_jobs, latest_jobs, opportunities, kills_by_job, ambiguous = _collect_inputs(jobs, report, seam)
-    if not phases and not earlier_jobs:
-        return []
-
-    failed_ids = {job.job_id for job in latest_jobs if _job_failed(job)} | {
-        phase.job_id for phase in phases if phase.failed and phase.job_id is not None
-    }
-    failed_unambiguous_names = {
-        job.name.lower() for job in latest_jobs if _job_failed(job) and job.name.lower() not in ambiguous
-    } | {
-        phase.job_name.lower() for phase in phases if phase.failed and phase.job_name.lower() not in ambiguous
-    }
-    kills_unambiguous_names: dict[str, int] = {}
-    for job in latest_jobs:
-        lowered = job.name.lower()
-        if job.job_id in kills_by_job and lowered not in ambiguous:
-            kills_unambiguous_names[lowered] = max(kills_unambiguous_names.get(lowered, 0), kills_by_job[job.job_id])
-
-    phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]] = {}
-    failed_phase_identities: set[JobIdentity] = set()
-    for phase in phases:
-        phases_by_identity.setdefault(phase.identity, []).append(phase)
-        if _phase_failed(phase, failed_ids, failed_unambiguous_names, ambiguous):
-            failed_phase_identities.add(phase.identity)
-
-    opp_by_id: dict[int, SizingOpportunityV1] = {}
-    opp_by_name_only: dict[str, SizingOpportunityV1] = {}
-    eligible_opps: list[SizingOpportunityV1] = []
-    eligible_identities: set[JobIdentity] = set()
-    evaluated_identities: set[JobIdentity] = set()
-    for opp in opportunities:
-        evaluated_identities.add(opp.identity)
-        if opp.job_id is not None:
-            opp_by_id[opp.job_id] = opp
-        else:
-            opp_by_name_only[opp.job_name.lower()] = opp
-        opp_phases = _phases_for_opportunity(opp, phases_by_identity, ambiguous)
-        if _is_eligible_opportunity(
-            opp, opp_phases, failed_ids, failed_unambiguous_names, kills_by_job, kills_unambiguous_names, ambiguous
-        ):
-            eligible_opps.append(opp)
-            eligible_identities.add(opp.identity)
-
-    eligible_opps.sort(
-        key=lambda item: (
-            item.supported_cost_saving_pct if item.supported_cost_saving_pct is not None else Decimal(-1),
-            item.estimated_net_gain_pct if item.estimated_net_gain_pct is not None else Decimal(-1),
-            item.job_name,
-        ),
-        reverse=True,
-    )
-
-    title, subtitle = _summarize_headline(
-        phases,
-        phases_by_identity,
-        eligible_opps,
-        evaluated_identities,
-        failed_phase_identities,
-        ambiguous,
-        sum(kills_by_job.values()),
-        seam,
-    )
-
-    details: list[str] = [
+def _render_phase_rows(
+    phases: list[PhaseCpuSummaryV1],
+    phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]],
+    opp_by_id: dict[int, SizingOpportunityV1],
+    opp_by_name_only: dict[str, SizingOpportunityV1],
+    eligible_identities: set[JobIdentity],
+    failed_phase_identities: set[JobIdentity],
+    kills_by_job: dict[int, int],
+    kills_unambiguous_names: dict[str, int],
+    ambiguous: set[str],
+) -> tuple[list[str], bool]:
+    rows: list[str] = [
         "| Job phase | Avg / reserved | Peak | Finding |",
         "| --- | ---: | ---: | --- |",
     ]
@@ -744,10 +699,102 @@ def render_runner_sizing(
         )
         if is_eligible and opp is not None and opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
             used_equal_time = True
-        details.append(
+        rows.append(
             f"| {_safe_cell(phase.label)} | {_format_cpu_ratio(phase.avg_cores, phase.reserved_cores)} | "
             f"{_format_peak(phase.peak_cores)} | {_safe_cell(finding)} |"
         )
+    return rows, used_equal_time
 
-    details += _render_diagnostics(phases, earlier_jobs, used_equal_time=used_equal_time)
+
+def render_runner_sizing(
+    jobs: list[ObservedJobV1],
+    *,
+    report: CiObservabilityReportV1 | None = None,
+    sizing: RunnerSizingEvidenceV1 | None = None,
+) -> list[str]:
+    """Render the closed ``Runner sizing`` details section when CPU evidence exists."""
+    seam = sizing if sizing is not None else (read_runner_sizing_evidence(report) if report is not None else None)
+    collected = _collect_inputs(jobs, report, seam)
+    if not collected.phases and not collected.earlier_jobs:
+        return []
+
+    ambiguous = collected.ambiguous
+    failed_ids = {job.job_id for job in collected.latest_jobs if _job_failed(job)} | {
+        phase.job_id for phase in collected.phases if phase.failed and phase.job_id is not None
+    }
+    failed_unambiguous_names = {
+        job.name.lower() for job in collected.latest_jobs if _job_failed(job) and job.name.lower() not in ambiguous
+    } | {
+        phase.job_name.lower() for phase in collected.phases if phase.failed and phase.job_name.lower() not in ambiguous
+    }
+    kills_unambiguous_names: dict[str, int] = {}
+    for job in collected.latest_jobs:
+        lowered = job.name.lower()
+        if job.job_id in collected.kills_by_job and lowered not in ambiguous:
+            kills_unambiguous_names[lowered] = max(
+                kills_unambiguous_names.get(lowered, 0), collected.kills_by_job[job.job_id]
+            )
+
+    phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]] = {}
+    failed_phase_identities: set[JobIdentity] = set()
+    for phase in collected.phases:
+        phases_by_identity.setdefault(phase.identity, []).append(phase)
+        if _phase_failed(phase, failed_ids, failed_unambiguous_names, ambiguous):
+            failed_phase_identities.add(phase.identity)
+
+    opp_by_id: dict[int, SizingOpportunityV1] = {}
+    opp_by_name_only: dict[str, SizingOpportunityV1] = {}
+    eligible_opps: list[SizingOpportunityV1] = []
+    eligible_identities: set[JobIdentity] = set()
+    evaluated_identities: set[JobIdentity] = set()
+    for opp in collected.opportunities:
+        evaluated_identities.add(opp.identity)
+        if opp.job_id is not None:
+            opp_by_id[opp.job_id] = opp
+        else:
+            opp_by_name_only[opp.job_name.lower()] = opp
+        opp_phases = _phases_for_opportunity(opp, phases_by_identity, ambiguous)
+        if _is_eligible_opportunity(
+            opp,
+            opp_phases,
+            failed_ids,
+            failed_unambiguous_names,
+            collected.kills_by_job,
+            kills_unambiguous_names,
+            ambiguous,
+        ):
+            eligible_opps.append(opp)
+            eligible_identities.add(opp.identity)
+
+    eligible_opps.sort(
+        key=lambda item: (
+            item.supported_cost_saving_pct if item.supported_cost_saving_pct is not None else Decimal(-1),
+            item.estimated_net_gain_pct if item.estimated_net_gain_pct is not None else Decimal(-1),
+            item.job_name,
+        ),
+        reverse=True,
+    )
+
+    title, subtitle = _summarize_headline(
+        collected.phases,
+        phases_by_identity,
+        eligible_opps,
+        evaluated_identities,
+        failed_phase_identities,
+        ambiguous,
+        sum(collected.kills_by_job.values()),
+        seam,
+    )
+    details, used_equal_time = _render_phase_rows(
+        collected.phases,
+        phases_by_identity,
+        opp_by_id,
+        opp_by_name_only,
+        eligible_identities,
+        failed_phase_identities,
+        collected.kills_by_job,
+        kills_unambiguous_names,
+        ambiguous,
+    )
+    details += _render_diagnostics(collected.phases, collected.earlier_jobs, used_equal_time=used_equal_time)
     return [markdown.report_section(title, [subtitle], details)]
