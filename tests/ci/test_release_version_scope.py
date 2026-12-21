@@ -1301,6 +1301,7 @@ def test_python_workspace_profile_rejects_invalid_workspace_member_declarations(
         "lock-member-registry-source",
         "lock-swapped-root-and-member-sources",
         "lock-duplicate-member-package",
+        "lock-leading-alternate-header",
         "lock-unexpected-package-at-member-source",
         "lock-unexpected-directory-source-at-member",
         "lock-manifest-members-extra",
@@ -1369,6 +1370,12 @@ def test_python_workspace_profile_rejects_version_lock_and_content_violations(tm
         )
         write(tmp_path, "uv.lock", lock)
         base = commit(tmp_path, "swapped sources base")
+    elif case == "lock-leading-alternate-header":
+        # TOML accepts whitespace here. A line-based split alone misses this duplicate.
+        hidden = '[[ package ]]\nname = "selective-deps"\nversion = "0.9.0"\nsource = { editable = "declarations" }\n'
+        lock = lock.replace("[[package]]", hidden + "[[package]]", 1)
+        write(tmp_path, "uv.lock", lock)
+        base = commit(tmp_path, "leading package with noncanonical header")
     elif case == "lock-duplicate-member-package":
         lock += '[[package]]\nname = "selective-deps"\nversion = "1.11.1"\nsource = { editable = "declarations" }\n'
         write(tmp_path, "uv.lock", lock)

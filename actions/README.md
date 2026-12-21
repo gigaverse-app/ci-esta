@@ -49,6 +49,9 @@ Each piece is matched to the shape of the shared work:
 | `pytest-canary-pr-state` | composite action | stale-run-safe pytest-red PR label transitions |
 | `plan-pytest-shards` | composite action | exhaustive file partitioning with the shared duration planner |
 | [`release-scope`](../docs/evidence-reuse.md#early-release-please-scope-classification) | composite action | early fail-closed Release Please PR scope classification (`python`, `python-module`, `python-workspace`, `simple` or `services`) |
+| [`verify-release-base`](../docs/evidence-reuse.md#early-release-base-validation-proof) | composite action | early fail-closed base validation proof for Release Please PRs (`HEAD^1` direct run or unique identical-tree merged PR) |
+| [`verify-release-lock`](verify-release-lock/README.md) | composite action | explicit Python + `uv` provisioning and offline `uv lock --locked --offline` verification without package caching or installs |
+| [`publish-pytest-evidence`](publish-pytest-evidence/README.md) | composite action | publish a run-bound status and distinguish release skips from reusable validation |
 | `resolve-lane-evidence` | composite action | passing-result reuse for whole trees or declared complete input paths |
 
 For stale-rerun safety, first PR attempts use a PR-number concurrency group and
@@ -418,6 +421,36 @@ an empty string for `'false'` or `profile: services`.
 Callers still own base-branch CI proof, freshness checks, packaging/publication
 validation, and any non-label workflow override inputs.
 See [Early Release Please scope classification](../docs/evidence-reuse.md#early-release-please-scope-classification).
+
+## `verify-release-base`
+
+Early fail-closed base validation proof for Release Please pull requests. Run it
+after `release-scope` on a checkout with `fetch-depth: 3` (or `0`) and read-only
+`actions: read`, `contents: read`, and `pull-requests: read` permissions; it uses
+only `actions/github-script@v9` and the shared `EvidenceSearch` / `mergedPullRequest`
+proof owners with no heavyweight installs.
+
+```yaml
+- uses: gigaverse-app/ci-esta/actions/verify-release-base@v1
+  id: base-proof
+  with:
+    gate-job: Validation gate
+    plan-job: Plan validation
+    release-branch: release-please--branches--main
+```
+
+`steps.base-proof.outputs.proven` is `'true'` only on a first-attempt,
+same-repository `pull_request` merge checkout with no prior contradicting run on
+the release PR head, when `HEAD^1` is proven within `max-age-hours` (default
+`168`) either by a fresh first-attempt same-workflow default-branch run passing
+`plan-job` and `gate-job`, or by the unique same-repository merged source PR
+whose `base.sha` equals `HEAD^1^1`, whose checked head tree equals `HEAD^1^{tree}`,
+and whose latest first-attempt same-workflow run passed `plan-job` (with the
+successful `PR evidence #<N> head <sha>` ownership marker) and `gate-job`.
+Emits `proven`, `proof-run-id`, and `reason`. Every uncertainty, contradiction,
+divergence, missing marker, fork, rerun, or API error fails closed to
+`proven: 'false'` so callers run normal CI.
+See [Early release-base validation proof](../docs/evidence-reuse.md#early-release-base-validation-proof).
 
 ## `validation-gate`
 

@@ -102,12 +102,14 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/plan-runner-pools@v1` | [plan-runner-pools](../actions/plan-runner-pools/action.yml) |
 | `gigaverse-app/ci-esta/actions/postgres-client@v1` | [postgres-client](../actions/postgres-client/action.yml) |
 | `gigaverse-app/ci-esta/actions/publish-prometheus-snapshot@v1` | [publish-prometheus-snapshot](../actions/publish-prometheus-snapshot/action.yml) |
+| `gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1` | [publish-pytest-evidence](../actions/publish-pytest-evidence/README.md) |
 | `gigaverse-app/ci-esta/actions/publish-shard-measurements@v1` | [publish-shard-measurements](../actions/publish-shard-measurements/action.yml) |
 | `gigaverse-app/ci-esta/actions/pytest-canary-pr-state@v1` | [pytest-canary-pr-state](../actions/pytest-canary-pr-state/action.yml) |
 | `gigaverse-app/ci-esta/actions/pytest-expansion@v1` | [pytest-expansion](../actions/pytest-expansion/action.yml) |
 | `gigaverse-app/ci-esta/actions/pytest-failure-canary@v1` | [pytest-failure-canary](../actions/pytest-failure-canary/action.yml) |
 | `gigaverse-app/ci-esta/actions/pytest-timings@v1` | [pytest-timings](../actions/pytest-timings/action.yml) |
 | `gigaverse-app/ci-esta/actions/release-scope@v1` | [release-scope](../actions/release-scope/action.yml) |
+| `gigaverse-app/ci-esta/actions/verify-release-lock@v1` | [verify-release-lock](../actions/verify-release-lock/README.md) |
 | `gigaverse-app/ci-esta/actions/resolve-incremental-pr-base@v1` | [resolve-incremental-pr-base](../actions/resolve-incremental-pr-base/action.yml) |
 | `gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1` | [resolve-lane-evidence](../actions/resolve-lane-evidence/action.yml) |
 | `gigaverse-app/ci-esta/actions/resolve-previous-failures@v1` | [resolve-previous-failures](../actions/resolve-previous-failures/action.yml) |
@@ -128,6 +130,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/typecheck-scope@v1` | [typecheck-scope](../actions/typecheck-scope/action.yml) |
 | `gigaverse-app/ci-esta/actions/validation-gate@v1` | [validation-gate](../actions/validation-gate/action.yml) |
 | `gigaverse-app/ci-esta/actions/verify-pytest-completion@v1` | [verify-pytest-completion](../actions/verify-pytest-completion/action.yml) |
+| `gigaverse-app/ci-esta/actions/verify-release-base@v1` | [verify-release-base](../actions/verify-release-base/action.yml) |
 
 Reusable workflows are a different interface: GitHub requires them to live under
 `.github/workflows/` and callers use `jobs.<job>.uses`. Actions use

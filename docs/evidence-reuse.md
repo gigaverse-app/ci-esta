@@ -356,3 +356,99 @@ shell checks, wire `release-job`, `release-only`, and `release-waive` directly
 into [`actions/validation-gate`](selected-gates.md#release-only-waiver) and read
 its `release-only` output in any downstream status publisher.
 
+## Publishing reusable pytest gate status
+
+`gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1` owns the producer
+side of the commit-status contract consumed by
+`resolve-pytest-evidence` (`success-status-context`). Run it at the end of a
+merge-gate job with `if: ${{ always() }}` and `statuses: write` permission. Give the validation-gate step the ID `gate`. A release waiver must skip both planning and tests.
+
+```yaml
+- name: Publish pytest evidence status
+  if: ${{ always() }}
+  continue-on-error: true
+  uses: gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1
+  with:
+    plan-result: ${{ needs.plan.result }}
+    test-result: ${{ needs.test.result }}
+    gate-status: ${{ job.status }}
+    shard-count: ${{ needs.plan.outputs.shard-count }}
+    release-only: ${{ steps.gate.outputs.release-only }}
+    context: ci-observability/python-tests
+```
+
+### Shared producer and consumer contract
+
+- **Trusted commit identity only:** `publish-pytest-evidence` accepts no `sha`,
+  `base-sha`, or `target-url` inputs. It derives the target commit SHA
+  (`pull_request.head.sha` on `pull_request`, `context.sha` otherwise), PR base
+  SHA (`pull_request.base.sha`), repository, and run URL exclusively from
+  GitHub's `context`.
+- **Reusable status (`reusable: 'true'`):** Emits
+  `Default gate passed; base=<40-hex-base-sha>` only on first-attempt,
+  same-repository `pull_request` runs where `gate-status == 'success'`,
+  `plan-result == 'success'`, and either `test-result == 'success'` or
+  (`shard-count == '0'` and `test-result == 'skipped'`).
+  `resolve-incremental-pr-base` parses this status through the same module and
+  requires matching context, `state: 'success'`, exact first-attempt run URL,
+  and the current PR base SHA.
+- **Truthful non-reusable skips (`reusable: 'false'`):** Verified release-only
+  skips (`release-only: 'true'`, `plan-result: 'skipped'`,
+  `test-result: 'skipped'`, `gate-status: 'success'`) publish `state: 'success'`
+  with `Release-only metadata change; Python tests skipped`, so branch
+  protection passes while later commits on the release branch never treat
+  skipped validation as tested pytest proof. Reruns (`GITHUB_RUN_ATTEMPT != 1`),
+  fork PRs, and non-PR events also publish non-reusable descriptions.
+- **Fail closed and retry transient errors:** Any failed, cancelled, empty, or
+  unknown `gate-status`, `plan-result`, or `test-result` (or missing PR base
+  SHA) publishes `state: 'failure'` and `reusable: 'false'`. Transient GitHub
+  API errors (403 rate limits, 429, 5xx, network errors) retry up to 3 attempts
+  with linear backoff; permanent 400/401/404/422 errors fail immediately.
+
+## Early release-base validation proof
+
+`gigaverse-app/ci-esta/actions/verify-release-base@v1` pairs with `release-scope`
+when a workflow skips heavy setup and per-lane receipt planning on strict
+release-only pull requests. It reuses `resolve-incremental-pr-base/search.cjs`
+(`EvidenceSearch`), `resolve-lane-evidence/merged.cjs` (`mergedPullRequest`), and
+`resolve-lane-evidence/decisions.cjs` (`parseMaxAgeHours`) to prove that the exact
+tested merge base (`HEAD^1`) already passed the same workflow's `plan-job` and
+`gate-job` without fabricating completion receipts.
+
+```yaml
+# Requires actions: read, contents: read, and pull-requests: read.
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 3 # inspect merge, both parents, and base^1
+- uses: gigaverse-app/ci-esta/actions/verify-release-base@v1
+  id: base-proof
+  with:
+    gate-job: Validation gate
+    plan-job: Plan validation
+    release-branch: release-please--branches--main
+```
+
+`proven` is `'true'` (with numeric `proof-run-id` and single-line `reason`) only
+when all of the following hold:
+
+- First-attempt, same-repository `pull_request` merge checkout whose local `HEAD`
+  equals the tested merge SHA with exact parents `[base.sha, head.sha]` and no
+  prior contradicting run of this workflow on the current release PR head.
+- **Direct default-branch proof:** the latest conclusive run of this workflow on
+  `HEAD^1` (on the default branch via `push`, `schedule`, or `workflow_dispatch`)
+  is a fresh (`<= max-age-hours`, default `168`), first-attempt success whose
+  unique `plan-job` and `gate-job` succeeded. A failing or rerun latest
+  default-branch run is a hard stop and never falls through to an older PR.
+- **Unique merged source PR proof:** when no direct run proves `HEAD^1`,
+  `mergedPullRequest` resolves exactly one same-repository PR merged at `HEAD^1`
+  targeting the default branch (excluding chained release PRs), its `base.sha`
+  equals `HEAD^1^1`, its checked head commit's Git tree equals `HEAD^1^{tree}`,
+  and its latest conclusive same-workflow `pull_request` run is a fresh,
+  first-attempt success created at or after `HEAD^1^1`'s commit time whose unique
+  `gate-job` and `plan-job` succeeded — with `plan-job` carrying the successful
+  `PR evidence #<N> head <sha>` ownership marker step.
+
+Every ambiguity, stale base, tree divergence, missing ownership marker, fork,
+rerun, expired run, or GitHub API error fails closed (`proven: 'false'`, empty
+`proof-run-id`) so callers execute normal validation. Callers still own version
+and lockfile consistency checks, required gate enforcement, and publication checks.

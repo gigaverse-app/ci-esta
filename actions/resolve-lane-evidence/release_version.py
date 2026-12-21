@@ -182,8 +182,13 @@ def _lock_packages_text(text: str, expected_packages: dict[str, str], version: s
     # an expected name or expected local source path, and [manifest].members (when present anywhere
     # in uv.lock for a workspace) must match the exact expected package set.
     parts = re.split(r"(?m)(?=^\[\[package\]\])", text)
+    # The parsed array is authoritative. Refuse to mask versions if the text
+    # boundaries do not account for every package, including alternate TOML headers.
+    full_doc = tomllib.loads(text)
+    packages = full_doc.get("package")
+    if not isinstance(packages, list) or len(packages) != len(parts) - 1:
+        raise ValueError("Unrecognized lockfile package boundaries")
     if len(expected_packages) > 1:
-        full_doc = tomllib.loads(text)
         manifest_section = full_doc.get("manifest")
         if manifest_section is not None:
             if not isinstance(manifest_section, dict):
@@ -200,12 +205,9 @@ def _lock_packages_text(text: str, expected_packages: dict[str, str], version: s
 
     expected_paths = set(expected_packages.values())
     seen: set[str] = set()
-    for index, part in enumerate(parts[1:], 1):
-        parsed_part = tomllib.loads(part)
-        packages = parsed_part.get("package")
-        if not isinstance(packages, list) or len(packages) != 1 or not isinstance(packages[0], dict):
+    for index, package in enumerate(packages, 1):
+        if not isinstance(package, dict):
             raise ValueError("Malformed lockfile package entry")
-        package = packages[0]
         pkg_name = normalized_name(package.get("name"))
         pkg_source = package.get("source")
         if pkg_name in expected_packages:
@@ -216,7 +218,7 @@ def _lock_packages_text(text: str, expected_packages: dict[str, str], version: s
                 or package.get("version") != version
             ):
                 raise ValueError("Ambiguous workspace or root package")
-            parts[index] = version_line(part, version)
+            parts[index] = version_line(parts[index], version)
             seen.add(pkg_name)
         elif isinstance(pkg_source, dict) and any(
             isinstance(source_val, str) and source_val in expected_paths for source_val in pkg_source.values()

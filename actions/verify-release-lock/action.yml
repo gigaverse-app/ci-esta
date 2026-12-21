@@ -1,0 +1,86 @@
+name: Verify Python release lock offline
+description: >-
+  Provision an explicit Python interpreter and uv without package caches or
+  dependency installation, then verify pyproject.toml and uv.lock offline.
+inputs:
+  python-version:
+    description: >-
+      Explicit Python version to activate before uv (for example, '3.14').
+      Passed to actions/setup-python and astral-sh/setup-uv so offline lock
+      verification resolves the intended interpreter without downloading Python.
+    required: true
+  uv-version:
+    description: >-
+      Optional exact uv version to install (for example, '0.11.19'). When empty,
+      reuses a working caller uv on PATH or lets astral-sh/setup-uv resolve
+      from project configuration.
+    required: false
+    default: ''
+  working-directory:
+    description: Project root containing pyproject.toml and uv.lock, relative to the workspace.
+    required: false
+    default: '.'
+  release-please-config:
+    description: >-
+      Optional path (relative to working-directory) to release-please-config.json.
+      When supplied, verifies that packages["."]["package-name"] matches
+      pyproject.toml [project].name after PEP 503 normalization.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    # ENFORCEMENT (I1): Activate the explicit Python interpreter on PATH before
+    # setup-uv runs so `uv lock --locked --offline` resolves the interpreter
+    # offline without downloading Python (setup-uv sets UV_PYTHON but does not
+    # activate preinstalled hostedtoolcache Python on PATH).
+    - name: Set up Python
+      id: setup-python
+      uses: actions/setup-python@v6.3.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    # Reuse a caller-provisioned uv binary only when it executes cleanly and
+    # satisfies the requested uv-version (exact match when pinned; any working
+    # uv when uv-version is empty).
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      env:
+        REQUESTED_UV_VERSION: ${{ inputs.uv-version }}
+      run: |
+        requested=$(printf '%s' "$REQUESTED_UV_VERSION" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ] && raw_version=$("$uv_path" --version 2>/dev/null); then
+          installed=$(printf '%s\n' "$raw_version" | awk 'NR==1 && $1 == "uv" && $2 != "" {print $2; exit}')
+          if [ -n "$installed" ] && { [ -z "$requested" ] || [ "$installed" = "$requested" ]; }; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+        echo "available=false" >> "$GITHUB_OUTPUT"
+
+    # ENFORCEMENT (I2): Provision uv with package caching disabled and without
+    # activating a virtual environment or installing dependencies.
+    - name: Set up uv
+      id: setup-uv
+      if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.4.2
+      with:
+        version: ${{ inputs.uv-version }}
+        python-version: ${{ inputs.python-version }}
+        working-directory: ${{ inputs.working-directory }}
+        enable-cache: false
+
+    # ENFORCEMENT (I3): Verify pyproject.toml and uv.lock offline with the
+    # provisioned Python interpreter, confirm uv.lock is unmodified and no
+    # virtual environment is created, and optionally validate
+    # release-please-config.json root package-name alignment.
+    - name: Verify release lock offline
+      id: verify
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VERIFY_SCRIPT: ${{ github.action_path }}/verify.py
+        VERIFY_PYTHON_VERSION: ${{ inputs.python-version }}
+        VERIFY_RELEASE_PLEASE_CONFIG: ${{ inputs.release-please-config }}
+      run: python "$VERIFY_SCRIPT"
