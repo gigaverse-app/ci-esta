@@ -79,6 +79,9 @@ test('every kind of commit leads to the stock release PRs, with no REST read per
     { message: 'feat: many generated files (#7)', files: many },
     { message: 'fix: wrong text (#8)', files: { 'a/two.txt': '2\n' } },
     { message: 'docs: outside every package (#9)', files: { 'README.md': 'hi\n' } },
+    { message: 'fix: main already had this (#10)', files: {} },
+    { message: 'fix: rebased into a', files: { 'a/three.txt': '3\n' } },
+    { message: 'fix: rebased into b', files: { 'b/three.txt': '3\n' } },
   ]);
   const { stock, git } = await comparePlans(directory, {
     releases: [{ tag: 'a-v1.0.0', sha: shas[0] }, { tag: 'b-v2.0.0', sha: shas[0] }],
@@ -86,6 +89,8 @@ test('every kind of commit leads to the stock release PRs, with no REST read per
       squash(5, shas[3], 'fix: move b/lib to a'),
       squash(7, shas[5], 'feat: many generated files'),
       squash(8, shas[6], 'fix: wrong text', 'BEGIN_COMMIT_OVERRIDE\nfeat!: corrected text\nEND_COMMIT_OVERRIDE'),
+      { ...squash(10, shas[8], 'fix: main already had this'), files: ['a/one.txt'] },
+      { ...squash(11, shas[10], 'fix: rebased'), commits: [shas[9], shas[10]] },
     ],
   });
 
@@ -93,7 +98,12 @@ test('every kind of commit leads to the stock release PRs, with no REST read per
   assert.ok(stock.commitReads >= 4, 'the scenario must exercise the stock per-commit reads');
   assert.match(bodies(git), /corrected text/);
   assert.doesNotMatch(bodies(git), /wrong text|outside every package/);
-  assert.match(bodies(git), /2\.1\.0/); // b: a feature, a merge and nothing from a
+  const [b, a] = git.plan.pullRequests.map(({ body }) => body);
+  assert.match(b, /2\.1\.0[^]*merged into b/);
+  assert.match(a, /main already had this/); // credited to the files its PR listed,
+  assert.doesNotMatch(b, /main already had this/); // not to every package, as an empty commit is
+  assert.match(a, /rebased into a/);
+  assert.doesNotMatch(a, /rebased into b/);
 });
 
 test('an untagged component keeps the stock result, is reported, and stays cheap', async () => {
@@ -107,7 +117,7 @@ test('an untagged component keeps the stock result, is reported, and stays cheap
   assert.ok(stock.commitReads > 100);
   assert.ok(git.usage.graphql <= 5, `${git.usage.graphql} GraphQL requests`);
   assert.equal(git.warnings.length, 1);
-  assert.match(git.warnings[0], /^b is at 2\.0\.0 in the manifest/);
+  assert.match(git.warnings[0], /manifest version of: b \(2\.0\.0\)\./);
   assert.match(bodies(git), /change 0\b/); // all of b's history: nothing is known to be released
   assert.doesNotMatch(bodies(git), /change 1\b/); // a stops at its release
 });

@@ -15,6 +15,10 @@ validation gates work with Bun, TypeScript, browser tests, builds and other tool
 [Evidence reuse](evidence-reuse.md) requires matching declared inputs and completed
 validation, including execution scope and external identities where relevant.
 
+For long browser suites, [resume failed or unfinished Playwright tests](../actions/test-recovery/README.md)
+on a new runner against the same build. The reporter runs in Node. The recovery
+CLI uses Python 3.11+ with the standard library.
+
 ## One sticky, optional providers
 
 CI-esta owns the sticky, accounting and admission evidence. pytest-selective owns
