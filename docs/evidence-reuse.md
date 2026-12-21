@@ -334,12 +334,17 @@ Pin both invariants across `.github/workflows` in your CI policy tests using
 `ci_esta.testing.workflow_policy` (also checked automatically by
 `ci-esta check-workflow`).
 
+To waive skipped planners or test jobs at the aggregate gate without duplicating
+shell checks, wire `release-job`, `release-only`, and `release-waive` directly
+into [`actions/validation-gate`](selected-gates.md#release-only-waiver) and read
+its `release-only` output in any downstream status publisher.
+
 ## Publishing reusable pytest gate status
 
 `gigaverse-app/ci-esta/actions/publish-pytest-evidence@v1` owns the producer
 side of the commit-status contract consumed by
 `resolve-pytest-evidence` (`success-status-context`). Run it at the end of a
-merge-gate job with `if: ${{ always() }}` and `statuses: write` permission:
+merge-gate job with `if: ${{ always() }}` and `statuses: write` permission. Give the validation-gate step the ID `gate`. A release waiver must skip both planning and tests.
 
 ```yaml
 - name: Publish pytest evidence status
@@ -351,7 +356,7 @@ merge-gate job with `if: ${{ always() }}` and `statuses: write` permission:
     test-result: ${{ needs.test.result }}
     gate-status: ${{ job.status }}
     shard-count: ${{ needs.plan.outputs.shard-count }}
-    release-only: ${{ needs.release-scope.result == 'success' && needs.release-scope.outputs.release-only == 'true' }}
+    release-only: ${{ steps.gate.outputs.release-only }}
     context: ci-observability/python-tests
 ```
 
@@ -382,5 +387,3 @@ merge-gate job with `if: ${{ always() }}` and `statuses: write` permission:
   SHA) publishes `state: 'failure'` and `reusable: 'false'`. Transient GitHub
   API errors (403 rate limits, 429, 5xx, network errors) retry up to 3 attempts
   with linear backoff; permanent 400/401/404/422 errors fail immediately.
-
-

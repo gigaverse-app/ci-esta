@@ -418,3 +418,26 @@ an empty string for `'false'` or `profile: services`.
 Callers still own base-branch CI proof, freshness checks, packaging/publication
 validation, and any non-label workflow override inputs.
 See [Early Release Please scope classification](../docs/evidence-reuse.md#early-release-please-scope-classification).
+
+## `validation-gate`
+
+Aggregate prerequisite gate that fails closed on missing, failed, cancelled, or
+unexpectedly skipped jobs. Supports plain required-all mode, `lane-jobs` mode,
+or an explicit `required` boolean map, plus an optional native release waiver:
+
+```yaml
+- id: gate
+  uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+  with:
+    needs: ${{ toJSON(needs) }}
+    release-job: release-scope
+    release-only: ${{ needs.release-scope.outputs.release-only }}
+    release-waive: '["plan","test"]'
+```
+
+The waiver activates only when `release-job` is a direct need with result
+`success` and exact `release-only: 'true'`, waives only listed `skipped` jobs
+(never failed, cancelled, missing, classifier, or unlisted jobs), appends a
+truthful step summary, and sets `outputs.release-only` to `'true'` only when a
+passing gate actually waived at least one required skipped job. See
+[Release-only waiver](../docs/selected-gates.md#release-only-waiver).

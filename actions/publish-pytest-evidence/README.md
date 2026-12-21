@@ -4,7 +4,7 @@ Publishes the run-bound commit status consumed by `actions/resolve-pytest-eviden
 
 ## Usage
 
-Run at the end of a merge-gate job after `validation-gate` and any workflow-specific checks, with `if: ${{ always() }}` and `statuses: write` permission:
+Run at the end of a merge-gate job after `validation-gate` and any workflow-specific checks, with `if: ${{ always() }}` and `statuses: write` permission. Give the validation-gate step the ID `gate`. A release waiver must skip both planning and tests.
 
 ```yaml
 - name: Publish pytest evidence status
@@ -16,7 +16,7 @@ Run at the end of a merge-gate job after `validation-gate` and any workflow-spec
     test-result: ${{ needs.test.result }}
     gate-status: ${{ job.status }}
     shard-count: ${{ needs.plan.outputs.shard-count }}
-    release-only: ${{ needs.release-scope.result == 'success' && needs.release-scope.outputs.release-only == 'true' }}
+    release-only: ${{ steps.gate.outputs.release-only }}
     context: ci-observability/python-tests
 ```
 
