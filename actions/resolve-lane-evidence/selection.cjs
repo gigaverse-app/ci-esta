@@ -12,11 +12,23 @@ function executionScope(keys, selection, outcome, report) {
   const lanes = object(selection);
   const plan = object(report);
   const selected = Object.fromEntries(keys.map(key => [key, outcome !== 'success' || lanes[key] !== false]));
-  const reusable = outcome === 'success' && keys.length > 0 &&
-    typeof plan.reason === 'string' && plan.reason.trim() !== '' &&
-    !/fallback|explicit full-suite checkpoint/i.test(plan.reason) &&
-    keys.every(key => lanes[key] === selected[key] && plan.lanes?.[key] === selected[key]);
-  return { selected, context: JSON.stringify(selected), reusable };
+  let reasonCode = 'reusable_scope';
+  let reason = 'deterministic selection scope proven';
+  if (outcome !== 'success') {
+    reasonCode = 'selection_outcome_not_success';
+    reason = `selection outcome was '${outcome || 'unknown'}'`;
+  } else if (typeof plan.reason !== 'string' || plan.reason.trim() === '') {
+    reasonCode = 'missing_selection_report';
+    reason = 'missing or unreadable selection report';
+  } else if (/fallback|explicit full-suite checkpoint/i.test(plan.reason)) {
+    reasonCode = 'selection_fallback';
+    reason = `selection report '${plan.reason.trim()}' requires fresh execution`;
+  } else if (!keys.every(key => lanes[key] === selected[key] && plan.lanes?.[key] === selected[key])) {
+    reasonCode = 'selection_scope_mismatch';
+    reason = 'selection booleans did not match selection report for all selection-keys';
+  }
+  const reusable = keys.length > 0 && reasonCode === 'reusable_scope';
+  return { selected, context: JSON.stringify(selected), reusable, reasonCode, reason };
 }
 
 function pendingMatrix(keys, reused) {

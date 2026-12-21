@@ -6,6 +6,7 @@ const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const MAX_MASKED_RECEIPT_CHARS = 16;
 
 const {evidenceSearch, matchesJobPattern, relevantRunIds, newestFirst} = require('./search.cjs');
+const RECEIPT_PREFIX = 'Validated inputs ';
 
 function receiptMatches(name, receipt) {
   if (name === receipt) return true;
@@ -36,6 +37,64 @@ function receiptEvidence(run, jobs, {jobName, receipt, headSha, conservativeFail
     contradicted, jobs: provenJobs, proven: !contradicted && provenJobs.length > 0};
 }
 
+// Classify why an already-fetched run's jobs did not prove (jobName, receipt).
+// Shared by PR and default-branch proof so both report identical, truthful reasons without extra API calls.
+function classifyJobMiss(run, jobs, { jobName, receipt }) {
+  const matching = (jobs || []).filter((job) => matchesJobPattern(job.name, jobName));
+  if (!matching.length) {
+    return {
+      reason_code: 'job_not_in_run',
+      detail: `job '${jobName}' did not run in run ${run.id}`,
+      run_id: run.id,
+    };
+  }
+  const hasMatchingStep = matching.some((job) =>
+    (job.steps || []).some((step) => receiptMatches(step.name, receipt) && step.conclusion === 'success'),
+  );
+  if (run.run_attempt !== 1 && hasMatchingStep) {
+    return {
+      reason_code: 'rerun_attempt_cannot_prove',
+      detail: `run ${run.id} attempt ${run.run_attempt} matched receipt but reruns cannot prove`,
+      run_id: run.id,
+      run_attempt: run.run_attempt,
+    };
+  }
+  const succeeded = matching.filter((job) => job.conclusion === 'success');
+  if (!succeeded.length) {
+    const conclusions = [...new Set(matching.map((job) => job.conclusion || 'unknown'))].join(', ');
+    return {
+      reason_code: 'job_not_successful',
+      detail: `'${jobName}' concluded ${conclusions} in run ${run.id}`,
+      run_id: run.id,
+      conclusion: conclusions,
+    };
+  }
+  if (receipt) {
+    const otherReceipt = succeeded.some((job) =>
+      (job.steps || []).some(
+        (step) => step.conclusion === 'success' && step.name?.startsWith(RECEIPT_PREFIX) && !receiptMatches(step.name, receipt),
+      ),
+    );
+    if (otherReceipt) {
+      return {
+        reason_code: 'receipt_mismatch',
+        detail: `'${jobName}' succeeded in run ${run.id} with a different receipt (inputs or execution scope differ)`,
+        run_id: run.id,
+      };
+    }
+    return {
+      reason_code: 'missing_receipt',
+      detail: `'${jobName}' succeeded in run ${run.id} without a matching completion receipt`,
+      run_id: run.id,
+    };
+  }
+  return {
+    reason_code: 'job_not_proven',
+    detail: `'${jobName}' in run ${run.id} did not satisfy proof requirements`,
+    run_id: run.id,
+  };
+}
+
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_ANCESTOR_HEADS = 10;
 
@@ -60,6 +119,7 @@ async function resolveIncrementalPrBase({
   nowMs = Date.now(),
   evidenceCache = new Map(),
   onReuse,
+  onDecision,
 }) {
   // One planning invocation may evaluate several lanes. Share only raw API evidence,
   // never verdicts: each lane still enforces its own receipt and newer-failure revocation.
@@ -67,8 +127,22 @@ async function resolveIncrementalPrBase({
   const search = evidenceSearch(github, context, evidenceCache, nowMs);
   const checkPatterns = [evidenceJobName, ...(pytestEvidence ? [pytestEvidence.planJobName] : [])];
   const fallback = { baseSha: fallbackBaseSha, reused: false };
-  const refuse = (reason, run) => {
+  const emitDecision = (diagnostic) => {
+    if (onDecision) onDecision({ checked: true, ...diagnostic });
+  };
+  const refuse = (reason, run, reasonCode) => {
     search.refuse(evidenceJobName, evidenceStepName, reason, run);
+    const code = reasonCode || (
+      reason.includes('contradictory') ? 'contradicted_pr_evidence' :
+      reason.includes('ownership') ? 'unverified_pr_ownership' :
+      reason.includes('chronology') ? 'incomplete_pr_chronology' :
+      'unavailable_pr_evidence'
+    );
+    emitDecision({
+      reason_code: code,
+      detail: run ? `${reason} in run ${run.id} (${(run.head_sha || '').slice(0, 7)})` : reason,
+      ...(run ? { run_id: run.id } : {}),
+    });
     return fallback;
   };
   if (
@@ -85,6 +159,7 @@ async function resolveIncrementalPrBase({
     maxAgeHours <= 0
   ) {
     core.warning("Incremental PR inputs are invalid; falling back to the pull request base.");
+    emitDecision({ reason_code: 'invalid_inputs', detail: 'incremental PR inputs are invalid' });
     return fallback;
   }
 
@@ -97,9 +172,29 @@ async function resolveIncrementalPrBase({
     // same-head reuse never fired.
     const recoveredOwners = new Set();
     const unverifiedOwners = new Set();
+    let newestExpired = null;
+    let observedMiss = null;
+    const recordExpired = (run, ownershipVerified) => {
+      const completedMs = Date.parse(run.updated_at || run.created_at || "");
+      if (!Number.isFinite(completedMs) || completedMs >= oldestReusableMs) return;
+      if (newestExpired && newestExpired.completedMs >= completedMs) return;
+      const age = Math.round(((search.nowMs - completedMs) / HOUR_MS) * 10) / 10;
+      newestExpired = {
+        run_id: run.id,
+        head_sha: run.head_sha || "",
+        completedMs,
+        age_hours: age,
+        ownership_verified: ownershipVerified,
+      };
+    };
     const rejectionReasons = (run) => {
       const completedMs = Date.parse(run.updated_at || run.created_at || "");
       const reasons = [];
+      const hasPrAssociation = recoveredOwners.has(run.id) ||
+        (run.pull_requests || []).some((pullRequest) => pullRequest.number === pullRequestNumber);
+      const ownerlessPrBranch = !hasPrAssociation && !(run.pull_requests || []).length &&
+        run.event === "pull_request" && run.head_branch === headRef;
+      const expired = Number.isFinite(completedMs) && completedMs < oldestReusableMs;
       if (run.workflow_id !== currentRun.workflow_id) reasons.push("another workflow");
       if (run.status !== "completed") reasons.push(`status ${run.status}`);
       else if (!validationEvidence && !pytestEvidence && !sameHeadOnly && !reusableConclusions.includes(run.conclusion)) reasons.push(`conclusion ${run.conclusion}`);
@@ -110,11 +205,21 @@ async function resolveIncrementalPrBase({
       // Pytest proof needs a first attempt; same-head reruns are admitted only so
       // that their failures can revoke older same-head evidence.
       if (pytestEvidence && run.run_attempt !== 1 && run.head_sha !== headSha) reasons.push(`attempt ${run.run_attempt}`);
-      if (!recoveredOwners.has(run.id) && !(run.pull_requests || []).some((pullRequest) => pullRequest.number === pullRequestNumber)) {
-        reasons.push(`not associated with PR #${pullRequestNumber}`);
+      if (!hasPrAssociation) {
+        reasons.push(
+          ownerlessPrBranch && expired
+            ? `PR #${pullRequestNumber} ownership not checked (empty pull_requests)`
+            : `not associated with PR #${pullRequestNumber}`,
+        );
       }
       if (!Number.isFinite(completedMs)) reasons.push("no completion time");
-      else if (completedMs < oldestReusableMs) reasons.push(`completed before ${new Date(oldestReusableMs).toISOString()}`);
+      else if (expired) {
+        reasons.push(`completed before ${new Date(oldestReusableMs).toISOString()}`);
+        if (run.workflow_id === currentRun.workflow_id && run.status === "completed" &&
+            SHA_PATTERN.test(run.head_sha || "") && (hasPrAssociation || ownerlessPrBranch)) {
+          recordExpired(run, hasPrAssociation);
+        }
+      }
       return reasons;
     };
     const isReusableRun = (run) => run.id !== context.runId && rejectionReasons(run).length === 0;
@@ -149,6 +254,10 @@ async function resolveIncrementalPrBase({
       }
       const runs = [];
       for (const runId of relevantRunIds(checkRuns, context.runId, checkPatterns)) {
+        // Invariant: listedCompleted contains runs already returned completed and judged by
+        // the workflow-run listing in this same invocation; skipping them avoids duplicate
+        // getWorkflowRun API reads and duplicate rejection logs without hiding lagging runs.
+        if (listedCompleted.has(runId)) continue;
         let run;
         try {
           ({ data: run } = await search.run(runId));
@@ -282,6 +391,9 @@ async function resolveIncrementalPrBase({
           else reportRejection(run, ["missing or ambiguous tested merge identity"]);
         }
         if (!proven) {
+          if (sameHeadOnly && !observedMiss && !lane?.contradicted) {
+            observedMiss = classifyJobMiss(run, jobs, { jobName: evidenceJobName, receipt: evidenceStepName });
+          }
           const reasons = [];
           if (sameHeadOnly && run.run_attempt !== 1) reasons.push(`attempt ${run.run_attempt} (reruns reproduce, never prove)`);
           if (!evidenceJobs.length) reasons.push(`no job '${evidenceJobName}'`);
@@ -412,12 +524,18 @@ async function resolveIncrementalPrBase({
     } catch (error) {
       if ([403, 429].includes(error.status)) {
         core.warning(`Workflow evidence is throttled; executing fresh validation: ${error.message}`);
+        emitDecision({ reason_code: 'rate_limited', detail: `GitHub API throttled (${error.message})` });
         return fallback;
       }
       // A failed/incomplete chronology must not expose an older success through
       // a second discovery route. Only a complete but lagging index uses checks.
       core.warning(`Could not establish workflow history (${error.message}); executing fresh validation.`);
-      return refuse("incomplete PR chronology");
+      const limitExceeded = /1,000-result completeness limit/i.test(error.message || '');
+      return refuse(
+        limitExceeded ? error.message : "incomplete PR chronology",
+        null,
+        limitExceeded ? 'api_limit_exceeded' : 'incomplete_pr_chronology',
+      );
     }
 
     if (validationEvidence) return fallback;
@@ -428,6 +546,28 @@ async function resolveIncrementalPrBase({
       // of the same plan did), but the head commit's own check runs name that run directly.
       const found = await sameHeadFromCheckRuns();
       if (found) return found;
+      if (!search.stopped && !search.refusal(evidenceJobName, evidenceStepName)) {
+        if (observedMiss) {
+          emitDecision(observedMiss);
+        } else if (newestExpired) {
+          const shaShort = newestExpired.head_sha.slice(0, 7);
+          const uninspectedNote = newestExpired.ownership_verified
+            ? 'jobs not inspected'
+            : 'ownership and jobs not checked';
+          emitDecision({
+            reason_code: 'expired_candidates',
+            detail: `newest candidate run ${newestExpired.run_id} (${shaShort}) expired (age ${newestExpired.age_hours}h > ${maxAgeHours}h limit; ${uninspectedNote})`,
+            expired_run_id: newestExpired.run_id,
+            expired_age_hours: newestExpired.age_hours,
+            ownership_verified: newestExpired.ownership_verified,
+          });
+        } else {
+          emitDecision({
+            reason_code: 'no_pr_runs',
+            detail: `no completed run of this workflow proved '${evidenceJobName}' for PR #${pullRequestNumber}`,
+          });
+        }
+      }
       core.info(
         `No completed run of this workflow on ${headSha.slice(0, 7)} proved '${evidenceJobName}' for PR #${pullRequestNumber}.`,
       );
@@ -518,4 +658,4 @@ async function resolveIncrementalPrBase({
   }
 }
 
-module.exports = { resolveIncrementalPrBase, receiptEvidence };
+module.exports = { resolveIncrementalPrBase, receiptEvidence, classifyJobMiss };

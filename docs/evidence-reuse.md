@@ -58,12 +58,40 @@ CI-esta cannot infer external dependencies, changed services, floating container
 
 | Condition | Result |
 | --- | --- |
-| Same-repository automatic PR, matching receipt, passing first-attempt lane, evidence younger than 24 hours | Eligible for reuse |
+| Same-repository automatic PR (or first-attempt branch push with `reuse-after-merge: 'true'` and complete `input-paths`), matching receipt, passing first-attempt lane, evidence within `max-age-hours` (default 24h, bounded up to 168h) | Eligible for reuse |
 | Another lane failed or the overall workflow was cancelled | This lane can still prove its own completed work |
-| Missing receipt, failed/cancelled lane, stale or unrelated PR evidence | Execute the lane |
+| Missing receipt, failed/cancelled lane, stale, out-of-bounds `max-age-hours`, or unrelated PR evidence | Execute the lane |
 | Newer contradictory failure | Older evidence is revoked according to receipt/head ownership |
-| Explicit rerun, manual dispatch, schedule, fork PR | Execute the lane |
-| API unavailable | Conservative fallback |
+| Explicit rerun, manual dispatch, schedule, tag push, fork PR | Execute the lane |
+| API unavailable or search limit exceeded | Conservative fallback |
+
+### Bounded freshness (`max-age-hours`)
+
+`resolve-lane-evidence` defaults to `max-age-hours: '24'` so jobs that may depend
+on mutable external state, live services, floating container images, or security
+advisories stay conservative by default. For deterministic jobs with complete
+declared `input-paths` (such as unit, compatibility, and contract test suites),
+callers may opt into a longer window up to `168` hours (7 days, matching the
+weekly full-validation checkpoint cadence). Values `<= 0`, `> 168`, or non-numeric
+strings conservatively disable reuse and execute fresh. Do not raise
+`max-age-hours` on security inventory scans, live probes, or jobs with undeclared
+external dependencies.
+
+### Per-lane decision explanations (`decisions`)
+
+Every invocation emits a `decisions` JSON output mapping each lane key to its
+structured decision and logs one summary line per lane without extra API calls:
+
+- Reused lanes report exact provenance (`source`, `run_id`, `run_attempt`,
+  `head_sha`, `completed_at`, `age_hours`, `max_age_hours`, and `pull_request`
+  or `branch`).
+- Executed lanes report the specific observed `reason_code` and per-source detail
+  (such as `expired_candidates`, `receipt_mismatch`, `contradicted_pr_evidence`,
+  `contradicted_default_branch`, `revoked_by_older_rerun`, `unverified_pr_ownership`,
+  `fork_pull_request`, `non_branch_push`, `rerun_attempt`, `api_limit_exceeded`,
+  `rate_limited`, `job_inspection_limit`, or `inputs_mismatch_local`). Runs whose
+  jobs were not fetched (for example expired candidates) are explicitly marked
+  uninspected rather than claiming a receipt or ownership mismatch.
 
 `resolve-incremental-pr-base` is a separate lower-level action for scanners that accept a comparison base. It finds a proven successful ancestor of this PR, defaults to a 168-hour freshness window, and returns the supplied PR base when uncertain. It narrows a scan range; it does not justify skipping an entire test suite.
 
@@ -144,12 +172,13 @@ executes fresh on the push.
 
 A pull request's runs prove a lane only for that pull request. The default
 branch's own push runs execute its merged, trusted workflow, so CI-esta also
-accepts a successful first-attempt push run from the last 24 hours whose job
-carries the identical receipt: the same inputs, execution context and format.
-The newest such run decides, so a newer failure of that job for those inputs
-revokes older proof. This covers a release whose base pull request changed only
-documentation and so never ran the lane, while an earlier push proved the same
-inputs.
+accepts a successful first-attempt push run within `max-age-hours` (default 24h,
+bounded up to 168h) whose job carries the identical receipt: the same inputs,
+execution context and format. The newest such run decides, so a newer failure of
+that job for those inputs revokes older proof. Fork PRs, tag pushes, reruns,
+schedules, and manual dispatches never consume default-branch proof. This covers
+a release whose base pull request changed only documentation and so never ran
+the lane, while an earlier push proved the same inputs.
 
 ## Root Python release versions
 

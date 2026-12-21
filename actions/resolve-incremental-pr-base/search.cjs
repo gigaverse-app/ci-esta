@@ -47,12 +47,15 @@ class EvidenceSearch {
     if (!previous || (previous.run && (!run || newestFirst(run, previous.run) < 0)))
       this.refusals.set(key, {reason, run});
   }
+  refusal(job, receipt) {
+    return this.refusals.get(JSON.stringify([job, receipt])) || null;
+  }
   canSearch(job, receipt) {
-    const refusal = this.refusals.get(JSON.stringify([job, receipt]));
+    const refusal = this.refusal(job, receipt);
     return !this.stopped && (!refusal || Boolean(refusal.run));
   }
   allows(job, receipt, run) {
-    const refusal = this.refusals.get(JSON.stringify([job, receipt]));
+    const refusal = this.refusal(job, receipt);
     return this.canSearch(job, receipt) && (!refusal || newestFirst(run, refusal.run) < 0);
   }
 

@@ -40,16 +40,18 @@ const github = strictGithub({actions: {
     return {data: {jobs: input.jobs[run_id] || []}};
   },
 }});
-const logs = [];
+const logs = [], decisions = [];
 const core = {info: (m) => logs.push(m), warning: (m) => logs.push(m)};
 const context = {runId: 999, repo: {owner: 'o', repo: 'r'}, payload: {repository: {default_branch: input.branch ?? 'main'}}};
 (async () => {
  const cache = new Map(); let proof;
  for (let index = 0; index < (input.repeat ?? 1); index++) {
   proof = await trustedPushProof({github, context, core, jobName: input.job, receipt: input.receipt,
+    maxAgeHours: input.max_age_hours, maxJobInspections: input.max_job_inspections,
+    onDecision: (d) => decisions.push(d),
     cache, nowMs: now + index * 60000});
  }
- console.log(JSON.stringify({proof: proof ? {run: proof.run.id, jobs: proof.jobs.map((j) => j.id)} : null, logs, runLists, peak, jobLists}));
+ console.log(JSON.stringify({proof: proof ? {run: proof.run.id, jobs: proof.jobs.map((j) => j.id)} : null, logs, decisions, runLists, peak, jobLists}));
 })();
 """
 
@@ -60,10 +62,24 @@ def job(job_id: int, conclusion: str = "success", receipt: str = RECEIPT, step: 
 
 
 def resolve(
-    runs: list[dict], jobs: dict, *, receipt: str = RECEIPT, branch: str = "main", repeat: int = 1, delay_ms: int = 0
+    runs: list[dict],
+    jobs: dict,
+    *,
+    receipt: str = RECEIPT,
+    branch: str = "main",
+    repeat: int = 1,
+    delay_ms: int = 0,
+    max_age_hours: float | None = None,
+    max_job_inspections: int | None = None,
 ) -> dict:
-    case = {"runs": runs, "jobs": jobs, "receipt": receipt, "job": JOB, "branch": branch, "repeat": repeat,
-            "delay_ms": delay_ms}
+    case = {
+        "runs": runs, "jobs": jobs, "receipt": receipt, "job": JOB, "branch": branch,
+        "repeat": repeat, "delay_ms": delay_ms,
+    }
+    if max_age_hours is not None:
+        case["max_age_hours"] = max_age_hours
+    if max_job_inspections is not None:
+        case["max_job_inspections"] = max_job_inspections
     result = subprocess.run(
         ["node", "-e", HARNESS], capture_output=True, text=True,
         env={**os.environ, "CASE": json.dumps(case), "MODULE": str(MODULE), "GITHUB_REST_FAKE": str(FAKE)},
@@ -149,3 +165,31 @@ def test_reading_ahead_never_changes_which_run_decides() -> None:
     assert any("failure" in line for line in outcome["logs"])
     # The window reads at most a few runs past the decisive one, never the whole day.
     assert outcome["jobLists"] <= 3 + 8
+
+
+def test_configurable_bounded_freshness_accepts_up_to_168h_and_rejects_over_ceiling() -> None:
+    run_25h = {"id": 1, "head_sha": "c" * 40, "minutes_ago": 25 * 60}
+    run_168h = {"id": 2, "head_sha": "d" * 40, "minutes_ago": 168 * 60}
+    run_169h = {"id": 3, "head_sha": "e" * 40, "minutes_ago": 169 * 60}
+    # Default 24h rejects 25h proof; 168h opt-in accepts 25h and 168h exact, rejects 169h.
+    assert resolve([run_25h], {"1": [job(11)]})["proof"] is None
+    assert resolve([run_25h], {"1": [job(11)]}, max_age_hours=168)["proof"] == {"run": 1, "jobs": [11]}
+    assert resolve([run_168h], {"2": [job(21)]}, max_age_hours=168)["proof"] == {"run": 2, "jobs": [21]}
+    assert resolve([run_169h], {"3": [job(31)]}, max_age_hours=168)["proof"] is None
+    # Over-ceiling (>168h) or non-positive maxAgeHours refuses without querying runs.
+    for invalid in (0, -1, 169, 336):
+        out = resolve([{"id": 4, "head_sha": "f" * 40, "minutes_ago": 5}], {"4": [job(41)]}, max_age_hours=invalid)
+        assert out["proof"] is None
+        assert out["runLists"] == 0
+        assert out["decisions"][-1]["reason_code"] == "invalid_max_age_hours"
+
+
+def test_default_branch_positive_proof_search_respects_job_inspection_budget() -> None:
+    runs, jobs = _unrelated_runs(60)
+    outcome = resolve(runs, jobs, max_job_inspections=12)
+    assert outcome["proof"] is None
+    assert outcome["jobLists"] == 12
+    assert outcome["decisions"][-1]["reason_code"] == "job_inspection_limit"
+    assert outcome["decisions"][-1]["inspected_runs"] == 12
+    assert outcome["decisions"][-1]["total_candidates"] == 60
+

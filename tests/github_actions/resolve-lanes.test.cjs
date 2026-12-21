@@ -129,3 +129,58 @@ test('inventoryIdentity fetches independent subtrees concurrently and deduplicat
   );
   assert.equal(first, second);
 });
+
+test('parseMaxAgeHours enforces bounded (0, 168] range with 24h safe default', () => {
+  const { parseMaxAgeHours } = require('../../actions/resolve-lane-evidence/decisions.cjs');
+  assert.deepEqual(parseMaxAgeHours(undefined), { ok: true, hours: 24 });
+  assert.deepEqual(parseMaxAgeHours('24'), { ok: true, hours: 24 });
+  assert.deepEqual(parseMaxAgeHours('168'), { ok: true, hours: 168 });
+  assert.deepEqual(parseMaxAgeHours('12.5'), { ok: true, hours: 12.5 });
+  for (const invalid of ['', '0', '-5', '169', '999', 'abc', 'Infinity', '0x10', '24h']) {
+    const parsed = parseMaxAgeHours(invalid);
+    assert.equal(parsed.ok, false, `expected ${JSON.stringify(invalid)} to be rejected`);
+  }
+});
+
+test('resolveLanes emits per-lane decisions with provenance and non-reuse diagnostics in declaration order', async () => {
+  const result = await resolveLanes({
+    lanes: { tests: 'Test suite', compat: 'Python compatibility', contracts: 'Runtime contracts' },
+    checkPr: true,
+    checkTrusted: true,
+    maxAgeHours: 168,
+    nowMs: Date.parse('2026-12-21T14:00:00Z'),
+    prNumber: 362,
+    defaultBranch: 'main',
+    core: { warning: () => {} },
+    resolvePr: async (jobName, onReuse, onDecision) => {
+      if (jobName === 'Test suite') {
+        onReuse({
+          run: { id: 101, run_attempt: 1, head_sha: 'a'.repeat(40), updated_at: '2026-12-20T13:00:00Z' },
+          jobs: [{ id: 1010, name: jobName, started_at: '2026-12-20T12:59:00Z', completed_at: '2026-12-20T13:00:00Z' }],
+        });
+        return { reused: true };
+      }
+      onDecision({ checked: true, reason_code: 'expired_candidates', detail: 'newest candidate run 99 expired' });
+      return { reused: false };
+    },
+    resolveTrusted: async (jobName, onDecision) => {
+      if (jobName === 'Python compatibility') {
+        return {
+          run: { id: 202, run_attempt: 1, head_sha: 'b'.repeat(40), updated_at: '2026-12-21T10:00:00Z' },
+          jobs: [{ id: 2020, name: jobName, started_at: '2026-12-21T09:59:00Z', completed_at: '2026-12-21T10:00:00Z' }],
+        };
+      }
+      onDecision({ checked: true, reason_code: 'inputs_mismatch_local', detail: '5 push runs skipped locally' });
+      return null;
+    },
+  });
+
+  assert.deepEqual(Object.keys(result.decisions), ['tests', 'compat', 'contracts']);
+  assert.equal(result.decisions.tests.reason_code, 'reused_pr_proof');
+  assert.equal(result.decisions.tests.provenance.age_hours, 25);
+  assert.equal(result.decisions.compat.reason_code, 'reused_default_branch_proof');
+  assert.equal(result.decisions.compat.provenance.age_hours, 4);
+  assert.equal(result.decisions.contracts.decision, 'execute');
+  assert.equal(result.decisions.contracts.reason_code, 'expired_candidates');
+  assert.equal(result.decisions.contracts.sources.default_branch.reason_code, 'inputs_mismatch_local');
+});
