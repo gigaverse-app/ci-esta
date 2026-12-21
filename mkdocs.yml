@@ -113,6 +113,7 @@ extra:
   - docs/postgres-client.md
   - docs/python-ci-tuning.md
   - docs/quickstart.md
+  - docs/runner-sizing.md
   - docs/runners-and-diagnostics.md
   - docs/selected-gates.md
   - docs/test-selection-policy.md
@@ -131,6 +132,7 @@ nav:
   - Workflow reports and metrics: docs/github-actions-observability.md
   - Critical-path analysis: docs/critical-path.md
   - Report before-and-after impact: docs/measured-impact.md
+  - Compare runner sizes: docs/runner-sizing.md
   - Runner capacity and hang diagnostics: docs/runners-and-diagnostics.md
   - Using CI-esta with Jog runners: docs/jog.md
 - Optimize safely:

@@ -354,6 +354,10 @@ owner knows the purpose of a custom step, they can supply an explicit mapping
 such as `--phase-override "Prepare environment=setup"`. Mixed or partially
 observed steps retain their own classification.
 
+To compare runner costs across saved runs, use [historical runner sizing](runner-sizing.md).
+The guide explains which jobs qualify for a savings estimate and how to supply
+history to the sticky comment.
+
 For a report inside the original workflow instead:
 
 Run this after your existing aggregate gate. Replace `Validation gate` with its exact display name. Use the published `@v1` action.
