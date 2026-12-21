@@ -677,6 +677,9 @@ jobs:
             ("success() && needs.early.outputs.ok == 'true'", None, False),
             ("!cancelled()", "success() && needs.plan.outputs.run == 'true'", False),
             ("!cancelled()", False, False),
+            ("!cancelled() && needs.early.result == 'success' && inputs.x == 'a || b'", None, False),
+            ("!cancelled()", "${{ false }}", False),
+            ("!cancelled()", "github.event.title == 'it''s always()'", True),
             # Quoted status-function names in string literals do not count as real status calls.
             ("!cancelled()", "github.event.comment.body == 'always()'", True),
             ("github.event.comment.body == 'always()'", None, False),
@@ -995,13 +998,14 @@ class TestReleaseScopeWiring:
 
         assert [issue.code for issue in find_release_scope_wiring_issues(workflows)] == expected_codes
 
-    def test_missing_checkout_is_flagged_unless_custom_local_action_or_run_precedes_it(self, workflows: Path) -> None:
+    def test_missing_checkout_is_flagged_unless_custom_local_action_precedes_it(self, workflows: Path) -> None:
         _write(
             workflows,
             "missing.yaml",
             _release_scope_workflow(
                 workflow_permissions={"contents": "read", "pull-requests": "read"},
                 steps=[
+                    {"run": "echo preparing"},
                     {"uses": "gigaverse-app/ci-esta/actions/measure-runner-cpu@v1"},
                     {"uses": "gigaverse-app/ci-esta/actions/release-scope@v1"},
                 ],

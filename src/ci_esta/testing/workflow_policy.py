@@ -253,19 +253,24 @@ _ALWAYS = re.compile(r"\balways\s*\(\s*\)", re.IGNORECASE)
 _NOT_CANCELLED = re.compile(r"!\s*\(?\s*cancelled\s*\(\s*\)", re.IGNORECASE)
 
 
-class CancelImmuneJob(BaseModel):
-    """One job whose condition survives the cancellation of its own run."""
+class _WorkflowJob(BaseModel):
+    """Stable workflow/job identity for policy findings and their exceptions."""
 
     model_config = ConfigDict(frozen=True)
 
     workflow: str
     job_id: str
-    condition: str
 
     @property
     def key(self) -> str:
         """The ``<workflow file>:<job id>`` spelling used to allow a job explicitly."""
         return f"{self.workflow}:{self.job_id}"
+
+
+class CancelImmuneJob(_WorkflowJob):
+    """One job whose condition survives the cancellation of its own run."""
+
+    condition: str
 
 
 def job_is_cancel_immune(condition: str | None) -> bool:
@@ -440,21 +445,12 @@ _NON_SKIPPING_CONDITION = re.compile(
 )
 
 
-class ImplicitSuccessJob(BaseModel):
-    """A job whose implicit ``success()`` can be suppressed by a skipped ancestor."""
+class ImplicitSuccessJob(_WorkflowJob):
+    """A job whose implicit success check can be suppressed by a skipped ancestor."""
 
-    model_config = ConfigDict(frozen=True)
-
-    workflow: str
-    job_id: str
     condition: str | None
     direct_needs: tuple[str, ...]
     skipped_ancestors: tuple[str, ...]
-
-    @property
-    def key(self) -> str:
-        """The ``<workflow file>:<job id>`` spelling used to allow a job explicitly."""
-        return f"{self.workflow}:{self.job_id}"
 
 
 def _unwrap_expression(text: str) -> str:
@@ -467,21 +463,8 @@ def _unwrap_expression(text: str) -> str:
 def _iter_unquoted(text: str) -> Iterable[tuple[int, str, int]]:
     """Yield ``(index, char, paren_depth)`` for characters outside single-quoted GHA strings."""
     depth = 0
-    in_quote = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if in_quote:
-            if ch == "'":
-                if i + 1 < len(text) and text[i + 1] == "'":
-                    i += 2
-                    continue
-                in_quote = False
-            i += 1
-            continue
-        if ch == "'":
-            in_quote = True
-            i += 1
+    for i, ch in enumerate(_strip_quoted_literals(text)):
+        if ch.isspace():
             continue
         if ch == "(":
             depth += 1
@@ -492,32 +475,11 @@ def _iter_unquoted(text: str) -> Iterable[tuple[int, str, int]]:
                 depth -= 1
         else:
             yield i, ch, depth
-        i += 1
 
 
 def _strip_quoted_literals(text: str) -> str:
-    """Replace single-quoted string literals with ``''`` so regexes never match inside string data."""
-    out: list[str] = []
-    in_quote = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if in_quote:
-            if ch == "'":
-                if i + 1 < len(text) and text[i + 1] == "'":
-                    i += 2
-                    continue
-                in_quote = False
-                out.append("'")
-            i += 1
-            continue
-        if ch == "'":
-            in_quote = True
-            out.append("'")
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
+    """Mask literal data, including escaped apostrophes, without shifting offsets."""
+    return re.sub(r"'(?:[^']|'')*'", lambda match: " " * len(match[0]), text)
 
 
 def _strip_outer_parens(expr: str) -> str:
@@ -594,7 +556,8 @@ def _job_has_implicit_success(job: dict[object, object]) -> bool:
         return condition
     if not isinstance(condition, str):
         return False
-    return not _STATUS_FUNCTION.search(_strip_quoted_literals(condition))
+    expr = _strip_outer_parens(_unwrap_expression(condition))
+    return expr.lower() != "false" and not _STATUS_FUNCTION.search(_strip_quoted_literals(expr))
 
 
 def find_implicit_success_in_workflow(workflow: str, document: WorkflowDocument) -> list[ImplicitSuccessJob]:
@@ -732,13 +695,9 @@ class ReleaseScopeIssueCode(StrEnum):
     DIRECT_HEAD_CHECKOUT = "direct-head-checkout"
 
 
-class ReleaseScopeWiringIssue(BaseModel):
+class ReleaseScopeWiringIssue(_WorkflowJob):
     """One caller misconfiguration on a job invoking ``actions/release-scope``."""
 
-    model_config = ConfigDict(frozen=True)
-
-    workflow: str
-    job_id: str
     code: ReleaseScopeIssueCode
     detail: str
 
@@ -856,7 +815,7 @@ def _check_release_scope_checkout(
     )
     if checkout_index is None:
         has_custom_setup = any(
-            isinstance(step.get("run"), str)
+            (isinstance(step.get("run"), str) and re.search(r"\bgit\s+(?:clone|checkout|switch)\b", step["run"]))
             or (isinstance(step.get("uses"), str) and step["uses"].startswith("./"))
             for step in prior
         )
