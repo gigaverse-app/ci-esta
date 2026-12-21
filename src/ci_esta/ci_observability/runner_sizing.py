@@ -19,10 +19,11 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.providers import read_evidence
+from ci_esta.ci_observability.providers import evidence_jobs, read_evidence
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1
+    from ci_esta.ci_observability.providers import JobEvidence
 
 RUNNER_SIZING_EXTENSION = "ci-esta.runner-sizing"
 
@@ -54,6 +55,7 @@ class _CollectedSizingInputs:
     latest_jobs: list[ObservedJobV1]
     opportunities: list[SizingOpportunityV1]
     kills_by_job: dict[int, int]
+    provider_jobs: dict[int, JobEvidence]
     ambiguous: set[str]
 
 
@@ -193,20 +195,34 @@ def _format_peak(peak: float | None) -> str:
     return f"{peak:.1f}" if peak is not None else "unknown"
 
 
-def _memory_kills_by_job(
-    report: CiObservabilityReportV1 | None,
-    allowed_job_ids: set[int] | None = None,
-) -> dict[int, int]:
-    if report is None:
-        return {}
-    kills: dict[int, int] = {}
-    for evidence in read_evidence(report):
-        for job_id, count in evidence.memory_kills().items():
-            if allowed_job_ids is not None and job_id not in allowed_job_ids:
-                continue
-            if count > 0:
-                kills[job_id] = max(kills.get(job_id, 0), count)
-    return kills
+def _native_rows(job: ObservedJobV1, evidence: JobEvidence) -> list[PhaseCpuSummaryV1]:
+    """Show the longest measured step and peak CPU step without guessing their purpose."""
+    allocation = job.cpu_allocation
+    if (
+        allocation is None
+        or evidence.job_id != job.job_id
+        or evidence.run_attempt != job.run_attempt
+        or evidence.source_run_id != job.source_run_id
+    ):
+        return []
+    steps = {step.number: step for step in job.steps if step.conclusion == "success" and step.wall_seconds}
+    measured = [row for row in evidence.step_resources() if row.step_number in steps and row.measured_seconds > 0]
+    if not measured:
+        return []
+    longest = max(measured, key=lambda row: row.measured_seconds)
+    busiest = max(measured, key=lambda row: row.peak_cores or 0.0)
+    if longest is busiest or busiest.peak_cores is None:
+        return []
+    return [
+        PhaseCpuSummaryV1(
+            job_id=job.job_id, job_name=job.name, run_attempt=_effective_attempt(job),
+            phase=steps[row.step_number].name[:120] or f"Step {row.step_number}",
+            pool=allocation.pool, reserved_cores=allocation.cores,
+            avg_cores=row.avg_cores, peak_cores=row.peak_cores,
+            covered_seconds=row.measured_seconds, occupied_seconds=steps[row.step_number].wall_seconds,
+        )
+        for row in (longest, busiest)
+    ]
 
 
 def _ambiguous_names(jobs: list[ObservedJobV1], phases: list[PhaseCpuSummaryV1]) -> set[str]:
@@ -441,7 +457,11 @@ def _collect_inputs(
     earlier_allocated = [job for job in allocated if _effective_attempt(job) != latest_attempt]
 
     latest_job_ids = {job.job_id for job in latest_jobs}
-    kills_by_job = _memory_kills_by_job(report, latest_job_ids if latest_job_ids else None)
+    providers = read_evidence(report) if report else []
+    kills_by_job = {
+        job_id: count for provider in providers for job_id, count in provider.memory_kills().items()
+        if job_id in latest_job_ids and count > 0
+    }
 
     phases: list[PhaseCpuSummaryV1] = []
     covered_ids: set[int] = set()
@@ -511,6 +531,7 @@ def _collect_inputs(
         latest_jobs=latest_jobs,
         opportunities=opportunities,
         kills_by_job=kills_by_job,
+        provider_jobs=evidence_jobs(providers),
         ambiguous=ambiguous,
     )
 
@@ -762,8 +783,24 @@ def render_runner_sizing(
         sum(collected.kills_by_job.values()),
         seam,
     )
+    # Select detail rows only after sizing. Two highlighted steps must never
+    # replace a job's full duration in coverage or savings calculations.
+    jobs_by_id = {job.job_id: job for job in collected.latest_jobs}
+    display_rows = []
+    for phase in collected.phases:
+        job_id = phase.job_id
+        if (
+            phase.phase is None and job_id is not None and job_id in jobs_by_id and job_id in collected.provider_jobs
+            and phase.identity not in failed_phase_identities and job_id not in collected.kills_by_job
+            and not _match_opportunity(phase, opp_by_id, opp_by_name_only, ambiguous)
+        ):
+            native = _native_rows(jobs_by_id[job_id], collected.provider_jobs[job_id])
+            if native:
+                display_rows.extend(native)
+                continue
+        display_rows.append(phase)
     details, used_equal_time = _render_phase_rows(
-        collected.phases,
+        display_rows,
         phases_by_identity,
         opp_by_id,
         opp_by_name_only,

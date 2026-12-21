@@ -13,6 +13,7 @@ from ci_esta.ci_observability.models import (
     GateKind,
     GitHubJobV1,
     GitHubRunV1,
+    GitHubStepV1,
     RunnerCpuAllocation,
     RunnerSkuRateV1,
 )
@@ -1222,3 +1223,32 @@ def test_gate_name_cannot_end_snapshot_comment() -> None:
     assert match and "-->" not in match["snapshot"]
     snapshot = sticky_snapshot(report)
     assert type(snapshot).model_validate_json(match["snapshot"]) == snapshot
+
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_native_step_rows_require_matching_attempt_and_use_real_names(attempt: int) -> None:
+    from ci_esta.ci_observability.providers.jog_api import JogStepResourcesV1
+
+    job = _make_job(42, "Build").model_copy(update={"steps": [
+        GitHubStepV1(number=1, name="Fetch sources", status="completed", conclusion="success",
+                     started_at=BASE_TIME, completed_at=BASE_TIME + timedelta(seconds=10)),
+        GitHubStepV1(number=2, name="Compile", status="completed", conclusion="success",
+                     started_at=BASE_TIME + timedelta(seconds=10), completed_at=BASE_TIME + timedelta(seconds=60)),
+    ]})
+    observation = JogJobTelemetryV1(
+        job_id=42, run_attempt=attempt, size="jog-8vcpu", billed_seconds=60, billed_cost_usd=Decimal("0.0044"),
+        steps=[
+            JogStepResourcesV1(step_number=1, measured_seconds=10, avg_cores=4, peak_cores=7.9),
+            JogStepResourcesV1(step_number=2, measured_seconds=40, avg_cores=3, peak_cores=4),
+        ],
+    )
+    report = _make_report(
+        [job],
+        allocations={42: RunnerCpuAllocation(pool="jog-8vcpu", cores=8, occupied_seconds=60, covered_seconds=50,
+                                            used_core_seconds=160, peak_sampled_cores=7.9)},
+        extensions={PROVIDER_EXTENSION: {"jog": JogEvidence(jobs={42: observation}).model_dump(mode="json")}},
+    )
+    section = _details_block(render_markdown(report), "Runner sizing")
+    assert ("| Build Fetch sources | 4.0 / 8 | 7.9 |" in section) is (attempt == 1)
+    assert ("| Build Compile | 3.0 / 8 | 4.0 |" in section) is (attempt == 1)
+    assert "83% CPU sample coverage" in section
+    assert "Tests averaged" not in section and "lower cost" not in section
