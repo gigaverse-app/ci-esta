@@ -191,6 +191,27 @@ class TestGateRequires:
         assert gate_requires(jobs, "tests", one_true, gate="validation-gate") is True
         assert gate_requires(jobs, "tests", failed_plan, gate="validation-gate") is True
 
+    def test_lane_jobs_rejects_planner_waiving_itself_and_handles_nested_braces_in_defaults(self) -> None:
+        jobs = {
+            "gate": {
+                "needs": ["plan", "tests"],
+                "steps": [
+                    {
+                        "uses": "./actions/validation-gate",
+                        "with": {
+                            "planner": "plan",
+                            "lanes": "${{ needs.plan.outputs.lanes || '{\"nested\":{\"unit\":false}}' }}",
+                            "lane-jobs": '{"plan":["unit"],"tests":["unit"]}',
+                        },
+                    }
+                ],
+            }
+        }
+        ctx = {"needs": {"plan": {"result": "success", "outputs": {"lanes": ""}}}}
+        with pytest.raises(ValueError, match="planner cannot waive itself"):
+            gate_requires(jobs, "plan", ctx)
+        assert gate_requires(jobs, "tests", ctx) is True
+
     def test_plain_gate_requires_every_direct_need(self) -> None:
         jobs = {
             "gate": {

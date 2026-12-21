@@ -186,3 +186,7 @@ class TestStatusFunctionsAndShortCircuit:
         assert evaluate("failure()", {"failure": True}) is True
         assert evaluate("failure()", {"failure": False}) is False
         assert status_functions("ALWAYS() && !cancelled() && x == 'failure()'") == frozenset({"always", "cancelled"})
+
+    def test_escaped_single_quotes_in_string_literals(self) -> None:
+        assert evaluate_value("'it''s'", {}) == "it's"
+        assert evaluate("inputs.msg == 'it''s'", {"inputs": {"msg": "it's"}}) is True

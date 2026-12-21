@@ -31,7 +31,7 @@ _STATUS_FUNCTIONS = frozenset({"always", "success", "failure", "cancelled"})
 _TOKEN = re.compile(
     r"""
       \s+                         # whitespace (skipped)
-    | (?P<str>'(?:[^']*)')        # 'single-quoted string'
+    | (?P<str>'(?:''|[^'])*')     # 'single-quoted string' (with '' escapes)
     | (?P<op>==|!=|&&|\|\|)       # binary operators
     | (?P<bang>!)                 # unary negation
     | (?P<number>-?\d+(?:\.\d+)?) # decimal literals
@@ -182,7 +182,7 @@ class _Parser:
             self.expect(")")
             return val
         if kind == "str":
-            return text[1:-1]
+            return text[1:-1].replace("''", "'")
         if kind == "number":
             return float(text) if "." in text else int(text)
         if kind == "name":

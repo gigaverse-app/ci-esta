@@ -11,7 +11,6 @@ from ci_esta.testing.gha_expressions import Context, evaluate, evaluate_value, s
 
 StepT = TypeVar("StepT", bound=Mapping[str, Any])
 _VALIDATION_GATE_USES = re.compile(r"(?:^|/)validation-gate(?:@|$)")
-_EXPR_INTERPOLATION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 
 
 def find_step(steps: Sequence[StepT], value: str, *, key: Literal["id", "name"] = "id") -> StepT:
@@ -175,31 +174,42 @@ def _parse_required_template(template: str) -> dict[str, str]:
     raise ValueError("unterminated validation-gate required map")
 
 
+def _format_gha_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return str(value)
+
+
+def _is_single_expression(text: str) -> bool:
+    if not text.startswith("${{"):
+        return False
+    _, end = _scan_gha_expression(text, 0)
+    return end == len(text)
+
+
 def _render_string_input(raw: object, context: Mapping[str, Any]) -> str:
     if not isinstance(raw, str):
-        return "" if raw is None else str(raw)
+        return _format_gha_value(raw)
     stripped = raw.strip()
-    if stripped.startswith("${{") and stripped.endswith("}}") and stripped.count("${{") == 1:
-        value = evaluate_value(stripped, context)
-        if value is None:
-            return ""
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        if isinstance(value, (dict, list)):
-            return json.dumps(value)
-        return str(value)
+    if _is_single_expression(stripped):
+        return _format_gha_value(evaluate_value(stripped, context))
 
-    def _replace(match: re.Match[str]) -> str:
-        value = evaluate_value(match.group(1), context)
-        if value is None:
-            return ""
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        if isinstance(value, (dict, list)):
-            return json.dumps(value)
-        return str(value)
-
-    return _EXPR_INTERPOLATION.sub(_replace, raw)
+    parts: list[str] = []
+    pos = 0
+    while pos < len(raw):
+        idx = raw.find("${{", pos)
+        if idx < 0:
+            parts.append(raw[pos:])
+            break
+        parts.append(raw[pos:idx])
+        expr, next_pos = _scan_gha_expression(raw, idx)
+        parts.append(_format_gha_value(evaluate_value(expr, context)))
+        pos = next_pos
+    return "".join(parts)
 
 
 def _find_validation_gate_step(gate_job: Mapping[str, Any], gate_name: str) -> Mapping[str, Any]:
@@ -251,7 +261,7 @@ def gate_requires(
     required_raw = with_map.get("required")
     if isinstance(required_raw, str) and required_raw.strip():
         stripped = required_raw.strip()
-        if stripped.startswith("${{") and stripped.endswith("}}") and stripped.count("${{") == 1:
+        if _is_single_expression(stripped):
             resolved = evaluate_value(stripped, eval_context)
             parsed = json.loads(resolved) if isinstance(resolved, str) else resolved
             if not isinstance(parsed, Mapping):
@@ -282,6 +292,8 @@ def gate_requires(
     planner = _render_string_input(with_map.get("planner", "select-tests"), eval_context).strip() or "select-tests"
     if planner not in direct_needs:
         raise ValueError(f"validation-gate planner {planner!r} must be a direct prerequisite of {gate!r}")
+    if job_id == planner:
+        raise ValueError(f"invalid lane-jobs mapping for {job_id!r}: planner cannot waive itself")
     lanes_raw = _render_string_input(with_map.get("lanes", "{}"), eval_context).strip() or "{}"
     lanes = json.loads(lanes_raw)
     if not isinstance(lanes, dict):

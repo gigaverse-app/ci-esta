@@ -302,6 +302,7 @@ test('target SHA and URL are derived solely from trusted context and action expo
   assert.doesNotMatch(actionText, /^\s{2}(?:sha|base-sha|target-url|owner|repo):/m);
 
   assert.equal(resolveTrustedTarget(prContext()).sha, HEAD_SHA);
+  assert.equal(resolveTrustedTarget({ ...prContext(), serverUrl: 'https://github.com/' }).targetUrl, RUN_URL);
   assert.equal(resolveTrustedTarget(pushContext()).sha, PUSH_SHA);
   assert.throws(() => resolveTrustedTarget(prContext({ headSha: 'not-a-sha' })), /pull_request\.head\.sha/);
   assert.throws(() => resolveTrustedTarget(pushContext({ sha: 'bad' })), /commit sha/);

@@ -532,11 +532,12 @@ const github = strictGithub({
 
 
 @pytest.mark.parametrize(
-    ("scenario_id", "published_base_sha", "options", "expected_state", "expected_reused"),
+    ("scenario_id", "published_base_sha", "head_repo_full_name", "options", "expected_state", "expected_reused"),
     [
         pytest.param(
             "normal-pass-same-base",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "success",
@@ -552,6 +553,7 @@ const github = strictGithub({
         pytest.param(
             "zero-test-pass-same-base",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "skipped",
@@ -567,6 +569,7 @@ const github = strictGithub({
         pytest.param(
             "normal-pass-different-base",
             OLDER_ANCESTOR_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "skipped",
@@ -582,6 +585,7 @@ const github = strictGithub({
         pytest.param(
             "verified-release-only-skip",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "skipped",
                 "testResult": "skipped",
@@ -597,6 +601,7 @@ const github = strictGithub({
         pytest.param(
             "unverified-skip",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "skipped",
                 "testResult": "skipped",
@@ -612,6 +617,7 @@ const github = strictGithub({
         pytest.param(
             "failed-gate",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "success",
@@ -627,6 +633,7 @@ const github = strictGithub({
         pytest.param(
             "unknown-proof",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "skipped",
@@ -642,6 +649,7 @@ const github = strictGithub({
         pytest.param(
             "rerun-attempt-two",
             FALLBACK_BASE_SHA,
+            "gigaverse-app/example",
             {
                 "planResult": "success",
                 "testResult": "success",
@@ -654,11 +662,28 @@ const github = strictGithub({
             False,
             id="rerun-attempt-two",
         ),
+        pytest.param(
+            "fork-pr",
+            FALLBACK_BASE_SHA,
+            "fork-owner/example",
+            {
+                "planResult": "success",
+                "testResult": "success",
+                "gateStatus": "success",
+                "shardCount": "4",
+                "releaseOnly": False,
+                "runAttempt": "1",
+            },
+            "success",
+            False,
+            id="fork-pr",
+        ),
     ],
 )
 def test_resolver_consumes_actual_publish_pytest_evidence_output(
     scenario_id: str,
     published_base_sha: str,
+    head_repo_full_name: str,
     options: dict[str, object],
     expected_state: str,
     expected_reused: bool,
@@ -679,7 +704,10 @@ def test_resolver_consumes_actual_publish_pytest_evidence_output(
                     "pull_request": {
                         "head": {
                             "sha": SUCCESSFUL_ANCESTOR_SHA,
-                            "repo": {"id": 1, "full_name": "gigaverse-app/example"},
+                            "repo": {
+                                "id": 1 if head_repo_full_name == "gigaverse-app/example" else 2,
+                                "full_name": head_repo_full_name,
+                            },
                         },
                         "base": {
                             "sha": published_base_sha,

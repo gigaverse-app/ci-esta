@@ -38,6 +38,7 @@ function resolveTrustedTarget(context) {
   if (typeof serverUrl !== 'string' || !/^https?:\/\/\S+$/.test(serverUrl)) {
     throw new Error('Missing or invalid serverUrl in GitHub event context.');
   }
+  const normalizedServerUrl = serverUrl.replace(/\/+$/, '');
   if (!Number.isInteger(runId) || runId <= 0) {
     throw new Error('Missing or invalid runId in GitHub event context.');
   }
@@ -55,7 +56,7 @@ function resolveTrustedTarget(context) {
       sha: headSha,
       prBaseSha: typeof baseSha === 'string' ? baseSha : '',
       sameRepo: isSameRepositoryPullRequest(context),
-      targetUrl: `${serverUrl}/${owner}/${repo}/actions/runs/${runId}`,
+      targetUrl: `${normalizedServerUrl}/${owner}/${repo}/actions/runs/${runId}`,
     };
   }
 
@@ -69,7 +70,7 @@ function resolveTrustedTarget(context) {
     sha,
     prBaseSha: '',
     sameRepo: false,
-    targetUrl: `${serverUrl}/${owner}/${repo}/actions/runs/${runId}`,
+    targetUrl: `${normalizedServerUrl}/${owner}/${repo}/actions/runs/${runId}`,
   };
 }
 
