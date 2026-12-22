@@ -51,7 +51,7 @@ per shard. The launcher advertises the assignment. Your wrapper applies it with
 
 `plan` writes estimated seconds per global shard to `ci-esta-cpu.json` beside the
 manifests. Upload the whole directory when the pool runs on a different machine.
-`run-local` reads `splits/ci-esta-cpu.json` automatically. For another directory,
+`run-local` reads `splits/ci-esta-cpu.json` automatically. For another plan directory, pass `--plan-dir`; for another CPU plan,
 point `run-local --cpu-plan` at that file. Without the default file, shards have
 equal priority. A malformed plan or a missing explicit file leaves single CPU
 assignments in place. For exact-file plans, repeat `--parallel-path tests/test_example.py`

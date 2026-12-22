@@ -419,6 +419,18 @@ jobs:
           shards: '3'
           durations: .public-action-durations
           output-dir: .public-action-shards
+      - name: Name a slow file the planner may divide
+        run: |
+          printf '{"test_roots": ["examples"], "split_files": {"examples/timing-history/tests/test_alpha.py": 2}}\n' > .public-action-split.json
+          printf '{"examples/timing-history/tests/test_alpha.py": 9}\n' > .public-action-split-durations
+      - uses: ./actions/plan-pytest-shards
+        with:
+          working-directory: .
+          test-root: examples/timing-history/tests
+          shards: '3'
+          durations: .public-action-split-durations
+          split-config: .public-action-split.json
+          output-dir: .public-action-split-shards
       - name: Verify action outputs
         env:
           POOLS: ${{ steps.pools.outputs.pools }}
@@ -432,6 +444,8 @@ jobs:
           assert [(p['first_shard'], p['last_shard']) for p in pools] == [(1, 4), (5, 5)]
           files = [line for path in Path('.public-action-shards').glob('*.txt') for line in path.read_text().splitlines()]
           assert sorted(files) == ['examples/timing-history/tests/test_alpha.py', 'examples/timing-history/tests/test_beta.py'], files
+          parts = sorted(path.read_text().strip() for path in Path('.public-action-split-shards').glob('*.args'))
+          assert parts == [f'--selective-part=examples/timing-history/tests/test_alpha.py={n}/2' for n in (1, 2)], parts
           PY
       - uses: ./actions/setup-cached-uv
         with:

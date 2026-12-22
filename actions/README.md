@@ -358,7 +358,7 @@ before treating these similarly named actions as interchangeable.
 
 Adaptive CPU allocation is on by default. Keep `splits/ci-esta-cpu.json` with the shard manifests and apply `CI_ESTA_SHARD_CPU` as a CPU list in the worker. For a wrapper that accepts only a single CPU ID, pass `--no-adaptive-cpus` to `run-local`. See [runner capacity](../docs/runners-and-diagnostics.md).
 
-Pass the same bounds as `PLAN_FIRST_SHARD` and `PLAN_LAST_SHARD` to `verify-pytest-completion`. Each pool proves its entire range. The consumer must require every pool, verify that its ranges partition 1–N, and issue the reusable aggregate receipt only after all pools prove completion. A successful pool alone never authorizes reuse of the global plan.
+Pass the same bounds as `PLAN_FIRST_SHARD` and `PLAN_LAST_SHARD` to `verify-pytest-completion`. Each pool proves its entire range. The consumer must require every pool, verify that its ranges partition 1–N, and issue the reusable aggregate receipt only after all pools prove completion. A successful pool alone never authorizes reuse of the global plan. When the plan [divides a slow file](../docs/learned-test-timings.md#divide-one-slow-file), also run `verify-pytest-completion` without bounds over every pool's receipts: only that check can prove that all parts of the file ran.
 
 
 ### Security scanner responsibilities

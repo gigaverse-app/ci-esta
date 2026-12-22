@@ -69,6 +69,9 @@ def main() -> None:
                 expected = int(os.environ.get("INPUT_MEASUREMENT_REPORT_COUNT", "1"))
                 if expected != len(reports) or learned.unmapped_cases:
                     raise ValueError("observed-only publication requires all expected reports and mapped cases")
+                if learned.incomplete_files:
+                    raise ValueError(f"these reports cover only part of {', '.join(learned.incomplete_files)}; "
+                                     "publish measurements from every shard's reports together")
                 measured = TimingMeasurements(
                     key=key, shard=os.environ.get("INPUT_MEASUREMENT_SHARD", "all"),
                     run_id=run.id, attempt=run.run_attempt, head_sha=run.head_sha,

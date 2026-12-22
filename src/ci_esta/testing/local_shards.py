@@ -25,6 +25,7 @@ from ci_esta.measurements import (
 )
 from ci_esta.testing.cpu_placement import plan_shard_cpus
 from ci_esta.testing.runner_pools import ShardRange
+from ci_esta.testing.shard_parts import SHARD_ARGUMENTS_ENV
 
 CPU_PLAN_NAME = "ci-esta-cpu.json"
 
@@ -59,6 +60,7 @@ class LocalShardRunConfig(ShardRange):
     adaptive_cpus: bool = True
     cpu_budget: int | None = Field(default=None, ge=1)
     cpu_plan: Path | None = None
+    plan_dir: Path = Path("splits")
     environment: dict[str, str] = Field(default_factory=dict)
     success_tail_lines: int = Field(default=20, ge=0)
     failure_tail_lines: int = Field(default=200, ge=0)
@@ -68,7 +70,7 @@ class LocalShardRunConfig(ShardRange):
         """Bad timing hints must never suppress a test or prevent it running."""
         if not self.adaptive_cpus:
             return []
-        path = self.cpu_plan or Path("splits") / CPU_PLAN_NAME
+        path = self.cpu_plan or self.plan_dir / CPU_PLAN_NAME
         if self.cpu_plan is None and not path.exists():
             # Shards supplied directly, without a planner, start at equal priority.
             return [1.0] * self.shard_count
@@ -207,6 +209,11 @@ def run_local_shards(config: LocalShardRunConfig) -> int:
                 "GV_PYTEST_SHARD_COUNT": str(config.shard_count),
                 SHARD_EVIDENCE_ENV: str(proof_paths[shard_index]),
             }
+            # A command that ignores these would run the divided file whole. The completion plugin compares.
+            arguments = config.plan_dir / f"group-{shard_index}.args"
+            environment.pop(SHARD_ARGUMENTS_ENV, None)
+            if arguments.exists():
+                environment[SHARD_ARGUMENTS_ENV] = arguments.read_text(encoding="utf-8")
             if shard_index in cpus:
                 environment["CI_ESTA_SHARD_CPU"] = str(cpus[shard_index])
             with log_path.open("wb") as log:
