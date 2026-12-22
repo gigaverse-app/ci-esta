@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.53.0](https://github.com/gigaverse-app/ci-esta/compare/v1.52.2...v1.53.0) (2026-12-22)
+
+
+### Features
+
+* **testing:** run the parts of one divided test file safely ([#401](https://github.com/gigaverse-app/ci-esta/issues/401)) ([5978998](https://github.com/gigaverse-app/ci-esta/commit/5978998c75fa886d165f466d6f904c76812c2520))
+
 ## [1.52.2](https://github.com/gigaverse-app/ci-esta/compare/v1.52.1...v1.52.2) (2026-12-22)
 
 
