@@ -124,6 +124,28 @@ def test_a_command_that_ignores_its_part_is_refused(repo: Path) -> None:
     assert not list(repo.glob("pytest-status-group-*"))
 
 
+def test_a_refused_shard_leaves_no_receipt_from_an_earlier_run(repo: Path) -> None:
+    plan(repo)
+    assert run_pool(repo) == 0
+    ignoring = repo / "ignoring.py"
+    ignoring.write_text(RUNNER.read_text().replace("*parts,", ""))
+
+    assert run_pool(repo, runner=ignoring) == 1
+
+    assert verify(repo).returncode != 0
+    assert not list(repo.glob("pytest-status-group-*"))
+
+
+def test_a_part_is_not_learned_as_the_file_when_the_root_directory_is_higher(repo: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "test_slow.py", "--selective-part=test_slow.py=1/2", "--junitxml=part.xml"],
+        cwd=repo / "tests", check=True,
+    )
+
+    with pytest.raises(ValueError, match="cover only part of tests/test_slow.py"):
+        learn_junit_timings([repo / "tests/part.xml"], repo)
+
+
 def test_an_older_verifier_rejects_a_divided_file(repo: Path) -> None:
     plan(repo)
     assert run_pool(repo) == 0

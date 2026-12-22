@@ -71,5 +71,5 @@ select = ["E4", "E7", "E9", "F", "I"]
 # TEMPORARY, before this can merge: replace with `pytest-selective>=<the release that adds split_files>`
 # in the three requirements above, delete this table and run `uv lock`.
 [tool.uv.sources]
-pytest-selective = { git = "https://github.com/gigaverse-app/pytest-selective", rev = "726c4e9" }
-selective-deps = { git = "https://github.com/gigaverse-app/pytest-selective", rev = "726c4e9", subdirectory = "declarations" }
+pytest-selective = { git = "https://github.com/gigaverse-app/pytest-selective", rev = "19e8685" }
+selective-deps = { git = "https://github.com/gigaverse-app/pytest-selective", rev = "19e8685", subdirectory = "declarations" }

@@ -286,6 +286,10 @@ must pass those lines to pytest, as the runner above does. These checks cover th
 | Shards collected different cases, so one may have run nowhere | The same check fails |
 | Only some parts' reports reach `learn` | The file is left out and keeps its earlier cost |
 
+A shard started without `run-local` gets no early check. If its command ignores
+`group-N.args`, every shard with a part runs the whole file: nothing is skipped, but the time
+is wasted and learned once per shard.
+
 One runner pool cannot see the parts another pool ran. It checks its own range and prints a
 notice, so with divided files the gate must run `verify-pytest-completion` over **all** shards'
 receipts, as the [sharding workflow](../examples/pytest-shards/workflow.yml) does. A receipt

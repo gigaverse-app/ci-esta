@@ -58,12 +58,15 @@ def _collected_parts(config: pytest.Config) -> list[CollectedPart]:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    if not config.getoption("completion_receipt") or hasattr(config, "workerinput"):
+    receipt = config.getoption("completion_receipt")
+    if not receipt or hasattr(config, "workerinput"):
         return
     # Removed so that a pytest session started by a test is not held to this shard's plan.
     planned = os.environ.pop(SHARD_ARGUMENTS_ENV, None)
     given = {f"--selective-part={part}" for part in _given_parts(config)}
     if planned is not None and set(planned.splitlines()) != given:
+        # This stops pytest before pytest_sessionstart, which removes an earlier run's receipt.
+        Path(receipt).unlink(missing_ok=True)
         raise pytest.UsageError(
             f"this shard's plan divides a test file: pass pytest the arguments in its group-N.args file "
             f"(planned: {planned.split()}, given: {sorted(given)})"

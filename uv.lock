@@ -96,10 +96,10 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pytest", marker = "extra == 'pytest'", specifier = ">=8" },
-    { name = "pytest-selective", marker = "extra == 'pytest'", git = "https://github.com/gigaverse-app/pytest-selective?rev=726c4e9" },
-    { name = "pytest-selective", marker = "extra == 'selection'", git = "https://github.com/gigaverse-app/pytest-selective?rev=726c4e9" },
+    { name = "pytest-selective", marker = "extra == 'pytest'", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
+    { name = "pytest-selective", marker = "extra == 'selection'", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
     { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "selective-deps", git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=726c4e9" },
+    { name = "selective-deps", git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=19e8685" },
 ]
 provides-extras = ["selection", "pytest", "postgres"]
 
@@ -113,7 +113,7 @@ dev = [
     { name = "import-linter", specifier = ">=2.5,<3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pytest", specifier = ">=8" },
-    { name = "pytest-selective", git = "https://github.com/gigaverse-app/pytest-selective?rev=726c4e9" },
+    { name = "pytest-selective", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
     { name = "pytest-xdist", specifier = ">=3.6" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.14" },
@@ -655,7 +655,7 @@ wheels = [
 [[package]]
 name = "pytest-selective"
 version = "1.12.0"
-source = { git = "https://github.com/gigaverse-app/pytest-selective?rev=726c4e9#726c4e9d9c43a715731688052e82360e6c5dcd29" }
+source = { git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685#19e8685d40abecbe7aaec4b0385ae8abdbbcfbdc" }
 dependencies = [
     { name = "pydantic" },
     { name = "pytest" },
@@ -772,7 +772,7 @@ wheels = [
 [[package]]
 name = "selective-deps"
 version = "1.12.0"
-source = { git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=726c4e9#726c4e9d9c43a715731688052e82360e6c5dcd29" }
+source = { git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=19e8685#19e8685d40abecbe7aaec4b0385ae8abdbbcfbdc" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
