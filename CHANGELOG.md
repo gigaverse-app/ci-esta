@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.1](https://github.com/gigaverse-app/ci-esta/compare/v1.52.0...v1.52.1) (2026-12-22)
+
+
+### Bug fixes
+
+* **release-base:** recheck past a merged release PR ([#397](https://github.com/gigaverse-app/ci-esta/issues/397)) ([2f0a5b7](https://github.com/gigaverse-app/ci-esta/commit/2f0a5b7c947897573488c0d33c9728340eb6a6c4))
+
 ## [1.52.0](https://github.com/gigaverse-app/ci-esta/compare/v1.51.0...v1.52.0) (2026-12-21)
 
 
