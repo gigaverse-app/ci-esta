@@ -469,6 +469,12 @@ whose own PR has a fresh successful first attempt with ownership evidence. A
 failed, rerun, unowned or missing run, a different landed tree, or an API error
 ends the search with an empty output.
 
+A merged release PR is also stepped over, never used as proof: its own run may
+have waived every test lane. It must pass the same checks, except that its
+`plan-job` may be skipped while its `gate-job` passed. The version, lock and
+changelog edits it landed stay in the range you recheck, so your selector must
+recognize version-only edits to avoid selecting everything.
+
 The search covers at most five commits and only the history you fetch. Going back
 `N` commits needs checkout depth `N + 3`: depth 4 checks the immediate parent,
 depth 8 or full history covers all five.

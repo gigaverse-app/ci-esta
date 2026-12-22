@@ -25,7 +25,8 @@ inputs:
     description: >-
       Optional exact Release Please head branch ref to require on the current PR
       and reject as a chained source PR. When omitted, the current PR head ref
-      is still excluded as a chained source PR.
+      is still excluded as a chained source PR. A recheck may step over a merged
+      release PR, but never uses it as proof.
     default: ''
   recheck-parent:
     description: >-
