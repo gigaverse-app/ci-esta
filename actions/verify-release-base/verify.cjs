@@ -241,7 +241,7 @@ function checkJobFreshness(run, requiredJobs, maxAgeHours, nowMs) {
   return null;
 }
 
-function verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker }) {
+function verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker, allowWaivedPlan = false }) {
   const gateJobs = jobs.filter((job) => typeof job.name === 'string' && matchesJobPattern(job.name, gateJob));
   const planJobs = jobs.filter((job) => typeof job.name === 'string' && matchesJobPattern(job.name, planJob));
   const contradicted = [...gateJobs, ...planJobs].some(
@@ -253,13 +253,16 @@ function verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker }) {
   if (gateJobs.length !== 1 || gateJobs[0].status !== 'completed' || gateJobs[0].conclusion !== 'success') {
     return { ok: false, contradicted: false, reason: `lacks unique passing '${gateJob}' job` };
   }
-  if (planJobs.length !== 1 || planJobs[0].status !== 'completed' || planJobs[0].conclusion !== 'success') {
+  const waivedPlan = allowWaivedPlan && planJobs[0]?.conclusion === 'skipped';
+  if (planJobs.length !== 1 || planJobs[0].status !== 'completed' || (planJobs[0].conclusion !== 'success' && !waivedPlan)) {
     return { ok: false, contradicted: false, reason: `lacks unique passing '${planJob}' job` };
   }
   // Suffix matches are safe only when the same reusable workflow owns both jobs.
   if (planJobs[0].name.slice(0, -planJob.length) !== gateJobs[0].name.slice(0, -gateJob.length)) {
     return { ok: false, contradicted: true, reason: 'planner and gate have different workflow prefixes' };
   }
+  // A skipped planner has no steps, so it has no ownership marker to check.
+  if (waivedPlan) return { ok: true, contradicted: false, jobs: [gateJobs[0]] };
   // ENFORCEMENT (I5): Merged-PR proof binds the passing planner job to the exact PR number and head SHA.
   if (ownerMarker !== null) {
     const steps = planJobs[0].steps;
@@ -411,9 +414,11 @@ async function verifyMergedSourcePr({
   if (!isSameRepository(sourcePr, repository)) {
     return failClosed(core, `source PR #${sourcePr.number} failed same-repository verification`);
   }
-  if (excludedReleaseBranches.has(sourcePr.head?.ref)) {
-    return failClosed(core, `source PR #${sourcePr.number} is a chained release PR on '${sourcePr.head?.ref}'`);
-  }
+  // ENFORCEMENT (I6): A release PR's run may have waived every test lane, so it never proves its
+  // commit. A recheck may only step over it: the release diff then stays in the rechecked range.
+  const isRelease = excludedReleaseBranches.has(sourcePr.head?.ref);
+  const chained = `source PR #${sourcePr.number} is a chained release PR on '${sourcePr.head?.ref}'`;
+  if (isRelease && recheckParent !== true) return failClosed(core, chained);
   const sourceHeadSha = sourcePr.head?.sha;
   const sourceHeadRef = sourcePr.head?.ref;
   if (!SHA_RE.test(sourceHeadSha || '') || typeof sourceHeadRef !== 'string' || !sourceHeadRef) {
@@ -483,7 +488,7 @@ async function verifyMergedSourcePr({
 
   const jobs = await search.jobs(latestSource.id, 1);
   const ownerMarker = `PR evidence #${sourcePr.number} head ${sourceHeadSha}`;
-  const jobCheck = verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker });
+  const jobCheck = verifyRequiredJobs(jobs, { gateJob, planJob, ownerMarker, allowWaivedPlan: isRelease });
   if (!jobCheck.ok) {
     return failClosed(core, `source PR #${sourcePr.number} run ${latestSource.id} ${jobCheck.reason}`);
   }
@@ -493,8 +498,8 @@ async function verifyMergedSourcePr({
     return failClosed(core, `source PR #${sourcePr.number} ${freshnessError}`);
   }
 
-  if (stale) {
-    return { ...failClosed(core, mismatch), candidateParent: baseParentSha };
+  if (stale || isRelease) {
+    return { ...failClosed(core, isRelease ? chained : mismatch), candidateParent: baseParentSha };
   }
 
   const reason = sanitizeReason(
@@ -587,8 +592,9 @@ async function verifyReleaseBase({
       return failClosed(core, 'release head must directly follow its base and match the merge tree for revalidation');
     }
     // ENFORCEMENT (I6): Walk first parents to the nearest proven commit. Only a squash whose
-    // own PR passed cleanly on an older base has a candidateParent; any other doubt, or the
-    // bound, ends the walk. An ancestor's success never becomes proof for the release base.
+    // own PR passed cleanly on an older base, or a cleanly landed release PR, has a
+    // candidateParent; any other doubt, or the bound, ends the walk. An ancestor's success
+    // never becomes proof for the release base.
     let { reason, candidateParent } = result;
     for (let behind = 1; behind <= MAX_RECHECK_COMMITS; behind += 1) {
       const ancestor = await verifyCommit({

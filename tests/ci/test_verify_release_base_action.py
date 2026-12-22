@@ -650,6 +650,123 @@ def test_recheck_never_walks_past_a_commit_with_doubtful_evidence(tmp_path: Path
     assert _recheck_chain(tmp_path, release, state)["recheck-base"] == ""
 
 
+def _make_release_squash(state: dict, commits: list[str], index: int, *, waived: bool = True, stale: bool = False) -> None:
+    """Turn chain commit ``index`` into a merged release PR; a waived run skipped its planner and test lanes."""
+    pull = state["pullsByNumber"][str(500 + index)]
+    pull["head"]["ref"] = RELEASE_BRANCH
+    if not stale:
+        pull["base"]["sha"] = commits[index]
+    state["runsByHead"][f"{index + 1:040x}"][1]["head_branch"] = RELEASE_BRANCH
+    if waived:
+        plan = state["jobsByRun"][str(8000 + 10 * index)][0]
+        plan.update(conclusion="skipped", steps=[])
+
+
+@pytest.mark.parametrize("run", ["waived", "full", "stale"])
+@pytest.mark.parametrize("position", [1, 2, 3])
+def test_recheck_continues_past_a_merged_release_pr(tmp_path: Path, position: int, run: str) -> None:
+    """INVARIANT: a cleanly landed release PR is stepped over, and its own changes stay in the rechecked range."""
+    release, commits, state = _build_stale_chain(tmp_path, 3)
+    _make_release_squash(state, commits, position, waived=run != "full", stale=run == "stale")
+    result = _recheck_chain(tmp_path, release, state)
+    assert result["recheck-base"] == commits[1]
+    assert "run 8000" in result["reason"]
+    assert f"#{500 + position}" in result["reason"]
+    # Without the opt-in a release PR still ends the lookup.
+    assert _run_action(tmp_path, context=_base_context(release), api_state=state)["recheck-base"] == ""
+
+
+@pytest.mark.parametrize("waived", [True, False])
+def test_a_merged_release_pr_is_never_the_recheck_base(tmp_path: Path, waived: bool) -> None:
+    """INVARIANT: a release PR's own run proves nothing, even when it ran every lane on the exact parent."""
+    release, commits, state = _build_stale_chain(tmp_path, 1)
+    _make_release_squash(state, commits, 0, waived=waived)
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == ""
+
+
+@pytest.mark.parametrize(("stale_count", "recovered"), [(5, True), (6, False)])
+def test_a_merged_release_pr_counts_against_the_recheck_bound(tmp_path: Path, stale_count: int, recovered: bool) -> None:
+    release, commits, state = _build_stale_chain(tmp_path, stale_count)
+    _make_release_squash(state, commits, 3)
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == (commits[1] if recovered else "")
+
+
+@pytest.mark.parametrize("planner_ran", [True, False])
+def test_a_default_branch_run_on_a_release_commit_needs_its_planner(tmp_path: Path, planner_ran: bool) -> None:
+    """INVARIANT: only a direct run that planned validation makes a release commit a recheck base."""
+    release, commits, state = _build_stale_chain(tmp_path, 3)
+    _make_release_squash(state, commits, 2)
+    source = state["runsByHead"][f"{3:040x}"][1]
+    state["runsByHead"][commits[3]] = [{**source, "id": 9900, "head_sha": commits[3], "head_branch": "main", "event": "schedule"}]
+    jobs = _passing_jobs()
+    if not planner_ran:
+        jobs[0]["conclusion"] = "skipped"
+    state["jobsByRun"]["9900"] = jobs
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == (commits[3] if planner_ran else commits[1])
+
+
+@pytest.mark.parametrize(
+    "doubt",
+    [
+        "failed", "rerun", "cancelled", "unowned", "forked", "fork_run", "other_pr_run", "no_pull_request", "ambiguous",
+        "tree", "main_failure", "expired", "gate_failed", "gate_missing", "gate_skipped", "plan_failed", "plan_cancelled",
+        "plan_missing", "plan_duplicated", "other_workflow_plan", "ordinary_pr_waived",
+    ],
+)  # fmt: skip
+def test_recheck_stops_at_a_release_pr_with_doubtful_evidence(tmp_path: Path, doubt: str) -> None:
+    """INVARIANT: only the release waiver itself is excused; every other doubt keeps the full suite."""
+    release, commits, state = _build_stale_chain(tmp_path, 3)
+    index, sha, head, run_id = 2, commits[3], f"{3:040x}", "8020"
+    _make_release_squash(state, commits, index, waived=doubt != "unowned")
+    run = state["runsByHead"][head][1]
+    pull = state["pullsByNumber"]["502"]
+    jobs = state["jobsByRun"][run_id]
+    plan, gate = jobs
+    if doubt == "failed":
+        run["conclusion"] = "failure"
+    elif doubt == "rerun":
+        run["run_attempt"] = 2
+    elif doubt == "cancelled":
+        run["conclusion"] = "cancelled"
+    elif doubt == "unowned":
+        plan["steps"] = []
+    elif doubt == "forked":
+        pull["head"]["repo"] = {"id": 99, "full_name": "fork/project"}
+    elif doubt == "fork_run":
+        run["head_repository"] = {"full_name": "fork/project"}
+    elif doubt == "other_pr_run":
+        run["pull_requests"] = [{"number": 999}]
+    elif doubt == "no_pull_request":
+        state["pullsByCommit"][sha] = []
+    elif doubt == "ambiguous":
+        state["pullsByCommit"][sha].append({"id": 599, "number": 599})
+        state["pullsByNumber"]["599"] = {**pull, "number": 599}
+    elif doubt == "tree":
+        state["gitCommits"][head]["tree"]["sha"] = "d" * 40
+    elif doubt == "main_failure":
+        state["runsByHead"][sha] = [{**run, "id": 9900, "head_sha": sha, "head_branch": "main", "event": "push", "conclusion": "failure"}]
+    elif doubt == "expired":
+        gate["completed_at"] = "2026-12-01T00:00:00Z"
+    elif doubt.startswith("gate_"):
+        if doubt == "gate_missing":
+            jobs.remove(gate)
+        else:
+            gate["conclusion"] = {"gate_failed": "failure", "gate_skipped": "skipped"}[doubt]
+    elif doubt == "plan_failed":
+        plan["conclusion"] = "failure"
+    elif doubt == "plan_cancelled":
+        plan["conclusion"] = "cancelled"
+    elif doubt == "plan_missing":
+        jobs.remove(plan)
+    elif doubt == "plan_duplicated":
+        jobs.append({**plan, "id": 1003})
+    elif doubt == "other_workflow_plan":
+        plan["name"] = f"Other / {PLAN_JOB}"
+    else:
+        pull["head"]["ref"] = run["head_branch"] = SOURCE_BRANCH
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == ""
+
+
 @pytest.mark.parametrize(("depth", "recovered"), [("5", False), ("6", True)])
 def test_recheck_needs_history_through_the_ancestors_parent(tmp_path: Path, depth: str, recovered: bool) -> None:
     """INVARIANT: checkout depth (commits behind + 3) bounds the walk; missing history fails closed."""
