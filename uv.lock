@@ -96,10 +96,10 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pytest", marker = "extra == 'pytest'", specifier = ">=8" },
-    { name = "pytest-selective", marker = "extra == 'pytest'", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
-    { name = "pytest-selective", marker = "extra == 'selection'", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
+    { name = "pytest-selective", marker = "extra == 'pytest'", specifier = ">=1.13.0,<2" },
+    { name = "pytest-selective", marker = "extra == 'selection'", specifier = ">=1.13.0,<2" },
     { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "selective-deps", git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=19e8685" },
+    { name = "selective-deps", specifier = ">=1.9.0,<2" },
 ]
 provides-extras = ["selection", "pytest", "postgres"]
 
@@ -113,7 +113,7 @@ dev = [
     { name = "import-linter", specifier = ">=2.5,<3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pytest", specifier = ">=8" },
-    { name = "pytest-selective", git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685" },
+    { name = "pytest-selective", specifier = ">=1.13.0,<2" },
     { name = "pytest-xdist", specifier = ">=3.6" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.14" },
@@ -654,13 +654,17 @@ wheels = [
 
 [[package]]
 name = "pytest-selective"
-version = "1.12.0"
-source = { git = "https://github.com/gigaverse-app/pytest-selective?rev=19e8685#19e8685d40abecbe7aaec4b0385ae8abdbbcfbdc" }
+version = "1.13.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pytest" },
     { name = "pyyaml" },
     { name = "selective-deps" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1b/a9/77b4d49c911120881d21075a32ca31284116e51e9f1dc67b73efdddd0a7a/pytest_selective-1.13.0.tar.gz", hash = "sha256:4a9cf7e19f58fa02d77fef56c720e3d0abb6c886635e42931bada93501389aa1", size = 729490, upload-time = "2026-12-22T14:59:43.82Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5d/97/bb3a0a9f0868663a3ec51548179992b2deff5c009f46286d75392470aed9/pytest_selective-1.13.0-py3-none-any.whl", hash = "sha256:87566591bbc72cc2e7882460fb15cd9c8df701b611da98c9e0fcaaf6984fa758", size = 128467, upload-time = "2026-12-22T14:59:41.589Z" },
 ]
 
 [[package]]
@@ -771,11 +775,15 @@ wheels = [
 
 [[package]]
 name = "selective-deps"
-version = "1.12.0"
-source = { git = "https://github.com/gigaverse-app/pytest-selective?subdirectory=declarations&rev=19e8685#19e8685d40abecbe7aaec4b0385ae8abdbbcfbdc" }
+version = "1.13.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1c/4c/7937c1d77d513cebcddee5c61802ae0e6a878588ef10d13f4231fda3ab15/selective_deps-1.13.0.tar.gz", hash = "sha256:fcc1b5cce7e9cdaed945f0597c680f227cd60ddc6161d3cef0d4d6cc31c40652", size = 9831, upload-time = "2026-12-22T14:59:46.016Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/05/d8/722a31ff9bd7f7cfa6a0ba582276c2bc586d2df820c77c99cbe6b0f08a42/selective_deps-1.13.0-py3-none-any.whl", hash = "sha256:63a198f807d2a4064ac026ad044a72909eb18974fc6e16d5d699549ebe43558e", size = 11435, upload-time = "2026-12-22T14:59:42.784Z" },
 ]
 
 [[package]]
