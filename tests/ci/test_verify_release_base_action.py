@@ -676,6 +676,23 @@ def test_recheck_continues_past_a_merged_release_pr(tmp_path: Path, position: in
     assert _run_action(tmp_path, context=_base_context(release), api_state=state)["recheck-base"] == ""
 
 
+@pytest.mark.parametrize(
+    ("ref", "sha", "recovered"),
+    [(RELEASE_BRANCH, "e" * 40, True), (RELEASE_BRANCH, f"{3:040x}", False), (SOURCE_BRANCH, "e" * 40, False)],
+)
+def test_recheck_accepts_a_release_run_listed_under_the_next_release_pr(tmp_path: Path, ref: str, sha: str, recovered: bool) -> None:
+    """
+    INVARIANT: reusing the release branch does not hide the merged release PR's own run.
+
+    GitHub lists the PR that is open on a run's branch now, not the one it ran for. Release Please reuses
+    one branch, so during every refresh the previous release's run names the current release PR.
+    """
+    release, commits, state = _build_stale_chain(tmp_path, 3)
+    _make_release_squash(state, commits, 2)
+    state["runsByHead"][f"{3:040x}"][1]["pull_requests"] = [{"number": 999, "head": {"ref": ref, "sha": sha}}]
+    assert _recheck_chain(tmp_path, release, state)["recheck-base"] == (commits[1] if recovered else "")
+
+
 @pytest.mark.parametrize("waived", [True, False])
 def test_a_merged_release_pr_is_never_the_recheck_base(tmp_path: Path, waived: bool) -> None:
     """INVARIANT: a release PR's own run proves nothing, even when it ran every lane on the exact parent."""

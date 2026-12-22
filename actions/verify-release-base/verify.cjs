@@ -470,10 +470,14 @@ async function verifyMergedSourcePr({
       `source PR #${sourcePr.number} latest run ${latestSource.id} is attempt ${latestSource.run_attempt} (first attempt required)`,
     );
   }
+  // GitHub lists the PR open on the run's branch now, not the one it ran for. Release Please reuses
+  // its branch, so a merged release PR's run names the next release PR, which has another head.
+  const branchReused = (item) =>
+    isRelease && item?.head?.ref === sourceHeadRef && SHA_RE.test(item.head.sha || '') && item.head.sha !== sourceHeadSha;
   if (
     Array.isArray(latestSource.pull_requests) &&
     latestSource.pull_requests.length > 0 &&
-    !latestSource.pull_requests.some((item) => item?.number === sourcePr.number)
+    !latestSource.pull_requests.some((item) => item?.number === sourcePr.number || branchReused(item))
   ) {
     return failClosed(core, `source run ${latestSource.id} is associated with a different PR than #${sourcePr.number}`);
   }
