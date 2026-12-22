@@ -26,6 +26,8 @@ It is for ordinary independent pytest files in `tests/` in a uv project.
 
 If there are fewer files than requested shards, the plan uses only nonempty
 groups. New or unmeasured files get fallback costs and remain in the inventory.
+One slow file can be [divided between shards](../../docs/learned-test-timings.md#divide-one-slow-file):
+add `--split-config` to the plan command. The runner and the gate here already support it.
 Every pool downloads the plan from the attempt that produced it. Rerunning one
 pool replaces only that pool’s results for that plan. A new plan gets its own
 pool artifacts, so its gate cannot accidentally collect shards from an older layout. Timing cache misses merely

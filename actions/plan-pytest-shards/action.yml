@@ -16,6 +16,12 @@ inputs:
   output-dir:
     description: Output directory relative to working-directory.
     default: test-shards
+  split-config:
+    description: >-
+      Optional pytest-selective or lane config, relative to working-directory. Slow files named by its
+      split_files may be divided between shards; pass each shard's group-N.args to pytest. Paths in it
+      must match the planned paths.
+    default: ''
 runs:
   using: composite
   steps:
@@ -41,9 +47,11 @@ runs:
         SHARDS: ${{ inputs.shards }}
         DURATIONS: ${{ inputs.durations }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
+        SPLIT_CONFIG: ${{ inputs.split-config }}
       run: |
         # Timing history changes weights only; discovery always includes new files.
         if [ ! -f "$DURATIONS" ]; then printf '{}\n' > "$DURATIONS"; fi
         bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
           ci_esta.testing.cli plan --exact-files \
-          --durations "$DURATIONS" --test-root "$TEST_ROOT" --shards "$SHARDS" --output-dir "$OUTPUT_DIR"
+          --durations "$DURATIONS" --test-root "$TEST_ROOT" --shards "$SHARDS" --output-dir "$OUTPUT_DIR" \
+          ${SPLIT_CONFIG:+--split-config "$SPLIT_CONFIG"}

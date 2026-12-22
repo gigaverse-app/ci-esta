@@ -55,6 +55,8 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--max-unit-files", type=int, default=10)
     plan.add_argument("--unknown-test-file-duration", type=float, default=1.0)
     plan.add_argument("--exact-files", action="store_true")
+    plan.add_argument("--split-config", type=Path,
+                      help="Divide the slow files named by split_files in this pytest-selective or lane config")
     plan.add_argument("--test-file-pattern", action="append", default=[])
 
     local = commands.add_parser("run-local", help="Run independent shard commands concurrently on one runner")
@@ -62,7 +64,8 @@ def _parser() -> argparse.ArgumentParser:
     local.add_argument("--first-shard", type=int, default=1)
     local.add_argument("--last-shard", type=int)
     local.add_argument("--log-dir", type=Path, required=True)
-    local.add_argument("--cpu-plan", type=Path, help="Override the CPU plan path (default: splits/ci-esta-cpu.json)")
+    local.add_argument("--cpu-plan", type=Path, help="Override the CPU plan path (default: PLAN_DIR/ci-esta-cpu.json)")
+    local.add_argument("--plan-dir", type=Path, default=Path("splits"), help="The planner's output directory")
     local.add_argument("--no-adaptive-cpus", action="store_true", help="Assign just one CPU per local shard")
     local.add_argument("--cpu-budget", type=int, help="Local CPU limit for assigning a second CPU to long shards")
     local.add_argument("--success-tail-lines", type=int, default=20)
@@ -161,6 +164,8 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
             f"learned_files={len(learned.durations)} unmapped_cases={learned.unmapped_cases} "
             f"skipped_cases={learned.skipped_cases}"
         )
+        for file in learned.incomplete_files:
+            print(f"Not learned, because these reports cover only part of it: {file}")
         return 0
     if args.command == "pools":
         try:
@@ -198,6 +203,16 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
             parser.error("--parallel-path requires --exact-files")
         cpu_plan = args.cpu_plan or args.output_dir / CPU_PLAN_NAME
         durations = load_durations(args.durations)
+        split_files: dict[str, int] = {}
+        if args.split_config:
+            from pytest_selective.ci import LaneConfig
+
+            if not args.exact_files:
+                parser.error("--split-config requires --exact-files")
+            try:
+                split_files = LaneConfig.file_config_at(args.split_config).split_files
+            except (OSError, ValueError) as exc:
+                parser.error(f"--split-config: {exc}")
         shards = plan_shards(
             durations,
             args.test_root or [Path("tests")],
@@ -208,6 +223,7 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
             unknown_test_file_duration=args.unknown_test_file_duration,
             exact_files=args.exact_files,
             test_file_patterns=tuple(args.test_file_pattern) or DEFAULT_TEST_FILE_PATTERNS,
+            split_files=split_files,
         )
         if args.cpu_plan and cpu_plan.resolve() in {
             (args.output_dir / f"group-{index}.txt").resolve() for index in range(1, len(shards) + 1)
@@ -221,13 +237,16 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
             # Exclude synthetic durations for unseen files. Selection stays with plan_shards.
             measured = discover_file_units(durations)
             eligible = {path.as_posix() for path in args.parallel_path}
-            weights = [
-                sum(measured[path].duration for path in shard.paths if path in eligible and path in measured)
-                for shard in shards
-            ]
+            weights = []
+            for shard in shards:
+                share = {part.path: part.count for part in shard.parts}
+                weights.append(sum(measured[path].duration / share.get(path, 1)
+                                   for path in shard.paths if path in eligible and path in measured))
         cpu_plan.write_text(json.dumps(weights) + "\n", encoding="utf-8")
         for index, shard in enumerate(shards, start=1):
             print(f"shard={index} duration={shard.duration:.1f}s tests={shard.count} paths={len(shard.paths)}")
+        for path, count in sorted({(part.path, part.count) for shard in shards for part in shard.parts}):
+            print(f"split={path} parts={count}")
         total = sum(shard.duration for shard in shards)
         slowest = max((shard.duration for shard in shards), default=0.0)
         print(f"total={total:.1f}s slowest={slowest:.1f}s")
@@ -249,6 +268,7 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
                 adaptive_cpus=not args.no_adaptive_cpus,
                 cpu_budget=args.cpu_budget,
                 cpu_plan=args.cpu_plan,
+                plan_dir=args.plan_dir,
                 log_dir=args.log_dir,
                 success_tail_lines=args.success_tail_lines,
                 failure_tail_lines=args.failure_tail_lines,

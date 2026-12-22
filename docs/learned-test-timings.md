@@ -233,9 +233,11 @@ from pathlib import Path
 
 index = int(os.environ["GV_PYTEST_SHARD_INDEX"])
 paths = Path(f"splits/group-{index}.txt").read_text().splitlines()
+arguments = Path(f"splits/group-{index}.args")  # Only when this shard runs part of a divided file.
+parts = arguments.read_text().splitlines() if arguments.exists() else []
 if paths:
     raise SystemExit(subprocess.run([
-        sys.executable, "-m", "pytest", "-q", *paths,
+        sys.executable, "-m", "pytest", "-q", *paths, *parts,
         f"--junitxml=junit-{index}.xml",
     ]).returncode)
 ```
@@ -253,6 +255,48 @@ shard inventory for completion checks. Production services require per-shard
 database, queue, port and temporary-directory isolation. See
 [runner pools and diagnostics](runners-and-diagnostics.md). Preserve domain
 conformance and coverage gates when changing scheduling.
+
+### Divide one slow file
+
+A file with one slow parametrized test sets the slowest shard's time, however many shards
+there are. Name it under `split_files` in your pytest-selective or lane config, with the most
+parts it may have, and pass that config to the planner:
+
+```json
+{ "test_roots": ["tests"], "split_files": { "tests/contracts/test_checkout.py": 4 } }
+```
+
+```bash
+ci-esta-pytest plan --durations .test_durations --test-root tests --shards 4 \
+  --exact-files --split-config .github/test-impact.json --output-dir splits
+```
+
+`actions/plan-pytest-shards` takes the same file as `split-config`. The planner divides a
+file only when that lowers the predicted slowest shard. Read the
+[requirements for a divided file](https://github.com/gigaverse-app/pytest-selective/blob/main/docs/configuration.md#split-a-slow-test-file-between-shards)
+first: its cases must not depend on their order, and its module fixtures run once per part.
+
+A shard that runs a part gets a `group-N.args` file beside `group-N.txt`. Your shard command
+must pass those lines to pytest, as the runner above does. These checks cover the rest:
+
+| What could go wrong | What happens |
+| --- | --- |
+| The shard command ignores `group-N.args` | `run-local` hands the plan's arguments to the completion plugin, which stops the shard before it runs. Pass `--plan-dir` when the plan is not in `splits/`. |
+| A part ran nowhere, or twice | `verify-pytest-completion` over the whole plan fails |
+| Shards collected different cases, so one may have run nowhere | The same check fails |
+| Only some parts' reports reach `learn` | The file is left out and keeps its earlier cost |
+
+A shard started without `run-local` gets no early check. If its command ignores
+`group-N.args`, every shard with a part runs the whole file: nothing is skipped, but the time
+is wasted and learned once per shard.
+
+One runner pool cannot see the parts another pool ran. It checks its own range and prints a
+notice, so with divided files the gate must run `verify-pytest-completion` over **all** shards'
+receipts, as the [sharding workflow](../examples/pytest-shards/workflow.yml) does. A receipt
+for a divided file has extra lines after its exit status; an older verifier rejects it.
+Upgrade the `ci-esta` package in the test environment, pytest-selective and the action tag
+together before adding `split_files`. A collector that takes measurements from each shard
+separately (`fresh-reports`) needs whole files, so it refuses a report with only part of one.
 
 ## Decide whether sharding is actually useful
 

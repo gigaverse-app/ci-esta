@@ -26,6 +26,8 @@ from ci_esta.timing import format_duration as format_duration
 DEFAULT_CANARY_MAX_FILES = 5
 EXECUTION_PROPERTY = "ci-esta.execution"
 DESELECTED_FILE_PROPERTY = "ci-esta.deselected-file"
+#: Written by pytest-selective when a session ran only part of a file, as FILE=INDEX/COUNT.
+FILE_PART_PROPERTY = "pytest-selective.part"
 
 
 def junit_report_identity(path: Path) -> MeasurementIdentity | None:
@@ -135,6 +137,17 @@ def _suite_deselections(suite: Element) -> set[str]:
     }
 
 
+def _suite_parts(suite: Element) -> dict[str, tuple[int, int]]:
+    """The part of each divided file this suite covers, as (index, count)."""
+    parts = {}
+    for prop in suite.findall("./properties/property"):
+        if prop.get("name") == FILE_PART_PROPERTY:
+            path, _, fraction = prop.get("value", "").rpartition("=")
+            index, _, count = fraction.partition("/")
+            parts[_safe_relative_test_path(path) or path] = (int(index), int(count))
+    return parts
+
+
 def reported_deselections(paths: list[Path]) -> set[str]:
     """Read explicit lane hints only from successful shard reports, including without a checkout."""
     files: set[str] = set()
@@ -224,6 +237,8 @@ class LearnedTimings(BaseModel):
     durations: dict[str, float]
     unmapped_cases: int
     skipped_cases: int
+    #: Files these reports cover only in part. They are absent from `durations`.
+    incomplete_files: list[str] = []
 
 
 def learn_junit_timings(paths: list[Path], working_directory: Path = Path(".")) -> LearnedTimings:
@@ -232,15 +247,21 @@ def learn_junit_timings(paths: list[Path], working_directory: Path = Path(".")) 
     Unknown files remain absent so the planner applies its unknown-file fallback.
     A partial suite may teach costs for observed files, but cannot prove coverage
     or authorize skipping a test. Keep separate manifests for different lanes.
+    A file run in parts is learned only when every part is reported exactly once.
     """
     if not paths or len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("provide at least one report, without duplicate paths")
     durations: Counter[str] = Counter()
     unmapped = skipped = 0
+    parts: dict[str, list[tuple[int, int]]] = {}
+    whole: set[str] = set()
     for path in paths:
         root = _parse_junit(path)
         if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
             raise ValueError(f"missing or invalid JUnit report: {path}")
+        reported = {file: part for suite in root.iter("testsuite") for file, part in _suite_parts(suite).items()}
+        for file, part in reported.items():
+            parts.setdefault(file, []).append(part)
         for element in root.iter():
             if _local_name(element.tag) in {"testsuite", "testsuites"}:
                 if _local_name(element.tag) == "testsuite":
@@ -272,9 +293,20 @@ def learn_junit_timings(paths: list[Path], working_directory: Path = Path(".")) 
                 unmapped += 1
                 continue
             durations[file_path] += duration
+            if file_path not in reported:
+                whole.add(file_path)
+    incomplete = sorted(
+        file for file, found in parts.items()
+        if file in whole or sorted(found) != [(index, len(found)) for index in range(1, len(found) + 1)]
+    )
+    for file in incomplete:
+        durations.pop(file, None)
     if not durations:
+        if incomplete:
+            raise ValueError(f"these reports cover only part of {', '.join(incomplete)}; learn from every shard together")
         raise ValueError("no current test files with usable durations")
-    return LearnedTimings(durations=dict(sorted(durations.items())), unmapped_cases=unmapped, skipped_cases=skipped)
+    return LearnedTimings(durations=dict(sorted(durations.items())), unmapped_cases=unmapped, skipped_cases=skipped,
+                          incomplete_files=incomplete)
 
 
 def write_learned_timings(timings: LearnedTimings, output: Path) -> None:
