@@ -23,9 +23,9 @@ def test_plain_reports_keep_timeline_inside_closed_diagnostics():
                           gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="checks")],
                           observed_at=OBSERVED_AT, job_dependencies={"checks": []})
     sticky = render_markdown(report)
-    timeline = sticky.index("```mermaid")
+    timeline = sticky.index("| Job | Timeline (")
     assert sticky.rfind("<details>", 0, timeline) > sticky.rfind("</details>", 0, timeline)
-    assert "Timeline and critical path" in sticky[:timeline]
+    assert "<summary>Checks: " in sticky[:timeline]
 
 
 def test_comparison_collects_exact_attempts_and_rejects_non_comparable_successes():

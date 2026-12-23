@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
-from decimal import Decimal
 from statistics import median
 from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
 from ci_esta.ci_observability import markdown
+from ci_esta.ci_observability._bars import format_nb_seconds, percent_bar
 from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.job_names import job_family
-from ci_esta.ci_observability.runner_sizing import format_up_to_pct, meets_opportunity_threshold
-from ci_esta.ci_observability.workload import shard_pool_jobs
+from ci_esta.ci_observability.models import CollectionStatus
+from ci_esta.ci_observability.pricing import PRICING_URL
+from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.measurements import (
     CacheMeasurement,
     CacheOperationMeasurement,
@@ -27,7 +27,7 @@ from ci_esta.measurements import (
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.github import GitHubActionsClient
-    from ci_esta.ci_observability.models import CiObservabilityReportV1, GitHubJobV1, GitHubRunV1, ObservedJobV1
+    from ci_esta.ci_observability.models import CiObservabilityReportV1, GitHubJobV1, GitHubRunV1
 
 MEASUREMENT = TypeAdapter(ExecutionMeasurement)
 
@@ -255,12 +255,6 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
         body += ["", "A fallback hit restores an older compatible key. Cache restores do not establish test reuse. "
                  "Restore/save durations are overhead already included in job time; missing or skipped timings stay unavailable. "
                  "GitHub step timings have one-second resolution.", ""]
-    has_pytest = (pytest_timings(report.extensions) is not None or report.test_selection is not None
-                  or any(signal.key == "pytest_parallelism" for signal in report.repository_signals))
-    if has_pytest and not any(isinstance(item, ShardPoolMeasurement) for item in report.measurements):
-        body += ["Shard process intervals were not recorded. For pytest slot occupancy, run tests through "
-                 "`ci-esta-pytest run-local` and upload its intervals with `publish-shard-measurements`. "
-                 "Ordinary pytest/xdist and JUnit timings alone do not measure slot occupancy.", ""]
     body += ["Cache time saved is unavailable without a comparable cold run."]
     images = [item for item in report.measurements if isinstance(item, ImageReuseMeasurement)]
     if images:
@@ -296,196 +290,272 @@ def _pool_finish_spread(pool: ShardPoolMeasurement) -> float | None:
     return max(ends) - min(ends)
 
 
-@dataclass(frozen=True)
-class _ShardBalanceSummary:
-    title: str
-    subtitle: str
-    opportunities: list[tuple[str, Decimal]]
-    globally_complete: bool
+#: Maximum per-shard rows before collapsing into a 5-bucket duration histogram.
+PER_SHARD_BAR_LIMIT = 8
+#: Number of equal-width duration buckets in the shard histogram.
+SHARD_HISTOGRAM_BUCKETS = 5
+#: Imbalance thresholds matching bottlenecks.py for shard-only ceiling attribution.
+_SHARD_IMBALANCE_MAX_OCCUPANCY = 0.70
+_SHARD_IMBALANCE_MIN_TAIL_RATIO = 1.5
+_SHARD_IMBALANCE_MIN_WALL_SECONDS = 10.0
 
 
-def _pool_rebalance_net_gain(
-    pool: ShardPoolMeasurement,
-    matched_job: ObservedJobV1 | None,
-) -> Decimal | None:
-    """Upper-bound wall-time reduction (%) for the matched job after non-shard job overhead."""
-    if len(pool.shards) < 2 or matched_job is None or matched_job.wall_seconds is None:
-        return None
-    if matched_job.wall_seconds < pool.wall_seconds:
-        return None
-    starts = [Decimal(str(shard.start_seconds)) for shard in pool.shards]
-    ends = [Decimal(str(shard.end_seconds)) for shard in pool.shards]
-    wall = max(ends) - min(starts)
-    if wall <= 0:
-        return None
-    active = sum((end - start for start, end in zip(starts, ends, strict=True)), start=Decimal(0))
-    ideal = active / Decimal(len(pool.shards))
-    saving = max(Decimal(0), wall - ideal)
-    return saving / Decimal(str(matched_job.wall_seconds)) * Decimal(100)
+def _pool_shard_ceiling_seconds(pool: ShardPoolMeasurement) -> float | None:
+    """Theoretical shard-wall headroom (seconds) for complete, passing, concurrent imbalanced pools.
 
-
-def _shard_balance_summary(
-    pools: list[ShardPoolMeasurement],
-    report: CiObservabilityReportV1,
-) -> _ShardBalanceSummary:
-    indices = [shard.index for pool in pools for shard in pool.shards]
-    configured = {pool.configured_shards for pool in pools}
-    # Individual intervals have already been validated as unique within each pool
-    # and inside 1..configured_shards. Never allocate a range from an artifact.
-    globally_complete = len(configured) == 1 and len(set(indices)) == len(indices) == pools[0].configured_shards
-    each_pool_complete = all(len(pool.shards) == pool.configured_shards for pool in pools)
-    complete = globally_complete or each_pool_complete
-    failed_count = sum(1 for pool in pools for shard in pool.shards if shard.exit_code != 0)
-    cpus = {pool.cpu_count for pool in pools}
-    cpu_text = ""
-    if len(cpus) == 1 and None not in cpus:
-        cpu_count = next(iter(cpus))
-        cpu_text = f" on {cpu_count} {'CPU' if cpu_count == 1 else 'CPUs'}"
-
-    opportunities: list[tuple[str, Decimal]] = []
-    if failed_count == 0 and complete:
-        for pool in pools:
-            candidates = shard_pool_jobs(pool, report)
-            matched = candidates[0] if len(candidates) == 1 else None
-            if matched is None or matched.conclusion != "success" or staggered(pool):
-                continue
-            gain_pct = _pool_rebalance_net_gain(pool, matched)
-            if gain_pct is not None and meets_opportunity_threshold(gain_pct):
-                opportunities.append((pool.pool, gain_pct))
-
-    total_shards = len(indices)
-    if failed_count > 0:
-        title = f"Shard balance · 🔴 {failed_count} {'shard' if failed_count == 1 else 'shards'} failed"
-        if len(pools) == 1:
-            subtitle = (
-                f"{total_shards} {'shard' if total_shards == 1 else 'shards'}{cpu_text} · "
-                f"{format_seconds(pools[0].wall_seconds)} elapsed · {failed_count} failed"
-            )
-        else:
-            subtitle = f"{total_shards} shards across {len(pools)} pools{cpu_text} · {failed_count} failed"
-        return _ShardBalanceSummary(title, subtitle, [], globally_complete)
-
-    if not complete:
-        title = "Shard balance · ⚪ Partial shard data"
-        if len(pools) == 1:
-            subtitle = (
-                f"{total_shards} of {pools[0].configured_shards} shards recorded{cpu_text} · "
-                f"{format_seconds(pools[0].wall_seconds)} elapsed"
-            )
-        else:
-            subtitle = f"{total_shards} shards across {len(pools)} pools{cpu_text} · incomplete coverage"
-        return _ShardBalanceSummary(title, subtitle, [], globally_complete)
-
-    if opportunities:
-        _, best_gain = max(opportunities, key=lambda item: item[1])
-        title = f"Shard balance · 🟡 Uneven finish · {format_up_to_pct(best_gain)} faster"
-    elif any(staggered(pool) for pool in pools):
-        title = "Shard balance · ⚪ Staggered starts"
-    elif all(len(pool.shards) == 1 for pool in pools):
-        title = "Shard balance · ⚪ Single shard" if total_shards == 1 else "Shard balance · ⚪ One shard per pool"
-    elif all(
-        pool.wall_seconds > 0 and (_pool_finish_spread(pool) or 0) <= pool.wall_seconds * 0.10
-        for pool in pools
+    Returns None for failed, incomplete, staggered, single-shard, or balanced pools.
+    """
+    if (
+        len(pool.shards) < 2
+        or len(pool.shards) != pool.configured_shards
+        or pool.wall_seconds < _SHARD_IMBALANCE_MIN_WALL_SECONDS
+        or any(shard.exit_code != 0 for shard in pool.shards)
+        or staggered(pool)
+        or pool.capacity_seconds <= 0
     ):
-        title = "Shard balance · 🟢 Even finish"
-    else:
-        title = "Shard balance · ⚪ Finish times"
-
-    if len(pools) == 1:
-        pool = pools[0]
-        parts = [
-            f"{total_shards} {'shard' if total_shards == 1 else 'shards'}{cpu_text}",
-            f"{format_seconds(pool.wall_seconds)} elapsed",
-        ]
-        spread = _pool_finish_spread(pool)
-        if spread is not None:
-            parts.append(f"{_format_spread(spread)} between first and last finish")
-        subtitle = " · ".join(parts)
-    else:
-        max_wall = max(pool.wall_seconds for pool in pools)
-        spreads = [value for pool in pools if (value := _pool_finish_spread(pool)) is not None]
-        parts = [f"{total_shards} shards across {len(pools)} pools{cpu_text}", f"longest pool {format_seconds(max_wall)}"]
-        if spreads:
-            parts.append(f"up to {_format_spread(max(spreads))} between first and last finish")
-        subtitle = " · ".join(parts)
-    return _ShardBalanceSummary(title, subtitle, opportunities, globally_complete)
+        return None
+    durations = [shard.seconds for shard in pool.shards]
+    mid = median(durations)
+    tail_ratio = max(durations) / mid if mid > 0 else 0.0
+    occupancy = pool.active_seconds / pool.capacity_seconds
+    if not (occupancy <= _SHARD_IMBALANCE_MAX_OCCUPANCY or tail_ratio >= _SHARD_IMBALANCE_MIN_TAIL_RATIO):
+        return None
+    ideal = pool.active_seconds / len(pool.shards)
+    saving = max(0.0, pool.wall_seconds - ideal)
+    return round(saving, 1) if saving >= 5.0 else None
 
 
-def render_sharding(report: CiObservabilityReportV1) -> str:
+def _render_raw_shard_expander(pool: ShardPoolMeasurement) -> list[str]:
+    rows = [
+        f"| {markdown.code(str(shard.index))} | {shard.start_seconds:.1f}s | {shard.end_seconds:.1f}s | "
+        f"{shard.seconds:.1f}s | {shard.exit_code} |"
+        for shard in sorted(pool.shards, key=lambda item: (item.seconds, item.index), reverse=True)
+    ]
+    return [
+        f"<details><summary>All {len(pool.shards)} shards (raw timings)</summary>",
+        "",
+        "| Shard | Start | End | Duration | Exit |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+        *rows,
+        "",
+        "</details>",
+    ]
+
+
+def _render_pool_bars(pool: ShardPoolMeasurement, *, assets_base_url: str | None) -> list[str]:
+    durations = sorted(shard.seconds for shard in pool.shards)
+    mid = median(durations)
+    max_dur = durations[-1] or 1.0
+    failed_count = sum(1 for shard in pool.shards if shard.exit_code != 0)
+    show_per_shard = len(pool.shards) <= PER_SHARD_BAR_LIMIT or (failed_count > 0 and len(pool.shards) <= 16)
+    if show_per_shard:
+        rows = ["| Shard | Duration vs slowest | Time |", "| :--- | :--- | ---: |"]
+        for shard in sorted(pool.shards, key=lambda item: (item.exit_code == 0, -item.seconds, item.index)):
+            if shard.exit_code != 0:
+                kind = "fail"
+                label = f"Shard {markdown.code(str(shard.index))} · **failed (exit {shard.exit_code})**"
+                alt = f"failed exit {shard.exit_code}, {format_seconds(shard.seconds)}"
+            elif mid > 0 and shard.seconds > mid * 1.4 and len(pool.shards) >= 2:
+                kind = "warn"
+                label = f"Shard {markdown.code(str(shard.index))} · slowest"
+                alt = f"{format_seconds(shard.seconds)} ({shard.seconds / mid:.2f}x median)"
+            else:
+                kind = "run"
+                label = f"Shard {markdown.code(str(shard.index))}"
+                alt = format_seconds(shard.seconds)
+            bar = percent_bar(
+                [(kind, shard.seconds), ("track", max(0.0, max_dur - shard.seconds))],
+                assets_base_url=assets_base_url,
+                alt=alt,
+            )
+            rows.append(f"| {label} | {bar} | **{format_nb_seconds(shard.seconds)}** |")
+        return rows
+
+    lo, hi = durations[0], durations[-1]
+    span = max(hi - lo, 1.0)
+    counts = [0] * SHARD_HISTOGRAM_BUCKETS
+    failed_in_bucket = [0] * SHARD_HISTOGRAM_BUCKETS
+    ranges = [
+        (lo + span * idx / SHARD_HISTOGRAM_BUCKETS, lo + span * (idx + 1) / SHARD_HISTOGRAM_BUCKETS)
+        for idx in range(SHARD_HISTOGRAM_BUCKETS)
+    ]
+    for shard in pool.shards:
+        bucket = min(SHARD_HISTOGRAM_BUCKETS - 1, int((shard.seconds - lo) / span * SHARD_HISTOGRAM_BUCKETS))
+        counts[bucket] += 1
+        if shard.exit_code != 0:
+            failed_in_bucket[bucket] += 1
+    max_count = max(counts) or 1
+    rows = ["| Duration bucket | Distribution | Shards |", "| :--- | :--- | ---: |"]
+    for (start_s, end_s), count, failed_in in zip(ranges, counts, failed_in_bucket, strict=True):
+        kind = "fail" if failed_in else "run"
+        alt = f"{count} shards" + (f" ({failed_in} failed)" if failed_in else "")
+        bar = percent_bar(
+            [(kind, count), ("track", max(0, max_count - count))] if count else [("track", 1)],
+            assets_base_url=assets_base_url,
+            alt=alt,
+        )
+        fail_note = f" ({failed_in} failed)" if failed_in else ""
+        rows.append(f"| {markdown.code(f'{start_s:.0f}s–{end_s:.0f}s')} | {bar} | **{count}**{fail_note} |")
+    failed_shards = sorted(
+        (shard for shard in pool.shards if shard.exit_code != 0),
+        key=lambda item: (-item.seconds, item.index),
+    )
+    prefix: list[str] = []
+    if failed_shards:
+        listed = ", ".join(
+            f"shard {markdown.code(str(s.index))} (exit {s.exit_code}, {format_seconds(s.seconds)})"
+            for s in failed_shards[:5]
+        )
+        extra = f" (+{len(failed_shards) - 5} more)" if len(failed_shards) > 5 else ""
+        prefix = [f"Failed shards: {listed}{extra}.", ""]
+    return [*prefix, *rows, "", *_render_raw_shard_expander(pool)]
+
+
+def render_shard_diagnostics(
+    report: CiObservabilityReportV1,
+    *,
+    assets_base_url: str | None = None,
+) -> list[str]:
+    """Render visual shard diagnostics (bars, histogram, nested raw timings) for the Runners fold."""
     pools = [item for item in report.measurements if isinstance(item, ShardPoolMeasurement)]
     timings = pytest_timings(report.extensions)
     if timings is None and report.test_selection is not None and not isinstance(report.test_selection, dict):
         timings = report.test_selection.pytest
     signals = [signal for signal in report.repository_signals if signal.key == "pytest_parallelism"]
-    # An uninstrumented workflow has no shard/occupancy metric to display.
     if not pools and timings is None and not signals:
-        return ""
+        return []
 
-    body: list[str] = []
+    lines: list[str] = []
     if pools:
-        summary = _shard_balance_summary(pools, report)
-        title, subtitle = summary.title, summary.subtitle
-        if not summary.globally_complete:
-            body += ["Overall occupancy unavailable (incomplete or overlapping pools).", ""]
-        body += [
-            "| Pool | Shards | CPUs | Elapsed | Finish spread | Slot occupancy | Idle slot-time | Tail / median |",
-            "|:--|--:|--:|--:|--:|--:|--:|--:|",
-        ]
         for pool in pools:
-            durations = [shard.seconds for shard in pool.shards]
-            middle = median(durations)
-            balance = f"{max(durations) / middle:.2f}×" if middle else "unavailable"
-            occupancy = f"{pool.active_seconds / pool.capacity_seconds:.0%}" if pool.capacity_seconds else "unavailable"
-            idle = format_seconds(max(0.0, pool.capacity_seconds - pool.active_seconds))
+            durations = sorted(shard.seconds for shard in pool.shards)
+            mid = median(durations)
+            tail_ratio = f"{durations[-1] / mid:.2f}×" if mid > 0 else "unavailable"
+            occupancy = f"{pool.active_seconds / pool.capacity_seconds:.0%}" if pool.capacity_seconds > 0 else "unavailable"
             spread = _pool_finish_spread(pool)
             spread_text = _format_spread(spread) if spread is not None else "—"
-            body.append(
-                f"| {markdown.cell(markdown.code(pool.pool))} | {len(pool.shards)} | {pool.cpu_count or 'unknown'} | "
-                f"{format_seconds(pool.wall_seconds)} | {spread_text} | {occupancy} | {idle} | {balance} |"
-            )
-        body += [
-            "",
-            "| Pool / shard | Start offset | End offset | Duration | Exit code |",
-            "|:--|--:|--:|--:|--:|",
-        ]
-        for pool in pools:
-            for shard in pool.shards:
-                body.append(
-                    f"| {markdown.cell(markdown.code(pool.pool))} / {shard.index} | {shard.start_seconds:.2f}s | "
-                    f"{shard.end_seconds:.2f}s | {shard.seconds:.2f}s | {shard.exit_code} |"
-                )
-        for pool_name, gain_pct in summary.opportunities:
-            body += [
-                "",
-                f"Rebalancing {markdown.code(pool_name)} could save {format_up_to_pct(gain_pct)} of job time "
-                "(upper bound assuming an even split).",
-            ]
-        body += [
-            "",
-            "Slot occupancy = observed child-process time / (allocated shard slots × pool wall time); "
-            "it is not CPU utilization.",
-        ]
-        if len(pools) > 1:
-            body.append("Pool clocks are independent and are not summed into workflow duration.")
-    else:
-        title = "Shard balance · ⚪ Intervals not recorded"
-        if timings:
-            parts = [f"{timings.shard_count} {'shard' if timings.shard_count == 1 else 'shards'}"]
-            if timings.wall_seconds is not None:
-                parts.append(f"{format_seconds(timings.wall_seconds)} wall")
-            subtitle = " · ".join(parts)
-        else:
-            subtitle = "Process intervals not recorded"
-        body += ["Process intervals were not recorded. Aggregate JUnit durations cannot establish finish spread or pool occupancy."]
+            failed_count = sum(1 for shard in pool.shards if shard.exit_code != 0)
+            complete = len(pool.shards) == pool.configured_shards
+            ceiling = _pool_shard_ceiling_seconds(pool)
+            cpus_text = f" on {pool.cpu_count} {'CPU' if pool.cpu_count == 1 else 'CPUs'}" if pool.cpu_count else ""
 
-    if timings:
-        wall = format_seconds(timings.wall_seconds) if timings.wall_seconds is not None else "unknown"
-        total = format_seconds(timings.total_test_seconds) if timings.total_test_seconds is not None else "unknown"
-        body += [
-            "",
-            f"Reported pytest timings: {timings.shard_count} shards, {wall} longest-shard wall, "
-            f"{total} summed test time. JUnit durations omit work outside its timed suites.",
+            if failed_count:
+                status = f"**{failed_count} {'shard' if failed_count == 1 else 'shards'} failed**"
+            elif not complete:
+                status = f"**Partial shard data** ({len(pool.shards)} of {pool.configured_shards} recorded)"
+            elif staggered(pool):
+                status = "**Staggered starts**"
+            elif ceiling is not None:
+                status = "**Uneven finish**"
+            elif len(pool.shards) == 1:
+                status = "**Single shard**"
+            else:
+                status = "**Even finish**"
+
+            lines += [
+                f"**Shard pool {markdown.code(pool.pool)}** ({len(pool.shards)} {'shard' if len(pool.shards) == 1 else 'shards'}{cpus_text}) — {status}",
+                f"<sub>Wall **{format_seconds(pool.wall_seconds)}** · slot occupancy **{occupancy}** · "
+                f"tail/median **{tail_ratio}** · finish spread **{spread_text}** "
+                f"(fastest {durations[0]:.0f}s · median {mid:.0f}s · slowest {durations[-1]:.0f}s)</sub>",
+                "",
+                *_render_pool_bars(pool, assets_base_url=assets_base_url),
+                "",
+            ]
+            if ceiling is not None:
+                lines += [
+                    f"<sub>Theoretical shard-wall ceiling: **up to {format_seconds(ceiling)}** "
+                    f"assuming an even split at fixed work (pool wall only, not an end-to-end saving).</sub>",
+                    "",
+                ]
+            elif failed_count:
+                lines += ["<sub>Rebalance ceiling withheld on failed shard pool.</sub>", ""]
+            elif not complete or staggered(pool):
+                lines += ["<sub>Rebalance ceiling withheld (incomplete or staggered pool).</sub>", ""]
+        lines.append(
+            "<sub>Slot occupancy is observed child-process time / (allocated shard slots × pool wall time); "
+            "it is not CPU utilization.</sub>"
+        )
+    else:
+        detail = ""
+        if timings:
+            wall = format_seconds(timings.wall_seconds) if timings.wall_seconds is not None else "unavailable"
+            total = format_seconds(timings.total_test_seconds) if timings.total_test_seconds is not None else "unavailable"
+            detail = f" Reported pytest timings: {timings.shard_count} shards, {wall} longest-shard wall, {total} summed test time."
+        elif signals:
+            detail = " " + "; ".join(f"{markdown.inline(s.label)}: {markdown.inline(s.value)}" for s in signals) + "."
+        lines.append(
+            "<sub>Shard process intervals were not recorded (run tests with <code>ci-esta-pytest run-local</code> "
+            f"and upload with <code>publish-shard-measurements</code> for finish spread and slot occupancy).{detail}</sub>"
+        )
+    return lines
+
+
+def render_cost_diagnostics(
+    report: CiObservabilityReportV1,
+    *,
+    include_raw_ledger: bool = True,
+) -> list[str]:
+    """Render a compact per-SKU runner cost summary for the Runners fold.
+
+    Keeps the primary view concise with humanized billing units and delegates the
+    Level-2 raw per-job rate ledger to `report._cost_details` when requested.
+    """
+    if report.collection_status == CollectionStatus.UNAVAILABLE:
+        return ["<sub>Runner cost unavailable because run timing collection failed.</sub>"]
+
+    cost = report.runner_cost
+    headline = (
+        f"**Estimated runner cost: ${cost.estimated_cost_usd:f}**"
+        if cost.estimated_cost_usd is not None
+        else "**Estimated runner cost: withheld** (unpriced runner usage below)"
+    )
+    lines = [
+        f"{headline} · {format_seconds(cost.raw_runner_seconds)} elapsed runner time "
+        f"({cost.estimated_rounded_runner_minutes} rounded min)",
+        "",
+    ]
+
+    if cost.by_sku:
+        lines += [
+            "| Runner | Billing | Usage | Rate | Est. cost |",
+            "| :--- | :--- | ---: | ---: | ---: |",
         ]
-    elif signals:
-        body += ["", *(f"{markdown.inline(signal.label)}: {markdown.inline(signal.value)}." for signal in signals)]
-    return markdown.report_section(title, [subtitle], body)
+        for item in cost.by_sku:
+            provider, sep, _ = item.sku.partition(":")
+            if sep and provider in PLUGINS:
+                billing, usage = f"{provider} per-second", format_nb_seconds(item.raw_runner_seconds)
+            else:
+                billing, usage = "GitHub per-minute", f"{item.estimated_rounded_runner_minutes}&nbsp;min"
+            lines.append(
+                f"| {markdown.cell(markdown.code(item.runner_label))} | {markdown.cell(billing)} | "
+                f"{usage} | ${item.usd_per_minute:f}/m | **${item.estimated_cost_usd:f}** |"
+            )
+        lines += [
+            "",
+            f"<sub>List-price estimates before allowances, credits, and discounts ([GitHub pricing]({PRICING_URL})); "
+            "not an invoice.</sub>",
+        ]
+    if cost.unpriced_rounded_runner_minutes:
+        lines += [
+            "",
+            f"<sub>Exact total withheld: {cost.unpriced_rounded_runner_minutes} rounded runner min had no "
+            "matching SKU or explicit rate (<code>runner-sku-rates-json</code>).</sub>",
+        ]
+    if len(cost.billed_attempts) > 1:
+        lines += ["", f"<sub>Includes workflow attempts: {', '.join(str(att) for att in cost.billed_attempts)}.</sub>"]
+
+    overlap = report.overlapping_prior_runner_cost
+    if overlap.runs:
+        overlap_cost = f" (${overlap.estimated_cost_usd:f} est.)" if overlap.estimated_cost_usd is not None else ""
+        lines += [
+            "",
+            f"<sub>Overlapping prior PR runs (not added to this run): {len(overlap.runs)} "
+            f"{'run' if len(overlap.runs) == 1 else 'runs'}, {format_seconds(overlap.raw_runner_seconds)} raw "
+            f"({overlap.estimated_rounded_runner_minutes} rounded min){overlap_cost}.</sub>",
+        ]
+
+    if include_raw_ledger and any(job.rounded_minutes is not None for job in report.billing_jobs):
+        from ci_esta.ci_observability.report import _cost_details
+
+        lines += ["", *_cost_details(report)]
+    return lines

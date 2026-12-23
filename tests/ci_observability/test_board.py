@@ -1,13 +1,12 @@
 """The sticky's visible page: what a reader is told while CI runs, when it passes and when it fails."""
 
+import html
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from ci_esta.ci_observability.board import minutes
-from ci_esta.ci_observability.board_inputs import PREDICTION_EXTENSION
 from ci_esta.ci_observability.critical_path import analyze
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION
 from ci_esta.ci_observability.models import (
@@ -16,6 +15,7 @@ from ci_esta.ci_observability.models import (
     GitHubRunV1,
     GitHubStepV1,
 )
+from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction
 from ci_esta.ci_observability.report import COMMENT_CHARACTERS, STICKY_MARKER, build_report, render_markdown
 from ci_esta.measurements import ShardPoolMeasurement
 
@@ -134,21 +134,14 @@ def test_a_run_past_its_usual_time_says_so_without_a_duration() -> None:
 def test_no_prediction_gives_its_reason() -> None:
     sticky = page([job("Plan", 0, 20)], prediction={"sample": 3, "reason": "only 3 finished runs"})
     assert headline(sticky) == "CI is running"
-    assert "No prediction yet: only 3 finished runs." in sticky
-
-
-@pytest.mark.parametrize(("low", "high", "says"), [
-    (60, 240, "1 to 4 minutes"), (150, 210, "2½ to 3½ minutes"), (30, 60, "half a minute to 1 minute"),
-    (0, 30, "up to half a minute"), (0, 90, "up to 1½ minutes"), (180, 180, "about 3 minutes"), (60, 60, "about 1 minute")])
-def test_the_usual_time_reads_in_half_minutes(low, high, says) -> None:
-    assert minutes(low, high) == says
+    assert "No prediction yet (only 3 finished runs)." in html.unescape(sticky)
 
 
 @pytest.mark.parametrize(("low", "high", "says"), [
     (60, 180, "Slower than usual."), (60, 210, "The usual time."), (210, 240, "Faster than usual.")])
 def test_a_pass_is_compared_with_the_usual_range(low, high, says) -> None:
     sticky = page(PASSED, needs=NEEDS, prediction={"low_seconds": low, "high_seconds": high, "sample": 20})
-    assert f"<b>{says}</b> 8 in 10 of the last 20 passing PR runs took {minutes(low, high)}." in sticky
+    assert f"<b>{says}</b> 8 in 10 of the last 20 passing PR runs took {Prediction(low_seconds=low, high_seconds=high, sample=20).range_text()}." in sticky
     assert "/usual.svg" in sticky
 
 
@@ -318,8 +311,9 @@ def test_a_failure_that_withdrew_a_pass_is_not_said_to_have_had_the_same_inputs(
 def test_every_strip_fits_its_row_and_lines_up_with_the_clock() -> None:
     sticky = page([*PASSED, job("Types", 60, 70, 124)], needs=NEEDS, prediction=PREDICTED,
                   lanes=[lane("python", "Types", "receipt_mismatch")])
+    board = sticky[:sticky.index("<details>")]
     strips = [[float(width) for width in re.findall(r'width="([\d.]+)%" height', line)]
-              for row in sticky.split("<tr>")[1:] for line in row.replace('<td width="100%">', "").split("<br>")]
+              for row in board.split("<tr>")[1:] for line in row.replace('<td width="100%">', "").split("<br>")]
     drawn = [widths for widths in strips if widths]
     assert len(drawn) >= 6
     for widths in drawn:

@@ -21,6 +21,7 @@ from ci_esta.ci_observability.models import (
 )
 from ci_esta.ci_observability.report import STICKY_MARKER, sticky_marker
 from ci_esta.cli import main as cli_main
+from tests.ci_observability.run_history_fixtures import usual_run_time  # noqa: F401  (autouse)
 
 from .builders import artifact
 

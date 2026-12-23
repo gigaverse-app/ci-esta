@@ -14,7 +14,7 @@ from pydantic import BaseModel, JsonValue
 from ci_esta.ci_observability import brand, markdown, optional_selection, work_selection
 from ci_esta.ci_observability.board import Board, State, count, duration, short
 from ci_esta.ci_observability.critical_path import analyze
-from ci_esta.ci_observability.efficiency import render_avoided_work, render_sharding
+from ci_esta.ci_observability.efficiency import render_avoided_work, render_cost_diagnostics, render_shard_diagnostics
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
 from ci_esta.ci_observability.impact import render_impact
 from ci_esta.ci_observability.models import (
@@ -44,10 +44,11 @@ from ci_esta.ci_observability.models import (
     StickySnapshotV1,
     TimingStatus,
 )
-from ci_esta.ci_observability.pricing import PRICING_URL, job_charge, matching_rate
+from ci_esta.ci_observability.pricing import job_charge, matching_rate
 from ci_esta.ci_observability.providers import PLUGINS, PluginRate, read_evidence, read_job_evidence
 from ci_esta.ci_observability.providers.base import JobEvidence
-from ci_esta.ci_observability.timeline import render_timeline
+from ci_esta.ci_observability.runner_sizing import render_cpu_diagnostics
+from ci_esta.ci_observability.timeline import render_slow_steps, render_waterfall
 from ci_esta.timing import elapsed_seconds
 
 STICKY_MARKER = "<!-- ci-observability-v1 -->"
@@ -566,16 +567,11 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     idle = [job for job in board.skipped if job not in rested]
     title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(rested)} rested" if rested else "") + (
         f", {len(idle)} not run" if idle else "")
-    rows = [f"| {board.job_icon(job)} {board.link(job)} | "
-            f"{duration(job.queue_seconds) if job.queue_seconds is not None else 'unknown'} + {duration(job.wall_seconds or 0)} | "
-            f"{duration(job.end_offset_seconds) if job.end_offset_seconds is not None else 'unknown'} |" for job in jobs[:LISTED_JOBS]]
-    table = ["| Job | Wait + run | Done at |", "|:--|--:|--:|", *rows, ""] if rows else []
-    if len(jobs) > LISTED_JOBS:
-        table += [f"{count(len(jobs) - LISTED_JOBS, 'more job')} in the JSON report.", ""]
+    table = render_waterfall(report)
     gates = [f"| {markdown.literal(gate.display_name)} | {markdown.literal(gate.conclusion or gate.status)} | "
              f"{duration(at) if (at := board.gate_seconds(gate)) is not None else 'unknown'} |" for gate in report.required_gates]
     if gates:
-        table += ["| Required check | Result | Done at |", "|:--|:--|--:|", *gates, ""]
+        table += ["", "| Required check | Result | Done at |", "|:--|:--|--:|", *gates, ""]
     if idle:
         names = ", ".join(markdown.literal(short(job.name)) for job in idle[:LISTED_JOBS])
         more = f" and {len(idle) - LISTED_JOBS} more" if len(idle) > LISTED_JOBS else ""
@@ -583,11 +579,11 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     problems = ([f"> Collection unavailable: {'; '.join(markdown.inline(error) for error in report.collection_errors)}", ""]
                 if report.collection_status == CollectionStatus.UNAVAILABLE else
                 [f"> Partial snapshot: {'; '.join(report.collection_errors)}", ""] if report.collection_errors else [])
-    timeline = [*render_timeline(report), *_critical_path(report)]
+    path, steps = _critical_path(report), render_slow_steps(report)
     return "\n".join(_details(title, [
-        *table, *problems,
-        *(_details("Timeline and critical path", timeline) if timeline else []),
-        *_step_details(report), *_prerequisites(report)]))
+        *table, "", *problems,
+        *(_details("Slowest steps", [*steps, ""]) if steps else []),
+        *(_details("Critical path", path) if path else []), *_prerequisites(report)]))
 
 
 def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
@@ -625,8 +621,6 @@ def _runner_summary(report: CiObservabilityReportV1) -> list[str]:
 
 def _runners_fold(report: CiObservabilityReportV1) -> str:
     """Where runner time went: shards, processors, providers and cost."""
-    from ci_esta.ci_observability import allocation
-
     if report.collection_status == CollectionStatus.UNAVAILABLE:
         title, body = "Runners: no measurements", ["CI timing and cost are unavailable; no runner usage estimate is shown.", ""]
     else:
@@ -638,13 +632,12 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
         prior = report.runner_cost.raw_runner_seconds - current
         body += [f"Latest attempt: **{format_seconds(current)} runner time**. "
                  f"Earlier attempts: **{format_seconds(prior)}**. The total covers all attempts.", ""]
-    if sharding := render_sharding(report):
-        body.append(sharding)
+    body += [*render_shard_diagnostics(report), ""]
     for data in read_evidence(report):
         body += data.section(report.billing_jobs)
-    body += allocation.section(report.billing_jobs, report=report)
+    body += [*render_cpu_diagnostics(report), ""]
     if report.collection_status != CollectionStatus.UNAVAILABLE:
-        body += [*_overlap(report), *_cost_details(report)]
+        body += [*render_cost_diagnostics(report), ""]
     if report.measured_impact:
         body.append(render_impact(report.measured_impact, report.provenance.repository))
     # The shard and cache sections already show these two.
@@ -675,8 +668,6 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
         return [f"Critical path unavailable: {markdown.cell(path.reason)}", ""]
     idle = {job.name for job in report.latest_attempt_jobs if job.conclusion == "skipped"}
     return [
-        "### Critical path",
-        "",
         f"Observed dependency chain ({format_seconds(path.elapsed_seconds)}): "
         + " → ".join(markdown.cell(name) for name in path.observed_path),
         "",
@@ -693,51 +684,6 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
         "The declared DAG must cover every prerequisite; this analysis does not assert validation success. "
         "Jobs that did not run are left out.",
         "",
-    ]
-
-
-def _overlap(report: CiObservabilityReportV1) -> list[str]:
-    cost, overlap = report.runner_cost, report.overlapping_prior_runner_cost
-    if not overlap.runs:
-        return []
-    combined_minutes = cost.estimated_rounded_runner_minutes + overlap.estimated_rounded_runner_minutes
-    combined_raw_minutes = (cost.raw_runner_seconds + overlap.raw_runner_seconds) / 60
-    run_word = "run" if len(overlap.runs) == 1 else "runs"
-    lines = [
-        f"> Cross-run overlap: **{len(overlap.runs)} prior same-PR/workflow {run_word}** "
-        f"overlapped this run's creation and consumed an estimated "
-        f"**{overlap.estimated_rounded_runner_minutes} rounded min** "
-        f"({overlap.raw_runner_seconds / 60:.1f} raw min). "
-        f"Combined observed estimate: **{combined_minutes} rounded min** "
-        f"from **{combined_raw_minutes:.1f} raw min**.",
-        "> These are separate run IDs and are not included in this run's runner time.",
-    ]
-    if _billing_plugins(cost) or any(_billing_plugins(item.runner_cost) for item in overlap.runs):
-        lines.append("> Rounded minutes are a comparison only. Provider rates use each job’s elapsed time.")
-    if cost.estimated_cost_usd is not None and overlap.estimated_cost_usd is not None:
-        combined_cost = cost.estimated_cost_usd + overlap.estimated_cost_usd
-        lines.append(f"> Combined observed cost from configured rates: **${_format_usd(combined_cost)}**.")
-    rows = [
-        f"| [run {item.run_id}](https://github.com/{report.provenance.repository}/actions/runs/{item.run_id}) | "
-        f"{markdown.cell(item.conclusion or 'active')} | "
-        f"{item.runner_cost.raw_runner_seconds / 60:.1f} min | "
-        f"{item.runner_cost.estimated_rounded_runner_minutes} |"
-        for item in overlap.runs
-    ]
-    return [
-        *lines,
-        "",
-        *_details(
-            "Overlapping prior-run estimate",
-            [
-                "| prior run | conclusion | raw | rounded min |",
-                "|---|---|--:|--:|",
-                *rows,
-                "",
-                "_Overlap means the prior run's observed lifetime crossed this run's creation; "
-                "the API does not expose concurrency-group causality._",
-            ],
-        ),
     ]
 
 
@@ -759,40 +705,6 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
             *dict.fromkeys(plugin.description for plugin in plugins.values()),
             "",
         ]
-    if cost.by_sku:
-        configured = not any(item.sku.startswith(("github_20261024_", "github_public_")) for item in cost.by_sku)
-        body += [
-            (f"Estimated runner cost at {'configured' if configured and not plugins else 'recorded'} rates: "
-             f"**${_format_usd(cost.estimated_cost_usd)}**." if cost.estimated_cost_usd is not None else
-             "Priced runner usage below is a partial estimate; the total is withheld until every timed job is priced."),
-            "",
-            ("| runner SKU | usage | USD/min | estimated cost |" if plugins else
-             "| runner SKU | rounded min | USD/min | estimated cost |"),
-            "|---|--:|--:|--:|",
-            *(
-                f"| {markdown.cell(item.sku)} | "
-                + (f"{item.raw_runner_seconds:g}s" if item.runner_label in plugins
-                   else f"{item.estimated_rounded_runner_minutes} min" if plugins
-                   else str(item.estimated_rounded_runner_minutes)) + " | "
-                f"${_format_usd(item.usd_per_minute)} | ${_format_usd(item.estimated_cost_usd)} |"
-                for item in cost.by_sku
-            ),
-            "",
-        ]
-        if not configured:
-            body += [f"Hosted runner rates: [GitHub pricing]({PRICING_URL}), verified 2026-10-24. "
-                     "List-price estimates are before included minutes, discounts and taxes; they are not an invoice. "
-                     "Known public repositories use the free standard-runner rate; larger runners remain billable. "
-                     "Explicit configured rates take precedence.", ""]
-    if cost.unpriced_rounded_runner_minutes:
-        body += [
-            f"_Exact dollar cost withheld: {cost.unpriced_rounded_runner_minutes} rounded runner min "
-            "did not resolve to a known SKU or an explicit price. "
-            "Set `runner-sku-rates-json` to map custom labels to catalog SKUs or provide `usd_per_minute`._",
-            "",
-        ]
-    if len(cost.billed_attempts) > 1:
-        body += [f"_Includes workflow attempts: {', '.join(str(item) for item in cost.billed_attempts)}._", ""]
     estimates = report.extensions.get(JOB_ESTIMATES)
     samples = read_job_evidence(report)
     if samples:
@@ -837,35 +749,6 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         "a per-job minute ceiling to GitHub timestamps._",
     ]
     return _details("Runner minutes and cost by runner and job", body)
-
-
-def _step_details(report: CiObservabilityReportV1) -> list[str]:
-    if not report.latest_attempt_jobs:
-        return []
-    rows = []
-    for job in sorted(report.latest_attempt_jobs, key=lambda item: item.wall_seconds or 0, reverse=True):
-        slowest = max(
-            (step for step in job.steps if step.wall_seconds is not None),
-            key=lambda step: step.wall_seconds or 0,
-            default=None,
-        )
-        url = f"https://github.com/{report.provenance.repository}/actions/runs/{report.provenance.run_id}/job/{job.job_id}"
-        job_name = markdown.cell(markdown.code(job.name))
-        step_name = markdown.cell(markdown.code(slowest.name)) if slowest else "unavailable"
-        wall = f"{job.wall_seconds:.0f}s ({job.timing_status.value})" if job.wall_seconds is not None else "unavailable"
-        step_wall = f"{slowest.wall_seconds:.0f}s ({slowest.timing_status.value})" if slowest else "unavailable"
-        if job.conclusion == "skipped":
-            wall = step_name = step_wall = "not run"
-        rows.append(f"| [{job_name}]({url}) | {markdown.cell(job.conclusion or job.status)} | {wall} | {step_name} | {step_wall} |")
-    return _details("Slowest step in each job", [
-        "| job | result | job time | slowest timed step | step time |",
-        "|---|---|--:|---|--:|",
-        *rows,
-        "",
-        "_Latest attempt only. All observed steps are retained in the JSON report. "
-        "Unavailable timestamps are not zero; accrued time is measured at the snapshot. "
-        "Step times explain job time and are not added to runner usage._",
-    ])
 
 
 def _prerequisites(report: CiObservabilityReportV1) -> list[str]:

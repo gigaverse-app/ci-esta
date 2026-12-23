@@ -105,9 +105,9 @@ Test unit behavior · runner, at step `Run the planned shards`. Required check f
 | Lanes: 0 of 2 rested.                                            |
 |   one row per lane: ran and why, rested and on whose pass        |
 +------------------------------------------------------------------+
-> Checks      every job, its times and slowest steps
+> Checks      every job on one clock, its wait and run, the slowest steps, the critical path
 > Test plan   why these tests and lanes, and the receipts behind them
-> Runners     runner time and estimated cost, sizes, shard balance, caches
+> Runners     shard durations, measured CPU, estimated cost
 workflow · run, attempt, commit
 ```
 

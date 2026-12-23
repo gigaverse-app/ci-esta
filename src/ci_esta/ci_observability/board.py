@@ -19,11 +19,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property
 from statistics import median
+from typing import TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ci_esta.ci_observability import brand
-from ci_esta.ci_observability.board_inputs import Prediction, prediction
 from ci_esta.ci_observability.efficiency import reused_lanes, staggered
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, LaneDecision, LaneRecord
 from ci_esta.ci_observability.markdown import literal
@@ -34,8 +34,11 @@ from ci_esta.ci_observability.models import (
     ObservedJobV1,
     TimingStatus,
 )
+from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction
 from ci_esta.measurements import ReuseMeasurement, ShardPoolMeasurement
 from ci_esta.timing import format_duration
+
+Record = TypeVar("Record", bound=BaseModel)
 
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 #: Jobs drawn on the board before the rest are left to the Checks fold.
@@ -86,21 +89,6 @@ CLOCKS = {State.UNPROVEN: "clock-unknown", State.CANCELLED: "clock-unknown", Sta
 
 def duration(seconds: float) -> str:
     return format_duration(seconds, rounded=True).removesuffix(" 0s")
-
-
-def minutes(low: float, high: float) -> str:
-    """The usual range in half minutes: "1 to 4 minutes", or one figure when both ends agree."""
-    def words(seconds: float) -> str:
-        halves = round(seconds / 30)
-        return "half a minute" if halves == 1 else f"{halves // 2}{'½' if halves % 2 else ''}"
-
-    first, last = words(low), words(high)
-    unit = "" if last == "half a minute" else " minute" if last == "1" else " minutes"
-    if first == last:
-        return f"about {last}{unit}"
-    if low < 30:
-        return f"up to {last}{unit}"
-    return f"{first} to {last}{unit}"
 
 
 def count(number: int, noun: str) -> str:
@@ -200,8 +188,8 @@ class Board:
         self.report = report
         #: Written before CI could have finished: this is the start or the plan page whatever has ended.
         self.planned = planned
-        self.prediction: Prediction = prediction(report.extensions)
-        self.record: LaneRecord | None = self._lane_record()
+        self.prediction = self._recorded(Prediction, PREDICTION_EXTENSION)
+        self.record = self._recorded(LaneRecord, LANES_EXTENSION)
         #: When the last required check ended; None until all of them have.
         ends = [self.gate_seconds(gate) for gate in report.required_gates if gate.conclusion is not None]
         self.gates_end = max((end for end in ends if end is not None), default=None) if len(ends) == len(report.required_gates) else None
@@ -209,10 +197,10 @@ class Board:
         self.ran = [job for job in jobs if job.wall_seconds is not None and job.timing_status is TimingStatus.COMPLETE]
         self.skipped = [job for job in jobs if job.conclusion == "skipped"]
 
-    def _lane_record(self) -> LaneRecord | None:
-        value = self.report.extensions.get(LANES_EXTENSION)
+    def _recorded(self, model: type[Record], key: str) -> Record | None:
+        value = self.report.extensions.get(key)
         try:
-            return None if value is None else LaneRecord.model_validate(value)
+            return None if value is None else model.model_validate(value)
         except ValidationError:
             return None  # An unreadable optional record must never cost the reader the report.
 
@@ -256,7 +244,7 @@ class Board:
     @cached_property
     def scale(self) -> float:
         ends = [job.end_offset_seconds or 0 for job in self.ran]
-        return max(self.seconds or 0, self.prediction.high_seconds or 0 if self.state is State.PASSED else 0, *ends, 1) * 1.02
+        return max(self.seconds or 0, self._bracket[1], *ends, 1) * 1.02
 
     @cached_property
     def pools(self) -> list[ShardPoolMeasurement]:
@@ -457,7 +445,7 @@ class Board:
         if self.state is State.RUNNING:
             if self.late:
                 return "CI is taking longer than usual"
-            return f"CI is running. It usually takes {self.usual}." if self.usual else "CI is running"
+            return f"CI is running. {self.prediction.summary_text()}" if self.usual else "CI is running"
         if self.state is State.PASSED:
             return f"Passed in {duration(seconds)}" if seconds is not None else "Passed"
         if self.state is State.FAILED:
@@ -473,15 +461,14 @@ class Board:
         return "CI finished, but no required check proves a pass"
 
     @property
-    def usual(self) -> str:
-        low, high = self.prediction.low_seconds, self.prediction.high_seconds
-        return minutes(low, high) if low is not None and high is not None else ""
+    def usual(self) -> str | None:
+        return self.prediction.range_text() if self.prediction is not None else None
 
     @property
     def late(self) -> bool:
-        source, total = self.report.provenance, self.prediction.high_seconds
+        source = self.report.provenance
         start = source.workflow_run_started_at if source.run_attempt > 1 else source.workflow_created_at
-        return bool(start and total and (source.observed_at - start).total_seconds() > total)
+        return bool(self.prediction and start and self.prediction.is_exceeded(run_started_at=start, observed_at=source.observed_at))
 
     def _gate_ending(self) -> str:
         endings = {gate.conclusion for gate in self.report.required_gates if gate.conclusion not in (None, "success")}
@@ -501,14 +488,15 @@ class Board:
                 ["CI-esta was not told which check is required, so it cannot say this run passed."]
                 if self.report.collection_status is not CollectionStatus.UNAVAILABLE else
                 [literal(error) for error in self.report.collection_errors])
-        elif self.usual:
-            runs = f"of the last {self.prediction.sample} passing PR runs"
-            lines = [f"<b>{self._pace()}</b> 8 in 10 {runs} took {self.usual}." if self.state is State.PASSED else
-                     f"Longer than 9 in 10 {runs}." if self.late else f"8 in 10 {runs}."]
-        elif self.state is State.PASSED and not self.prediction.reason:
-            lines = []  # A finished run without a recorded prediction, such as one from an older report.
+        elif self.prediction is None:
+            # A finished report may simply be older than the prediction.
+            lines = [] if self.state is State.PASSED else ["No prediction yet."]
+        elif self.state is State.PASSED and self.usual:
+            lines = [f"<b>{self._pace()}</b> 8 in 10 of the last {self.prediction.sample} passing PR runs took {self.usual}."]
+        elif self.late:
+            lines = [f"Longer than 9 in 10 of the last {self.prediction.sample} passing PR runs."]
         else:
-            lines = [f"No prediction yet{f': {literal(self.prediction.reason)}' if self.prediction.reason else ''}."]
+            lines = [literal(self.prediction.basis_text())]
         if self.state is State.PASSED and (first := self.first_failure):
             others = sum(job.conclusion in FAILED for job in self.report.latest_attempt_jobs) - 1
             lines.insert(0, f"⚠️ {self.link(first)} failed, but it is not a required check." if not others else
@@ -518,9 +506,15 @@ class Board:
 
     def _pace(self) -> str:
         """How this run compares with the usual range. Only a passed run is compared."""
-        assert self.seconds is not None and self.prediction.low_seconds is not None and self.prediction.high_seconds is not None
-        return ("Slower than usual." if self.seconds > self.prediction.high_seconds else
-                "Faster than usual." if self.seconds < self.prediction.low_seconds else "The usual time.")
+        low, high = self._bracket
+        assert self.seconds is not None and high
+        return "Slower than usual." if self.seconds > high else "Faster than usual." if self.seconds < low else "The usual time."
+
+    @property
+    def _bracket(self) -> tuple[float, float]:
+        """The usual range drawn under a passed run's clock; zeros when there is none to compare with."""
+        usual = self.prediction if self.state is State.PASSED else None
+        return (usual.low_seconds or 0, usual.high_seconds or 0) if usual is not None else (0, 0)
 
     def _failure(self) -> str:
         first, seconds = self.first_failure, self.seconds
@@ -567,8 +561,8 @@ class Board:
     def _clock(self) -> str:
         assert self.seconds is not None, "the clock needs a finished run"
         top = strip([(CLOCKS[self.state], 0, self.seconds)], self.scale, 26, empty="clear")
-        middle, (low, high) = "", (self.prediction.low_seconds, self.prediction.high_seconds)
-        if self.state is State.PASSED and low is not None and high is not None:
+        middle, (low, high) = "", self._bracket
+        if high:
             label = "usual-label" if _share(low, self.scale) > 15 else "clear"
             middle = "<br>" + strip([("usual", low, high)], self.scale, 12, empty=label, rest="clear")
         return f"{top}{middle}<br>{_ruler(self.scale)}"

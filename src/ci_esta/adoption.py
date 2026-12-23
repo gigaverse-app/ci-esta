@@ -7,21 +7,27 @@ the next step is a concrete measurement, not a generic suggestion.
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from selective_deps import DependencyDeclarationError
 
 from ci_esta.ci_observability.providers import PLUGINS
-from ci_esta.workflow_graph import matrix_combinations, prerequisites
+from ci_esta.path_lists import UnlistedFiles, unlisted_files
+from ci_esta.workflow_graph import WorkflowGraph, matrix_combinations, prerequisites
 
 Scalar = str | bool | int | float | None
 GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/"
 PACKING_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/"
 GATE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/"
+PATH_LIST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#lists-that-decide-whether-a-check-runs"
+REUSE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/"
 FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
@@ -342,7 +348,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
                 continue
             report.actions.append(ActionUse(source=source, uses=step.uses, inputs={
                 name: value for name, value in step.inputs.items()
-                if name in {"full", "config", "history-key", "durations", "reuse-after-merge", "reuse-version-only-release", "timing-history",
+                if name in {"full", "config", "history-key", "durations", "reuse-after-merge", "reuse-version-only-release", "timing-history", "lanes",
                             "previous-failures"}
             }))
             if step.uses.startswith(("./", "$/")):
@@ -383,6 +389,22 @@ def _pinning(actions: list[ActionUse], enforcers: list[str]) -> str:
     if pinned:
         return f"{pinned} of {len(external)} external references are commit SHAs; {policy}"
     return f"{len(external)} external references use tags; use `@v1` for CI-esta actions"
+
+
+def _is_empty_map(value: Scalar) -> bool:
+    try:
+        return json.loads(str(value)) == {}
+    except ValueError:
+        return False
+
+
+def _unlisted_files(root: Path, report: AdoptionReport) -> list[UnlistedFiles]:
+    try:
+        return unlisted_files(WorkflowGraph(root, None))
+    except (OSError, ValueError, yaml.YAMLError, subprocess.CalledProcessError, DependencyDeclarationError):
+        report.limitations.append("Path lists that decide whether a job runs were not checked: this needs a Git checkout "
+                                  "whose workflows all parse")
+        return []
 
 
 def _read(path: Path) -> str:
@@ -492,6 +514,18 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     if evidence and not any(re.search(r"(?:outputs|inputs)\.[a-z0-9_-]*receipt(?![a-z0-9_-])", name)
                             for _, name in job_steps):
         advise("reuse-receipt", "resolve-lane-evidence is wired, but no job step is named after its receipt output. Without a final successful step named with the receipt, no run can ever be reused.", [item.source for item in evidence])
+    laneless = [item.source for item in evidence if _is_empty_map(item.inputs.get("lanes"))]
+    if laneless:
+        advise("reuse-no-lanes", "resolve-lane-evidence is called with `lanes: '{}'`, so it can never let a job rest: it "
+               "checks no earlier pass and its receipt goes unread. Name the jobs that may rest, or delete the step.",
+               laneless, REUSE_GUIDE)
+    for item in _unlisted_files(Path(root), report):
+        more = f" and {len(item.files) - 3} more" if len(item.files) > 3 else ""
+        advise("path-list-gap", f"{item.workflow}: '{item.job}' runs only when a hand-written path list matches, and the "
+               f"list does not match {', '.join(item.files[:3])}{more}, which the job runs. A change to such a file skips "
+               "the job. Check whether another job covers that change; if none does, add the file to the list. Look also "
+               "for tool configuration and lock files the job reads, which this check does not judge.",
+               [item.workflow], PATH_LIST_GUIDE)
     after_merge = [item for item in evidence if str(item.inputs.get("reuse-after-merge", "")).lower() == "true"]
     marker = re.compile(r"PR evidence #\$\{\{\s*github\.event\.pull_request\.number\s*\}\}")
     if after_merge and not any(marker.search(name) for _, name in job_steps):

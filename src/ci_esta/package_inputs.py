@@ -41,6 +41,10 @@ def project_directory(manifest: str) -> str:
     return posixpath.dirname(manifest)
 
 
+def same_contents(repo: Path, paths: list[str], contents: bytes) -> set[str]:
+    return {path for path in paths if (repo / path).read_bytes() == contents}
+
+
 def python_inputs(repo: Path, manifest: str, files: set[str]) -> set[str]:
     """Files a wheel of this `pyproject.toml` is built from, plus the metadata files it embeds."""
     project = tomllib.loads((repo / manifest).read_text(encoding="utf-8")).get("project", {})
@@ -50,18 +54,28 @@ def python_inputs(repo: Path, manifest: str, files: set[str]) -> set[str]:
     if uv is None:
         raise PackageInputsUnavailable("uv is not installed")
     inputs = {manifest}
+    by_size: dict[int, list[str]] = {}
+    for path in local:
+        if (repo / path).is_file():
+            by_size.setdefault((repo / path).stat().st_size, []).append(path)
     with tempfile.TemporaryDirectory() as scratch:
         run([uv, "build", "--wheel", "--out-dir", scratch, directory or "."], repo)
         wheels = list(Path(scratch).glob("*.whl"))
         if len(wheels) != 1:
             raise PackageInputsUnavailable(f"{manifest}: expected one wheel, built {len(wheels)}")
         with zipfile.ZipFile(wheels[0]) as wheel:
-            members = [name for name in wheel.namelist() if not name.split("/", 1)[0].endswith((".dist-info", ".data"))]
-    for member in members:
-        # An installed path is a suffix of its source path (src/ layouts, package-dir mappings).
-        inputs.update(
-            path for path in local if path == posixpath.join(directory, member) or path.endswith("/" + member)
-        )
+            for member in wheel.infolist():
+                if member.is_dir() or member.filename.split("/", 1)[0].endswith((".dist-info", ".data")):
+                    continue
+                # An installed path is usually a suffix of its source path (src/ layouts, package-dir mappings).
+                sources = {
+                    path
+                    for path in local
+                    if path == posixpath.join(directory, member.filename) or path.endswith("/" + member.filename)
+                }
+                # A build can also rename a file, as Hatch's `force-include` does. Its contents still name the
+                # source; when several files hold the same contents, keep them all.
+                inputs.update(sources or same_contents(repo, by_size.get(member.file_size, []), wheel.read(member)))
     readme = project.get("readme")
     if isinstance(readme, dict):
         readme = readme.get("file")

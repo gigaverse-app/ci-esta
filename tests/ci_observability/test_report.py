@@ -32,7 +32,6 @@ from ci_esta.ci_observability.report import (
     render_prometheus,
     sticky_snapshot,
 )
-from ci_esta.ci_observability.timeline import render_timeline
 from tests.ci_observability.builders import floor
 
 REPOSITORY = "gigaverse-app/example"
@@ -114,7 +113,7 @@ def test_rerun_excludes_wait_before_attempt_from_critical_path_and_timeline(atte
     assert report.merge_ready_from_creation_seconds == 7331  # Literal historical metric stays available.
     if attempt == 2:
         assert report.workflow_initial_queue_seconds is None  # Rerun-request time is not available.
-        assert "2m 6s to CI gates passed" in render_markdown(report)
+        assert "Timeline (0s → 2m 6s)" in render_markdown(report)
         assert "122m" not in render_markdown(report)
 
 
@@ -224,9 +223,9 @@ def test_runner_cost_is_grouped_and_priced_by_configured_sku() -> None:
     ]
     assert report.runner_cost.unpriced_rounded_runner_minutes == 0
     markdown = render_markdown(report)
-    assert "Estimated runner cost at configured rates: **$0.078**." in markdown
+    assert "**Estimated runner cost: $0.078**" in markdown
     assert "<summary>Runners: 3m 2s of runner time, about $0.08 estimated</summary>" in markdown
-    assert "| linux_8_core | 3 | $0.022 | $0.066 |" in markdown
+    assert "| GitHub per-minute | 3&nbsp;min | $0.022/m | **$0.066** |" in markdown
     assert "ci_estimated_runner_cost_usd" in render_prometheus(report)
 
 
@@ -260,7 +259,7 @@ def test_runner_cost_withholds_total_when_a_timed_job_is_unpriced() -> None:
 
     assert report.runner_cost.estimated_cost_usd is None
     assert report.runner_cost.unpriced_rounded_runner_minutes == 3
-    assert "Exact dollar cost withheld: 3 rounded runner min" in render_markdown(report)
+    assert "Exact total withheld: 3 rounded runner min" in render_markdown(report)
     assert "ci_estimated_runner_cost_usd" not in render_prometheus(report)
 
 
@@ -362,10 +361,11 @@ def test_report_separates_latest_topology_from_all_attempt_runner_cost() -> None
 
     markdown = render_markdown(report)
     assert "Passed in 2m 15s</h3>" in markdown.splitlines()[0]
-    # One row per job, named in the left column; orange is the job that finished last before CI gates passed.
-    assert "    section Build image\n    2m 1s :crit, j0, 2000-01-01 00:00:05, 2000-01-01 00:02:06\n" in markdown
-    assert "    section Required gate\n    59s :done, j1, 2000-01-01 00:00:05, 2000-01-01 00:01:04\n" in markdown
-    assert "    section ✅ CI gates passed 2m 15s\n    ✅ :active, m, 2000-01-01 00:02:15, 2000-01-01 00:02:56\n" in markdown
+    # One row per job. The text marks the job that finished last before the required checks passed.
+    rows = [line for line in markdown.splitlines() if line.startswith(("| ◆", "| ✓"))]
+    assert ["critical path" in row for row in rows] == [True, False]
+    assert "Build: image" in rows[0] and "**2m&nbsp;1s**" in rows[0]
+    assert "Required gate" in rows[1] and "**59s**" in rows[1]
     assert "| Backend validation | success | 2m 15s |" in markdown
     assert "| Required gate | Plan | success |" in markdown
     assert "| Build: image | unavailable | unavailable | 1 | 61s | 2 | 1s | 59s |" in markdown
@@ -477,12 +477,7 @@ def test_report_separates_overlapping_prior_run_cost_from_current_run() -> None:
 
     markdown = render_markdown(report)
     assert "Estimated runner usage for this run: **3 rounded min**" in markdown
-    assert "**1 prior same-PR/workflow run**" in markdown
-    assert "consumed an estimated **3 rounded min**" in markdown
-    assert "Combined observed estimate: **6 rounded min**" in markdown
-    assert "Combined observed cost from configured rates: **$0.132**" in markdown
-    assert f"[run {PRIOR_RUN_ID}]" in markdown
-    assert "does not expose concurrency-group causality" in markdown
+    assert "Overlapping prior PR runs (not added to this run): 1 run, 1m 21s raw (3 rounded min) ($0.066 est.)." in markdown
 
     metrics = render_prometheus(report)
     assert "ci_overlapping_prior_run_count" in metrics
@@ -548,11 +543,6 @@ def test_active_skipped_reversed_and_missing_gate_data_are_explicit() -> None:
     assert "CI is running</h3>" in page
     # Every figure in a fold would be stale before the next edit.
     assert "<details>" not in page
-    # Before CI gates passed there is no CI gates passed bar, and the chain is the longest one so far.
-    markdown = "\n".join(render_timeline(report))
-    assert "orange is the longest chain" in markdown
-    assert "    section Active (running)\n    2m 50s :crit, j0, 2000-01-01 00:00:05, 2000-01-01 00:02:55\n" in markdown
-    assert "section ✅ CI gates passed" not in markdown
     assert 'gate_conclusion="pending"' in render_prometheus(report)
 
 
@@ -803,7 +793,7 @@ def _sticky_with_selection(**report_changes: object) -> str:
 def test_every_fold_is_closed_and_in_reading_order() -> None:
     sticky = _sticky_with_selection(extensions={"pytest": {"shard_count": 4, "wall_seconds": 10}})
     order = ["<summary>Checks: ", "<summary>Test plan: ", "<strong>Test selection", "<strong>What else avoided work?",
-             "<summary>Runners: ", "<strong>Shard balance", "Runner minutes and cost by runner and job"]
+             "<summary>Runners: ", "Shard process intervals", "**Estimated runner cost"]
     assert [sticky.count(title) for title in order] == [1] * len(order)
     assert sorted(order, key=sticky.index) == order
     assert "<details open" not in sticky
@@ -889,7 +879,7 @@ def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_select
 
     assert "_Coverage: 81%._" in sticky
     assert sticky.count("pytest: 4 shards · 1m 18s wall.") == 1
-    assert sticky.index("Shard balance") < sticky.index("pytest: 4 shards") < sticky.index("Runner minutes and cost")
+    assert sticky.index("<summary>Runners") < sticky.index("pytest: 4 shards") < sticky.index("**Estimated runner cost")
     assert "pytest: 4 shards · 1m 18s wall." in render_markdown(report)
 
 
@@ -916,7 +906,7 @@ def test_longest_runner_wait_is_reported_beside_the_first_job_admission() -> Non
     assert report.workflow_job_admission_delay_seconds == 3
     assert [job.queue_seconds for job in report.latest_attempt_jobs] == [2, 246, None]
     assert (report.longest_job_queue_name, report.longest_job_queue_seconds) == ("Mac", 246)
-    assert "| 4m 6s + 23s | 4m 30s |" in render_markdown(report)
+    assert "**23s**<br><sub>4m&nbsp;6s&nbsp;wait</sub>" in render_markdown(report)
     assert "ci_longest_job_queue_seconds" in render_prometheus(report)
 
     # Without Mac's queue time the maximum is unknown, not the 2 s of the jobs that have one.

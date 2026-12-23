@@ -43,6 +43,7 @@ from tests.ci_observability.builders import (
     floor,
     full_suite_reference,
 )
+from tests.ci_observability.run_history_fixtures import usual_run_time  # noqa: F401  (autouse)
 
 REPOSITORY = "gigaverse-app/example"
 TOKEN = "test-token"

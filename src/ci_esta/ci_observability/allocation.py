@@ -11,7 +11,6 @@ import httpx
 from pydantic import BaseModel
 
 from ci_esta.ci_observability.models import (
-    CiObservabilityReportV1,
     CpuScope,
     CpuSource,
     ObservedJobV1,
@@ -23,7 +22,6 @@ from ci_esta.ci_observability.models import (
 from ci_esta.ci_observability.pricing import GITHUB_SKU_PRICES, STANDARD_LABEL_SKUS, matching_rate, standard_cores
 from ci_esta.ci_observability.providers import PluginRate
 from ci_esta.ci_observability.providers.base import JobEvidence, ResourceSample, clip_resource_samples
-from ci_esta.ci_observability.runner_sizing import RunnerSizingEvidenceV1, render_runner_sizing
 
 
 class CounterSeries(BaseModel):
@@ -430,15 +428,6 @@ def collect(jobs: list[ObservedJobV1], rates: list[RunnerSkuRateV1], url: str | 
             return list(executor.map(read, jobs))
 
 
-def section(
-    jobs: list[ObservedJobV1],
-    *,
-    report: CiObservabilityReportV1 | None = None,
-    sizing: RunnerSizingEvidenceV1 | None = None,
-) -> list[str]:
-    return render_runner_sizing(jobs, report=report, sizing=sizing)
-
-
 def metrics(jobs: list[ObservedJobV1]) -> list[str]:
     pools: dict[str, list[RunnerCpuAllocation]] = {}
     for job in jobs:
@@ -453,4 +442,3 @@ def metrics(jobs: list[ObservedJobV1]) -> list[str]:
         for name, value in values.items():
             lines.append(f'ci_runner_cpu_{name}_core_seconds{{pool={json.dumps(pool)}}} {value:g}')
     return lines
-

@@ -33,7 +33,7 @@ def test_standard_hosted_jobs_have_traceable_list_price_estimates(labels, rate):
     cost = measured.runner_cost
     assert cost.estimated_cost_usd == cost.estimated_rounded_runner_minutes * Decimal(rate)
     assert cost.by_sku[0].sku.startswith("github_20261024_")
-    assert "before included minutes" in render_markdown(measured)
+    assert f"${rate}/m" in render_markdown(measured)
 
 
 def test_public_standard_runners_are_free_when_repository_visibility_is_known():
@@ -136,13 +136,13 @@ def test_partial_pricing_keeps_the_known_breakdown_and_identifies_the_gap():
     assert cost.unpriced_rounded_runner_minutes == 3
     assert len(cost.by_sku) == 1
     sticky = render_markdown(measured.model_copy(update={"runner_cost": cost}))
-    assert "partial estimate" in sticky
-    assert "actions_linux" in sticky
+    assert "Estimated runner cost: withheld" in sticky
+    assert "| `ubuntu-latest` | GitHub per-minute |" in sticky
 
 
 def test_an_unsharded_run_asks_for_no_shard_instrumentation():
     sticky = render_markdown(report())
-    assert "Shard balance" not in sticky
+    assert "Shard process intervals" not in sticky
     assert "publish-shard-measurements" not in sticky
 
 

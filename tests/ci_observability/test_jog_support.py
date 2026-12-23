@@ -60,6 +60,7 @@ from ci_esta.ci_observability.report import _observe_job, _runner_cost, build_re
 from ci_esta.measurements import CacheMeasurement, CacheOperationMeasurement
 from tests.ci_observability.builders import RECORDED_AT
 from tests.ci_observability.efficiency_builders import report as efficiency_report
+from tests.ci_observability.run_history_fixtures import usual_run_time  # noqa: F401  (autouse)
 
 HEAD_SHA = "a" * 40
 

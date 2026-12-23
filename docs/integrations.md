@@ -35,7 +35,7 @@ pytest-selective selects at two granularities, and the sticky has a section for 
 | Selects | Test files inside one pytest run | Whole CI jobs or matrices, run complete |
 | Best for | One large suite whose time is in the tests themselves | Lanes that start services (PostgreSQL, Redis, framework checkouts) or must keep complete conformance evidence |
 | Artifact the report reads | `test-impact-explanation` (`test-selection-artifact`) | `test-lane-selection` (`lane-selection-artifact`) |
-| Sticky section | 🎯 Test selection: files ran, why, test time saved | 🧪 Test lanes: lanes ran, why, runner time skipped |
+| Sticky section | Tests line and Test plan fold: files ran, why, test time saved | Lanes rows and Test plan fold: lanes ran, why, runner time skipped |
 | "Saved" is measured against | The median of recent full-suite pytest timings, from `ci-full-suite-reference-v1` artifacts | Available matching job timings from the default branch's last green push run; an unobserved job has no measured saving |
 
 ### Plan lanes from tests and workflows

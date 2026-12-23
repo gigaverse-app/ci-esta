@@ -27,6 +27,7 @@ from ci_esta.ci_observability.github import GitHubActionsClient, linked_worker_r
 from ci_esta.ci_observability.impact import ImpactComparison, collect_impact
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, read_lane_record
 from ci_esta.ci_observability.models import (
+    ActionsJobGateSelectorV1,
     CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
     FullSuiteReferenceV1,
@@ -38,6 +39,7 @@ from ci_esta.ci_observability.models import (
     RunnerSkuRateV1,
     StickyPhase,
 )
+from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction, fetch_prediction
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
 from ci_esta.ci_observability.report import (
     _runner_cost,
@@ -356,6 +358,16 @@ def _publisher_job_id(config: ActionConfig, jobs: list[GitHubJobV1]) -> int | No
     return matches[0].id if len(matches) == 1 and matches[0].status == "in_progress" else None
 
 
+def _usual_time(client: GitHubActionsClient, config: ActionConfig, run: GitHubRunV1) -> dict[str, JsonValue]:
+    """How long recent passing runs of this workflow took, for the board to state or compare with."""
+    started = run.run_started_at if run.run_attempt > 1 and run.run_started_at else run.created_at
+    workflow = run.workflow_id or (Path(run.path).name if run.path else None)
+    gates = tuple(gate.job_name for gate in config.gate_selectors if isinstance(gate, ActionsJobGateSelectorV1) and gate.job_name)
+    usual = Prediction(reason="workflow unknown") if workflow is None else fetch_prediction(
+        client, workflow=workflow, target_started_at=started, required_gate_names=gates, exclude_run_id=run.id)
+    return usual.model_dump(mode="json")
+
+
 def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed_at: datetime) -> None:
     """The start job has no dependency on planning. Plan runs after all planners."""
     if not config.post_sticky or config.pull_request_number is None:
@@ -367,7 +379,7 @@ def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed
         return
 
     jobs: list[GitHubJobV1] = []
-    selection, extensions = None, {}
+    selection, extensions = None, {PREDICTION_EXTENSION: _usual_time(client, config, source)}
     if config.sticky_phase == StickyPhase.PLAN:
         from ci_esta.ci_observability.efficiency import collect_measurements
 
@@ -508,6 +520,9 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions.pop(LANES_EXTENSION, None)
         extensions.pop("ci-esta.publisher-job-id", None)
         extensions.pop("ci-esta.run-conclusion", None)
+        extensions.pop(PREDICTION_EXTENSION, None)
+        if config.post_sticky and config.pull_request_number is not None:
+            extensions[PREDICTION_EXTENSION] = _usual_time(client, config, run_metadata)
         if run_metadata.conclusion == "cancelled":
             extensions["ci-esta.run-conclusion"] = run_metadata.conclusion
         if publisher := _publisher_job_id(config, latest_jobs):

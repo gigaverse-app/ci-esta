@@ -51,7 +51,7 @@ def test_absent_or_ambiguous_pod_data_preserves_reservation_without_claiming_zer
                                    started_at=start, completed_at=end), start, end)
     rate = RunnerSkuRateV1(sku="light", runner_label="light", allocated_cores=2)
     rows = allocation.collect([job], [rate], "http://prometheus", "runners")
-    assert "unknown" in allocation.section(rows)[0]
+    assert rows[0].cpu_allocation.used_core_seconds is None
     assert allocation.metrics(rows) == ['ci_runner_cpu_allocated_core_seconds{pool="light"} 30',
                                        'ci_runner_cpu_covered_core_seconds{pool="light"} 0']
 
