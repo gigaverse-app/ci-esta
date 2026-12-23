@@ -88,12 +88,16 @@ history or failed planning must execute the full affected lanes and fail the
 required planning gate. Ordinary PRs and pushes use selection; manual/release/scheduled/full overrides
 remain complete checkpoints.
 
-[`.github/test-lanes.json`](.github/test-lanes.json) has two lanes:
+[`.github/test-lanes.json`](.github/test-lanes.json) has three lanes:
 
 | Lane | Runs | Selected by |
 |---|---|---|
 | `tests` | Test suite, Python compatibility, runtime contracts, public-action smoke | `src/`, `scripts/`, `tests/`, `actions/README.md` (read by action tests) and the global inputs |
-| `package` | `uv build`, `twine check`, wheel and sdist smoke, the `distributions` artifact | `src/`, `scripts/ci/`, `pyproject.toml`, `uv.lock`, and the packaged `README.md` and `LICENSE` |
+| `package` | `uv build`, `twine check`, wheel and sdist smoke, the `distributions` artifact | `src/`, `scripts/ci/`, `pyproject.toml`, `uv.lock`, and every file the wheel ships, which includes `README.md`, `LICENSE` and the action READMEs |
+| `quint` | The merged-PR evidence contract, replayed with Quint | `contracts/`, `src/`, the test server it imports, `README.md` and the global inputs |
+
+The `quint` inputs are written by hand. `tests/ci/test_repository_routing.py` compares them with
+what the contracts import and names any file the list misses.
 
 CI and public-action smoke use this checkout's `actions/plan-work`, combining
 pytest-selective's dependency graph with CI-esta's workflow graph. Tests and
@@ -118,19 +122,20 @@ Both planning jobs install Bun before inspecting the mixed Python/JavaScript tes
 graph. Keep that runtime available: without it, the safe fallback runs the test
 lanes even when only documentation changed.
 
-Both lanes also run for every global input: environment files, CI workflows,
+All lanes also run for every global input: environment files, CI workflows,
 selector configuration and every non-Markdown file under `actions/` and
 `examples/`. The `*[!d]`, `*[!m]d` and `*[!.]md` patterns exclude `.md`, so a new
 script type is an input without a list update. Both direct and recursive `**/`
 patterns cover the released selector's fnmatch behavior and newer path-aware matching,
-while action and example READMEs are excluded. `graph.global_inputs` names the real
+while action and example READMEs are not global inputs. `graph.global_inputs` names the real
 test environment (`pyproject.toml`, `uv.lock`, `.python-version`) and replaces
 pytest-selective's default, which counts `documentation/requirements*.txt` as
 one. The `quality` job always lints; it builds only when `package` is selected.
 
-So a change to `docs/`, `documentation/`, `mkdocs.yml` or an action or example
-README runs no tests and no build. A root `README.md` change runs only the
-`package` checks, because PyPI renders it. `tests/ci/test_repository_routing.py`
+So a change to `docs/`, `documentation/`, `mkdocs.yml` or an example README runs no
+tests and no build. An action README runs only the `package` checks, because the wheel
+ships it (`actions/README.md` also runs tests that read it). A root `README.md` change runs
+the `package` checks, because PyPI renders it, and `quint`, which checks its contract block. `tests/ci/test_repository_routing.py`
 pins this on real Git commits, and `tests/ci/test_execution_admission.py` fails
 if a test, build or smoke command loses its lane condition or names an unknown lane.
 

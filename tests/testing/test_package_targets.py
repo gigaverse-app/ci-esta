@@ -124,6 +124,24 @@ def test_a_changed_package_input_runs_the_build(python_package, path, content, e
 
 
 @uv
+def test_a_file_the_wheel_ships_under_another_name_runs_the_build(python_package):
+    """Hatch's `force-include` renames the file, so its installed path says nothing about its source."""
+    repo, _ = python_package
+    write(repo, "pyproject.toml", PYPROJECT.format(backend="hatchling.build")
+          + '\n[tool.hatch.build.targets.wheel.force-include]\n"docs/schema.json" = "sample/_resources/contract.json"\n')
+    write(repo, "docs/schema.json", '{"version": 1}\n')
+    base = commit(repo)
+    config = reviewed(repo, lanes())
+    write(repo, "docs/schema.json", '{"version": 2}\n')
+    result = plan_work(repo, config, base, commit(repo))
+    assert result.lane_reasons["package"] == ["package input: docs/schema.json (pyproject.toml)"]
+    # The control: a file beside it that the wheel does not ship still selects nothing.
+    base = commit(repo)
+    write(repo, "docs/guide.md", "# Changed\n")
+    assert plan_work(repo, config, base, commit(repo)).lanes == {"unit": False, "package": False}
+
+
+@uv
 def test_a_deleted_package_file_runs_the_build(python_package):
     repo, base = python_package
     (repo / "src/sample/extra.py").unlink()
