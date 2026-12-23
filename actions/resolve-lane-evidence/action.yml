@@ -128,6 +128,7 @@ runs:
         script: |
           const reused = {};
           const measuredLanes = [];
+          const jobCompletions = new Map();
           const { executionScope, pendingMatrix, admittedLanes } = require(`${process.env.GITHUB_ACTION_PATH}/selection.cjs`);
           const { parseMaxAgeHours, classifyEventEligibility, buildPreSearchDecisions, formatDecisionLog } = require(`${process.env.GITHUB_ACTION_PATH}/decisions.cjs`);
           const logInfo = (message) => { if (typeof core.info === 'function') core.info(message); };
@@ -135,7 +136,7 @@ runs:
           const emitDecisions = (decisions) => {
             core.setOutput('decisions', JSON.stringify(decisions));
             try {
-              require(`${process.env.GITHUB_ACTION_PATH}/record.cjs`).writeRecord(context, core, decisions, measuredLanes);
+              require(`${process.env.GITHUB_ACTION_PATH}/record.cjs`).writeRecord(context, core, decisions, measuredLanes, jobCompletions);
             } catch {
               logWarn('Lane explanations unavailable. Admission is unaffected.');
             }
@@ -265,6 +266,7 @@ runs:
             const { trustedPushProof } = require(`${process.env.GITHUB_ACTION_PATH}/trusted.cjs`);
             const resolved = await resolveLanes({
               lanes,
+              jobCompletions,
               checkPr,
               checkTrusted: true,
               core,

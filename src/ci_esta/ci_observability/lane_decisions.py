@@ -25,6 +25,7 @@ class LaneSource(BaseModel):
     run_attempt: PositiveInt
     job_url: Name
     completed_at: AwareDatetime | None
+    timing_reason: Code | None = None
     duration_seconds: float | None = Field(ge=0, allow_inf_nan=False)
 
 
@@ -87,8 +88,12 @@ def read_lane_record(
         if len(planners) != 1 or planners[0].conclusion != "success":
             return None
         proof = [lane for item in measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
+        known_jobs = {job_family(job.name) for job in jobs if job.run_attempt == run.run_attempt}
         accepted = []
         for lane in record.lanes:
+            # While planning, future jobs may not yet appear in GitHub's list.
+            if run.status == "completed" and job_family(lane.job_name) not in known_jobs:
+                continue
             related = [p for p in proof if p.lane == lane.key or job_family(p.job) == job_family(lane.job_name)]
             if not lane.source:
                 if not related:
@@ -107,8 +112,13 @@ def read_lane_record(
                 continue
             seconds = related[0].source_seconds if len(related) == 1 else None
             accepted.append(lane.model_copy(update={
-                "source": source.model_copy(update={"duration_seconds": seconds})
+                "source": source.model_copy(update={
+                    "duration_seconds": seconds,
+                    "timing_reason": None if seconds is not None else source.timing_reason or "duration_unverified",
+                })
             }))
+        if not accepted and (record.lanes or proof):
+            return None
         return record.model_copy(update={"lanes": accepted})
     except Exception as error:
         print(f"::warning::Lane explanations unavailable ({type(error).__name__})")

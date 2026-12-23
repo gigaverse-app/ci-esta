@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-function writeRecord(context, core, decisions, measurements) {
+function writeRecord(context, core, decisions, measurements, jobCompletions) {
   const repository = `${context.repo.owner}/${context.repo.repo}`;
   const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
   const workflow = process.env.GITHUB_WORKFLOW.replace(/[^a-zA-Z0-9_.-]+/g, '-');
@@ -17,9 +17,10 @@ function writeRecord(context, core, decisions, measurements) {
       run_id: origin.run_id, run_attempt: origin.run_attempt,
       job_url: `https://github.com/${repository}/actions/runs/${origin.run_id}` +
         (job?.source_job_id ? `/job/${job.source_job_id}` : ''),
-      completed_at: origin.completed_at,
-      // A gate may only attest to children. The final reader attaches verified job durations.
-      duration_seconds: null,
+      completed_at: jobCompletions.get(key) ?? null,
+      // This is the source job clock. The reader clears it for gates attesting to children.
+      duration_seconds: job?.source_seconds ?? null,
+      timing_reason: !job ? 'multiple_jobs' : job.source_seconds == null ? 'job_clock_unavailable' : null,
     } : null;
     return {
       key, job_name: decision.job, decision: decision.decision,

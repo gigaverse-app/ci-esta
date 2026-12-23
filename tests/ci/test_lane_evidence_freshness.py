@@ -384,6 +384,13 @@ def test_old_but_identical_post_merge_proof_reuses_under_168h_and_explains_24h_e
     legacy = ReuseMeasurement.model_validate(opt_in_out["measurement"])
     assert [lane.key for lane in record.lanes] == [lane.lane for lane in legacy.lanes] == list(LANES)
     assert all(lane.source and lane.source.run_id == 50627670606 for lane in record.lanes)
+    assert all(lane.source.duration_seconds == 20 for lane in record.lanes)
+    for job in common["jobs_by_run"]["50627670606"]:
+        job.pop("completed_at", None)
+    no_clock = _run_action(**common, max_age_hours="168")
+    assert no_clock["outputs"]["reused"] == opt_in_out["outputs"]["reused"]
+    assert all(lane["source"]["completed_at"] is None and lane["source"]["duration_seconds"] is None
+               for lane in no_clock["record"]["lanes"])
     decisions_168 = json.loads(opt_in_out["outputs"]["decisions"])
     for key in LANES:
         assert decisions_168[key]["decision"] == "reused"
