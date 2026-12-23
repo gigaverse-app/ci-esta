@@ -898,7 +898,8 @@ def test_the_selection_sticky_keeps_cost_figures_visible_above_folded_details(
     # The summary line stands in for the heading; the footer that identifies the sticky stays outside.
     assert "#### ⏱️ CI time and cost" not in sticky
     latency = sticky.index(summary)
-    assert latency < sticky.index("| CI gates passed |") < sticky.index("</details>", latency) < sticky.index(STICKY_MARKER)
+    heading = "| CI gates passed |" if changes else "| CI gates |"
+    assert latency < sticky.index(heading) < sticky.index("</details>", latency) < sticky.index(STICKY_MARKER)
 
 
 def test_a_report_without_a_selection_still_collapses_latency_and_cost() -> None:
