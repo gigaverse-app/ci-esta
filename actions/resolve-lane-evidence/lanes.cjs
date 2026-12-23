@@ -19,6 +19,7 @@ function jobMeasurements(lane, run, jobs) {
 
 async function resolveLanes({
   lanes,
+  jobCompletions,
   checkPr,
   checkTrusted,
   resolvePr,
@@ -124,6 +125,10 @@ async function resolveLanes({
     if (!verdict?.reused) continue;
     reused[key] = true;
     if (verdict.proof) {
+      // Admission can fall back to the run clock. Only report actual job timestamps.
+      if (verdict.proof.jobs.length === 1) {
+        jobCompletions?.set(key, verdict.proof.jobs[0].completed_at ?? null);
+      }
       measuredLanes.push(...jobMeasurements(key, verdict.proof.run, verdict.proof.jobs));
     }
   }
