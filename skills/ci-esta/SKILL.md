@@ -352,6 +352,8 @@ Apply the gate repair whenever needed, alongside the requested capabilities.
 | Unrelated jobs run on documentation-only PRs | Whole-lane selection with pytest-selective; keep the existing gate name | [Skip unrelated CI](https://pytest-selective.readthedocs.io/en/latest/docs/tutorials/skip-unrelated-ci/) |
 | Overlapping runs for the same PR (`overlapping_prior_runner_cost`) | Add or scope a `concurrency` group to the PR and workflow; keep full and scheduled runs | [Critical path](https://ci-esta.readthedocs.io/en/latest/docs/critical-path.md) |
 | Identical declared work repeats after it already passed | Completion-evidence reuse, only with eligible and changed-input controls | [Evidence reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
+| Jobs rerun although "nothing relevant changed" | Keep whole-tree receipts. First look for the same code running twice, on label, body-edit or push-after-merge events. Narrow inputs only after pricing the saving (minutes times runner price, and seconds to green) and replaying past runs to see which failures the narrower list would hide. If it is not worth a day of work, stop. | [Whole tree](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
+| `path-list-gap` in `ci-esta adoption` | Check whether another job covers a change to each named file; if none does, add it to the list | [Path lists](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
 | Nothing dominates, or the critical path is a single unavoidable job | Retain reporting and complete the requested capability checklist; make no unsupported savings claim | |
 
 Runner capacity and process count are separate choices: do not turn 16 local workers into 16 hosted jobs, and

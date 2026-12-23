@@ -25,7 +25,7 @@ from typing import Any
 import yaml
 from selective_deps import DependencyDeclarationError, dependency_edges, file_of, is_declaration
 
-from ci_esta.git import git
+from ci_esta.git import git, tracked_files
 
 #: `cd DIR && ...` or `cd DIR; ...` before a command.
 CHANGE_DIRECTORY = re.compile(r"^\s*cd\s+(['\"]?)([^'\"\s;&|]+)\1\s*(?:&&|;)\s*(.*)$")
@@ -240,9 +240,16 @@ def command_lines(commands: list[tuple[str, str | None]]) -> list[tuple[str, str
     return found
 
 
-def load_workflow(repo: Path, revision: str, path: str) -> dict[str, Any]:
+def read_file(repo: Path, revision: str | None, path: str) -> str:
+    """A tracked file's text at a revision, or as the checkout has it when the revision is None."""
+    if revision is None:
+        return (repo / path).read_text(encoding="utf-8", errors="surrogateescape")
+    return git(repo, "show", f"{revision}:{path}")
+
+
+def load_workflow(repo: Path, revision: str | None, path: str) -> dict[str, Any]:
     try:
-        document = yaml.safe_load(git(repo, "show", f"{revision}:{path}"))
+        document = yaml.safe_load(read_file(repo, revision, path))
     except yaml.YAMLError as error:
         raise ValueError(f"{path} at {revision} contains invalid YAML") from error
     if not isinstance(document, dict) or not isinstance(document.get("jobs"), dict):
@@ -287,13 +294,16 @@ def downstream_workflow_edit(before: dict[str, Any], after: dict[str, Any]) -> b
 
 
 class WorkflowGraph:
-    """The jobs of every workflow at one revision, with the files each executes."""
+    """The jobs of every workflow at one revision, or in the checkout (None), with the files each executes."""
 
-    def __init__(self, repo: Path, revision: str) -> None:
+    def __init__(self, repo: Path, revision: str | None) -> None:
         self.repo = repo
         self.revision = revision
-        listing = git(repo, "ls-tree", "-r", "-z", "--name-only", revision)
-        self.files = {path for path in listing.split("\0") if path}
+        if revision is None:
+            self.files = {path for path in tracked_files(repo) if (repo / path).is_file()}
+        else:
+            listing = git(repo, "ls-tree", "-r", "-z", "--name-only", revision)
+            self.files = {path for path in listing.split("\0") if path}
         self.directories = {str(parent) for path in self.files for parent in PurePosixPath(path).parents}
         self.documents: dict[str, dict[str, Any]] = {}
         self.declarations: dict[str, set[str]] = {}
@@ -319,8 +329,8 @@ class WorkflowGraph:
 
     def text(self, path: str) -> str | None:
         try:
-            return git(self.repo, "show", f"{self.revision}:{path}")
-        except subprocess.CalledProcessError:
+            return read_file(self.repo, self.revision, path)
+        except (OSError, subprocess.CalledProcessError):
             return None
 
     def describe(self, document: dict[str, Any], job: Any, seen: set[str] | None = None) -> Job:

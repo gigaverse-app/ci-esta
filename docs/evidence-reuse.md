@@ -4,7 +4,31 @@ See the [selection and evidence policy](test-selection-policy.md) for the scenar
 
 A skipped job is not proof that its work passed. CI-esta reuses a lane only when a prior successful job carries a matching completion receipt. The receipt binds the tested inputs, the execution context and a receipt-format version. It does not bind CI-esta's own code: a CI-esta release does not make an earlier pass of your inputs untrue, so `v1` moving keeps your proof. A change in what a receipt means bumps the format and retires old receipts. An unavailable API or uncertain proof runs more work.
 
-## Start with the whole tree
+## Use the whole tree, and usually stop there
+
+Bind the whole tree. The job then rests when the same code comes back: a retry on a new
+commit, a moved tag, a rebuilt merge, or a merge that leaves the same files. Nobody has to
+list what the job reads, so nothing can be forgotten. This is the finished setup for most
+repositories, not a first step.
+
+Narrowing the inputs usually adds little once affected-test selection works, because most
+pushes change something the remaining jobs really use. In five repositories, all with test
+selection, it would have saved 8 to 26 runner minutes each over two to four weeks. One rule
+that was too loose would have hidden three real failures.
+
+Before you narrow the inputs of a job:
+
+1. **Price it.** Multiply the runner minutes you would save by the runner's price, and look
+   at how many seconds earlier the pull request would go green.
+2. **Decide whether that is worth a day of work.** If it is not, stop here.
+3. **Replay your past runs.** Look at every failure the narrower list would have hidden. One
+   is too many. A replay with none does not prove the list is complete, so keep scheduled
+   full runs.
+
+The base commit belongs in a receipt only when the job reads it, for example to lint a
+diff. When a job runs selected tests, bind the selected files with `execution-context`.
+
+### Set it up
 
 Discovery searches a complete PR-scoped metadata index and reads candidate jobs
 lazily. The [discovery policy](evidence-discovery.md) explains source selection,
@@ -133,6 +157,28 @@ cannot renew an earlier result. If a job lacks its own timestamp the resolver
 uses the run timestamp. Invalid or future completion times require fresh work.
 
 `resolve-incremental-pr-base` is a separate lower-level action for scanners that accept a comparison base. It finds a proven successful ancestor of this PR, defaults to a 168-hour freshness window, and returns the supplied PR base when uncertain. It narrows a scan range; it does not justify skipping an entire test suite.
+
+## Lists that decide whether a check runs
+
+A hand-written path list has the same weakness as narrowed inputs: nothing keeps it
+complete. A file it forgets does not cost time, it skips the check.
+
+`ci-esta adoption` reports `path-list-gap` when a job's `if` reads a `dorny/paths-filter`
+output and the job runs a script, a local action or a local workflow that the list does not
+match. It names the files. For each one, check whether another job covers a change to it. If
+none does, add it to the list. If one does, record that in `.github/ci-esta-reviewed.yaml`.
+
+No finding does not mean the list is complete. The check reads workflows, not programs, so
+look yourself for:
+
+- the workflow file that holds the job;
+- tool configuration, lock files and pinned versions the job reads;
+- files a script opens by path;
+- filters inside a local composite action, conditions that read the filter's combined `changes`
+  output, and lists in `on: paths:`, none of which it inspects.
+
+It also reports `reuse-no-lanes` when `resolve-lane-evidence` is called with `lanes: '{}'`,
+which can never let a job rest.
 
 ## Strict required checks
 
