@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="12">
+  <defs>
+    <pattern id="s" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#FEF3C7"/>
+      <rect width="3" height="8" fill="#F59E0B" fill-opacity="0.45"/>
+    </pattern>
+  </defs>
+  <rect width="100%" height="12" fill="url(#s)"/>
+</svg>
