@@ -27,6 +27,7 @@ from ci_esta.ci_observability.github import GitHubActionsClient, linked_worker_r
 from ci_esta.ci_observability.impact import ImpactComparison, collect_impact
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, read_lane_record
 from ci_esta.ci_observability.models import (
+    ActionsJobGateSelectorV1,
     CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
     FullSuiteReferenceV1,
@@ -39,6 +40,7 @@ from ci_esta.ci_observability.models import (
     StickyPhase,
     StickySnapshotV1,
 )
+from ci_esta.ci_observability.prediction import Prediction, fetch_prediction
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
 from ci_esta.ci_observability.publication import render_update
 from ci_esta.ci_observability.report import (
@@ -378,10 +380,37 @@ def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed
         measurements, _ = collect_measurements(client, source, jobs)
         record = read_lane_record(client, source, jobs, measurements)
         selection = _test_selection(client, config, source)
+    target_started_at = source.run_started_at if source.run_attempt > 1 and source.run_started_at else source.created_at
+    workflow: int | str | None = source.workflow_id or (Path(source.path).name if source.path else None)
+    gate_names = tuple(
+        selector.job_name
+        for selector in config.gate_selectors
+        if isinstance(selector, ActionsJobGateSelectorV1) and selector.job_name
+    )
+    prediction = (
+        fetch_prediction(
+            client,
+            workflow=workflow,
+            target_started_at=target_started_at,
+            required_gate_names=gate_names,
+            exclude_run_id=source.id,
+        )
+        if workflow is not None
+        else Prediction(reason="workflow unknown")
+    )
+    exceeded = prediction.is_exceeded(run_started_at=target_started_at, observed_at=observed_at)
     snapshot = StickySnapshotV1(run_id=source.id, run_attempt=source.run_attempt, phase=phase,
                                 completed_gates=0, observed_at=observed_at)
     marker = sticky_marker(config.sticky_key)
-    body = render_update(config.repository, snapshot, marker, record=record, selection=selection)
+    body = render_update(
+        config.repository,
+        snapshot,
+        marker,
+        record=record,
+        selection=selection,
+        prediction=prediction,
+        exceeded=exceeded,
+    )
     client.upsert_sticky(config.pull_request_number, marker, body, snapshot, head_sha=source.head_sha)
 
 
