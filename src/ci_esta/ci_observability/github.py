@@ -106,8 +106,11 @@ class GitHubArtifactsPageV1(BaseModel):
 
 COMMENTS_ADAPTER = TypeAdapter(list[GitHubCommentV1])
 STATUSES_ADAPTER = TypeAdapter(list[GitHubCommitStatusV1])
-PHASE_PATTERN = re.compile(r"^<!-- ci-observability-phase (start|plan|finished) -->$", re.MULTILINE)
-SNAPSHOT_PATTERN = re.compile(r"<!-- ci-observability-snapshot (?P<snapshot>\{.*?\}) -->")
+SNAPSHOT_PATTERN = re.compile(
+    r"^<!-- ci-observability-snapshot (?P<snapshot>\{.*?\}) -->"
+    r"(?:\r?\n<!-- ci-observability-phase (?P<phase>start|plan|finished) -->)?\r?$",
+    re.MULTILINE,
+)
 
 
 # GitHub's listing returns at most this many runs for one query, however many match.
@@ -589,8 +592,8 @@ class GitHubActionsClient:
         if match:
             try:
                 snapshot = StickySnapshotV1.model_validate_json(match.group("snapshot"))
-                if phase := PHASE_PATTERN.search(comment.body or ""):
-                    return snapshot.model_copy(update={"phase": StickyPhase(phase[1])})
+                if phase := match.group("phase"):
+                    return snapshot.model_copy(update={"phase": StickyPhase(phase)})
                 return snapshot
             except ValidationError:
                 pass

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from ci_esta.ci_observability.python_selection_models import SelectionSectionV1
 
 _REASONS = {
+    "contradicted_pr_evidence": "Later PR evidence ruled out reuse",
     "receipt_mismatch": "Inputs or check scope differed",
     "reuse_disabled": "Reuse disabled",
     "expired_candidates": "Earlier results expired",

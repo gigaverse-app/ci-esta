@@ -93,9 +93,9 @@ class ActionConfig(BaseModel):
     full_suite_reference_output: Path = Path("ci-full-suite-reference.json")
     #: The run's pytest-selective lane plan; empty disables the lane section.
     lane_selection_artifact: str = ""
-    #: Keys the sticky, so several observed workflows each keep their own comment.
     sticky_phase: StickyPhase | None = None
     publisher_job: str = ""
+    #: Keys the sticky, so several observed workflows each keep their own comment.
     sticky_key: str = ""
     sticky_workflow: str = ""
     work_selection_artifact: str = ""
@@ -589,9 +589,11 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
     snapshot = sticky_snapshot(report)
-    if run_metadata and run_metadata.conclusion == "cancelled":
+    if run_metadata and (run_metadata.conclusion == "cancelled" or any(
+        gate.conclusion == "cancelled" for gate in report.required_gates
+    )):
         markdown = render_update(config.repository, snapshot, marker, cancelled=True)
-    elif run_metadata and run_metadata.status != "completed" and report.work_pending:
+    elif run_metadata and run_metadata.status != "completed" and (not report.latest_attempt_jobs or report.work_pending):
         snapshot = snapshot.model_copy(update={"phase": StickyPhase.PLAN})
         markdown = render_update(config.repository, snapshot, marker, record=record)
     else:

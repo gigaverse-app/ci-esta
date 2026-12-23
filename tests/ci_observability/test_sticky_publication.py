@@ -16,7 +16,7 @@ def body(run, **snapshot_fields):
     snapshot = StickySnapshotV1.model_validate({
         "run_id": run, "run_attempt": 1, "completed_gates": 1,
         "observed_at": datetime(2026, 10, 23, tzinfo=timezone.utc), **snapshot_fields})
-    return f"report {run}\n{MARKER}\n<!-- ci-observability-snapshot {snapshot.model_dump_json()} -->", snapshot
+    return "\n".join([f"report {run}", MARKER, *snapshot.markers()]), snapshot
 
 
 class Comments:
@@ -137,3 +137,59 @@ def test_changed_gate_configuration_cannot_rewind_the_source_run_or_attempt(run,
     api.publish(run, run_attempt=attempt, gate_identities=("actions_job:older gate",), completed_gates=4,
                 observed_at=datetime(2026, 10, 25, tzinfo=timezone.utc))
     assert api.comments[1]["body"] == previous
+
+
+def test_phase_precedes_count_configuration_and_time_but_yields_to_a_new_attempt_or_run():
+    api = Comments()
+    late = {"completed_gates": 6, "observed_at": datetime(2026, 10, 25, tzinfo=timezone.utc),
+            "gate_identities": ("actions_job:old gate",)}
+    assert api.publish(100, phase="start", **late) == 10
+    assert api.publish(100, phase="plan") == 10
+    api.publish(100, phase="start", **late)
+    assert api.comments[10]["body"] == body(100, phase="plan")[0]
+    api.publish(100, completed_gates=0)
+    api.publish(100, phase="plan", **late)
+    assert api.comments[10]["body"] == body(100, completed_gates=0)[0]
+    api.publish(100, run_attempt=2, phase="start")
+    api.publish(100, **late)
+    assert api.comments[10]["body"] == body(100, run_attempt=2, phase="start")[0]
+    api.publish(101, phase="start")
+    api.publish(100, run_attempt=2, **late)
+    assert list(api.comments) == [10] and api.comments[10]["body"] == body(101, phase="start")[0]
+
+
+def test_legacy_marker_is_terminal_and_snapshot_json_keeps_the_old_strict_schema():
+    old = body(100)[0].rsplit("\n", 1)[0]
+    api = Comments(comment(1, 100, body=old))
+    api.publish(100, phase="plan")
+    assert api.comments[1]["body"] == old
+    assert set(json.loads(body(101, phase="start")[1].model_dump_json())) == {
+        "run_id", "run_attempt", "observed_at", "completed_gates", "gate_identities",
+    }
+
+
+@pytest.mark.parametrize("condition", ["pushed", "rerun", "completed", "live"])
+def test_write_boundary_rechecks_pr_and_current_attempt_before_creating_sticky(condition):
+    api = Comments()
+    content, snapshot = body(100, phase="plan")
+    stamp = snapshot.observed_at.isoformat()
+    head = "a" * 40
+
+    def request(route):
+        if route.url.path.endswith("/actions/runs/100"):
+            return httpx.Response(200, json={
+                "id": 100, "name": "CI", "run_attempt": 2 if condition == "rerun" else 1,
+                "head_sha": head, "created_at": stamp, "status": "completed" if condition == "completed" else "in_progress",
+            })
+        if route.url.path.endswith("/pulls/7"):
+            ref = {"sha": "b" * 40 if condition == "pushed" else head, "ref": "topic", "repo": None}
+            return httpx.Response(200, json={"number": 7, "head": ref, "base": ref, "updated_at": stamp})
+        return api.request(route)
+
+    client = GitHubActionsClient("example/repo", "token", transport=httpx.MockTransport(request))
+    try:
+        identifier = client.upsert_sticky(7, MARKER, content, snapshot, head_sha=head)
+        assert identifier == (10 if condition == "live" else None)
+        assert len(api.comments) == int(condition == "live")
+    finally:
+        client.close()

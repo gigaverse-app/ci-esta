@@ -1087,3 +1087,40 @@ def test_reference_throttle_preserves_valid_results_already_in_the_batch() -> No
     client.read_artifacts.return_value = [error, *(reference.model_dump_json().encode() for reference in valid)]
     assert action_module._references(client, REFERENCE_ARTIFACT, _selection_run(), TOTAL_FILES) == valid
     assert client.read_artifacts.call_count == 1
+
+
+@pytest.mark.parametrize(("state", "phase", "title"), [
+    ("missing", "plan", "CI in progress"),
+    ("cancelled", "finished", "CI cancelled"),
+    ("cancelled-gate", "finished", "CI cancelled"),
+    ("publisher", "finished", "Required checks passed"),
+    ("other", "plan", "CI in progress"),
+])
+def test_active_or_cancelled_publication(tmp_path, state, phase, title):
+    config = _config(tmp_path).model_copy(update={
+        "gate_selectors": [ActionsJobGateSelectorV1(kind="actions_job", job_name="Tests")],
+        "publisher_job": "Publisher",
+    })
+    metadata = _run_metadata().model_copy(update={
+        "status": "completed" if state == "cancelled" else "in_progress",
+        "conclusion": "cancelled" if state == "cancelled" else None,
+    })
+    jobs = [] if state == "missing" else [_job().model_copy(update={
+        "conclusion": "cancelled" if state == "cancelled-gate" else "success",
+    })]
+    if state in {"publisher", "other"}:
+        jobs.append(_job().model_copy(update={
+            "id": 2, "status": "in_progress", "conclusion": None, "completed_at": None,
+            "name": "Publisher" if state == "publisher" else "pytest",
+        }))
+    with (
+        patch.object(GitHubActionsClient, "get_run", return_value=metadata),
+        patch.object(GitHubActionsClient, "list_jobs", return_value=jobs),
+        patch.object(GitHubActionsClient, "list_artifacts", return_value=[]),
+        patch.object(GitHubActionsClient, "upsert_sticky") as update,
+    ):
+        assert run(config, LATER) == 0
+    number, marker, markdown, snapshot = update.call_args.args
+    assert (number, marker, snapshot.phase) == (PR_NUMBER, STICKY_MARKER, phase)
+    assert title in markdown and all(line in markdown for line in snapshot.markers())
+    assert update.call_args.kwargs == {"head_sha": HEAD_SHA}

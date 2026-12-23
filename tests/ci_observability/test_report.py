@@ -972,6 +972,7 @@ def test_longest_runner_wait_is_reported_beside_the_first_job_admission() -> Non
     assert report.latest_attempt_jobs[1].queue_seconds is None
     assert report.longest_job_queue_seconds is None and report.longest_job_queue_name is None
 
+
 def test_passing_type_check_does_not_finish_active_pytest_pool():
     jobs = [
         _job(job_id=FIRST_JOB_ID, name="Type checking", attempt=RUN_ATTEMPT,
