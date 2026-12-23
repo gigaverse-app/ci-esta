@@ -219,6 +219,7 @@ runs:
         INPUT_WORK_SELECTION_ARTIFACT: ${{ inputs.work-selection-artifact }}
         INPUT_IMPACT_COMPARISONS_JSON: ${{ inputs.impact-comparisons-json }}
         INPUT_STICKY_PHASE: ${{ inputs.sticky-phase }}
+        CI_ESTA_CHECK_RUN_ID: ${{ job.check_run_id }}
         INPUT_PUBLISHER_JOB: ${{ inputs.publisher-job }}
         INPUT_STICKY_KEY: ${{ inputs.sticky-key }}
         INPUT_STICKY_WORKFLOW: ${{ inputs.sticky-workflow }}
