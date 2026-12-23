@@ -12,8 +12,9 @@ from decimal import Decimal
 from pydantic import BaseModel, JsonValue
 
 from ci_esta.ci_observability import brand, markdown, optional_selection, work_selection
+from ci_esta.ci_observability.board import Board, State, count, duration, short
 from ci_esta.ci_observability.critical_path import analyze
-from ci_esta.ci_observability.efficiency import execution_badge, render_avoided_work, render_sharding, reuse_badge
+from ci_esta.ci_observability.efficiency import render_avoided_work, render_sharding
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
 from ci_esta.ci_observability.impact import render_impact
 from ci_esta.ci_observability.models import (
@@ -514,17 +515,6 @@ def sticky_marker(key: str = "") -> str:
     return f"{STICKY_KEY_MARKER_PREFIX}{slug} -->" if slug else STICKY_MARKER
 
 
-def _readiness(report: CiObservabilityReportV1) -> brand.Badge | None:
-    """Configured CI gate completion, colored by status; None when no required gate is configured."""
-    if not report.required_gates:
-        return None
-    gates = report.attempt_elapsed_seconds
-    if gates is not None:
-        return brand.Badge("CI gates passed", format_seconds(gates), brand.GREEN)
-    label = _readiness_label(report)
-    return brand.Badge("CI gates", label, brand.RED if label == "blocked" else brand.AMBER)
-
-
 def _billing_plugins(cost: RunnerCostV1) -> dict[str, type[PluginRate]]:
     return {
         item.runner_label: PLUGINS[name]
@@ -539,196 +529,129 @@ def _runner_time(cost: RunnerCostV1) -> str:
     return f"{cost.estimated_rounded_runner_minutes} min"
 
 
-def _cost_badges(report: CiObservabilityReportV1) -> list[brand.Badge]:
-    if report.collection_status == CollectionStatus.UNAVAILABLE:
-        return [brand.unavailable("runner"), brand.unavailable("est. cost")]
-    cost = report.runner_cost
-    badges = [brand.Badge("runner", _runner_time(cost), brand.GREY)]
-    precision = 6 if _billing_plugins(cost) else 2
-    badges.append(brand.Badge("est. cost", f"${cost.estimated_cost_usd:.{precision}f}", brand.GREY)
-                  if cost.estimated_cost_usd is not None else brand.unavailable("est. cost"))
-    return badges
+def _estimated_cost(report: CiObservabilityReportV1) -> str:
+    usd = report.runner_cost.estimated_cost_usd
+    if usd is None:
+        return "cost unknown: a runner has no price set"
+    return "no estimated cost" if usd == 0 else "under $0.01 estimated" if usd < Decimal("0.01") else f"about ${usd:.2f} estimated"
 
 
-def _work_badges(report: CiObservabilityReportV1) -> list[brand.Badge]:
-    """One ordered vocabulary for every provider; missing evidence stays unknown."""
-    selected, executed = brand.unavailable("selected"), execution_badge(report)
-    if report.work_selection is not None:
-        selected, provider_execution = work_selection.badges(report.work_selection)
-        if provider_execution.value != "unavailable":
-            executed = provider_execution
-    if report.test_selection is not None or report.lane_selection is not None:
-        section = report.test_selection if report.test_selection is not None else report.lane_selection
-        figures = optional_selection.badges(section, lanes=report.test_selection is None)
-        if figures:
-            selected = figures[0]
-    return [selected, executed, reuse_badge(report)]
-
-
-def _check_status(report: CiObservabilityReportV1) -> str:
-    """Only matched, successful required gates earn the green status pill."""
-    gates = report.required_gates
-    if any(gate.conclusion not in (None, "success") for gate in gates):
-        label, color = "Required checks failed", brand.RED
-    elif not gates:
-        label, color = "Required checks unreported", brand.AMBER
-    elif not all(gate.matched for gate in gates):
-        label, color = "Required checks unavailable", brand.AMBER
-    elif all(gate.conclusion == "success" for gate in gates):
-        label, color = "✓ Required checks passed", brand.GREEN
-    else:
-        label, color = "Required checks running", brand.AMBER
-    return brand.status_badge(label, color)
-
-
-def _runner_summary(report: CiObservabilityReportV1) -> str:
-    labels = sorted({label for job in report.latest_attempt_jobs for label in job.runner_labels})
-    parts = ["Runners: " + ", ".join(markdown.code(label) for label in labels)] if labels else []
-    if report.work_selection is not None:
-        for decision in report.work_selection.decisions:
-            execution = decision.execution
-            if execution is None:
-                continue
-            capacity = []
-            if execution.runner_label:
-                capacity.append(markdown.code(execution.runner_label))
-            if execution.cpu_count is not None:
-                capacity.append(f"{execution.cpu_count} visible CPUs")
-            if execution.worker_limit is not None:
-                capacity.append(f"{execution.worker_limit} worker limit")
-            if capacity:
-                parts.append(f"{markdown.inline(decision.name)}: " + " · ".join(capacity))
-    return "  \n".join(parts)
-
-
-def _header(report: CiObservabilityReportV1) -> list[str]:
-    """The banner, then one line of badges: readiness, what ran and saved, and what it cost."""
-    provenance = report.provenance
-    verdict = [item for item in [_readiness(report)] if item is not None]
-    verdict.extend(_work_badges(report))
-    workflow = f"{markdown.inline(provenance.workflow_name)} · " if provenance.workflow_name else ""
-    return [
-        brand.banner(),
-        "",
-        " ".join(brand.badge(item) for item in [*verdict, *_cost_badges(report)]),
-        "",
-        f"{_check_status(report)} {workflow}{markdown.code(provenance.head_sha[:7])} · attempt {provenance.run_attempt} · "
-        f"{report.collection_status.value} snapshot",
-        "",
-        _runner_summary(report),
-        "",
-        "---",
-        "",
-    ]
+#: GitHub refuses a longer comment; the JSON artifact keeps everything.
+COMMENT_CHARACTERS = 65_536
+#: Jobs listed in the Checks fold before the rest are counted.
+LISTED_JOBS = 60
 
 
 def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> str:
     """
-    The sticky: a branded verdict, the selection sections there are, then latency and cost.
+    The sticky: the board, and once CI has finished, its evidence in three folds.
 
-    With a selection section the latency report folds into one closed expander, so the sticky
-    reads as the section an author acts on, with timings and cost one click away.
+    While CI runs there are no folds: every figure in them would be stale before the next edit.
     """
-    selection_details = []
+    board = Board(report)
+    folds = [] if board.state is State.RUNNING else [_checks_fold(report, board), _plan_fold(report, board), _runners_fold(report)]
+    page = "\n".join([*board.render(), *folds, *_footer(report, board, marker)])
+    # Drop the least urgent evidence first, whole folds at a time, so no fold is left open.
+    for index in (2, 1, 0):
+        if len(page) <= COMMENT_CHARACTERS or not folds:
+            break
+        folds[index] = "\n".join(_details(f"{('Checks', 'Test plan', 'Runners')[index]}: too long for a comment",
+                                          ["This run's JSON report artifact has all of it."]))
+        page = "\n".join([*board.render(), *folds, *_footer(report, board, marker)])
+    return page
+
+
+def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
+    """Every job and required check, then what the finish time was made of."""
+    jobs = sorted(board.ran, key=lambda job: (job.start_offset_seconds or 0, job.name))
+    title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(board.skipped)} not run" if board.skipped else "")
+    rows = [f"| {board.job_icon(job)} {board.link(job)} | "
+            f"{duration(job.queue_seconds) if job.queue_seconds is not None else 'unknown'} + {duration(job.wall_seconds or 0)} | "
+            f"{duration(job.end_offset_seconds) if job.end_offset_seconds is not None else 'unknown'} |" for job in jobs[:LISTED_JOBS]]
+    table = ["| Job | Wait + run | Done at |", "|:--|--:|--:|", *rows, ""] if rows else []
+    if len(jobs) > LISTED_JOBS:
+        table += [f"{count(len(jobs) - LISTED_JOBS, 'more job')} in the JSON report.", ""]
+    gates = [f"| {markdown.literal(gate.display_name)} | {markdown.literal(gate.conclusion or gate.status)} | "
+             f"{duration(at) if (at := board.gate_seconds(gate)) is not None else 'unknown'} |" for gate in report.required_gates]
+    if gates:
+        table += ["| Required check | Result | Done at |", "|:--|:--|--:|", *gates, ""]
+    if board.skipped:
+        names = ", ".join(markdown.literal(short(job.name)) for job in board.skipped[:LISTED_JOBS])
+        more = f" and {len(board.skipped) - LISTED_JOBS} more" if len(board.skipped) > LISTED_JOBS else ""
+        table += [f"**Not run:** {names}{more}. GitHub records that a job was skipped, not which condition did it.", ""]
+    problems = ([f"> Collection unavailable: {'; '.join(markdown.inline(error) for error in report.collection_errors)}", ""]
+                if report.collection_status == CollectionStatus.UNAVAILABLE else
+                [f"> Partial snapshot: {'; '.join(report.collection_errors)}", ""] if report.collection_errors else [])
+    timeline = [*render_timeline(report), *_critical_path(report)]
+    return "\n".join(_details(title, [
+        *table, *problems,
+        *(_details("Timeline and critical path", timeline) if timeline else []),
+        *_step_details(report), *_prerequisites(report)]))
+
+
+def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
+    """Why these tests and lanes: changed paths, and the earlier passes that were reused."""
+    files, rested = board.selected_files, sum(lane.outcome == "rested" for lane in board.lanes)
+    facts = [*([f"{files[0]:,} of {files[1]:,} files selected"] if files else []),
+             *([f"{rested} of {count(len(board.lanes), 'lane')} rested"] if board.record is not None else
+               [f"{count(rested, 'lane')} rested"] if rested else [])]
+    body = []
     if report.work_selection is not None:
-        selection_details.append(work_selection.render_work_selection(report.work_selection))
+        body.append(work_selection.render_work_selection(report.work_selection))
     if report.test_selection is not None:
-        selection_details.append(optional_selection.render(report.test_selection, report.provenance.repository))
+        body.append(optional_selection.render(report.test_selection, report.provenance.repository))
     if report.lane_selection is not None:
-        selection_details.append(optional_selection.render(report.lane_selection, report.provenance.repository, lanes=True))
-    sections = [markdown.report_section("Selection and execution",
-                [],
-                ["Selected is the plan; executed is observed; reused requires a receipt. Units can differ.", "",
-                 "When executed is shown in jobs, it counts started jobs in this attempt and includes setup, checks and reporting. "
-                 "Measured shards count child processes, including failed ones; neither count asserts test success.", "",
-                 *(selection_details or ["No selection plan was recorded. Execution uses the available observations above."])],
-                metrics=_work_badges(report))]
-    impact = [render_impact(report.measured_impact, report.provenance.repository)] if report.measured_impact else []
-    attempts = []
+        body.append(optional_selection.render(report.lane_selection, report.provenance.repository, lanes=True))
+    return "\n".join(_details(f"Test plan: {', '.join(facts) or 'none recorded'}", [
+        *(body or ["No selection plan was recorded.", ""]), render_avoided_work(report)]))
+
+
+def _runners_fold(report: CiObservabilityReportV1) -> str:
+    """Where runner time went: shards, processors, providers and cost."""
+    from ci_esta.ci_observability import allocation
+
+    if report.collection_status == CollectionStatus.UNAVAILABLE:
+        title, body = "Runners: no measurements", ["CI timing and cost are unavailable; no runner usage estimate is shown.", ""]
+    else:
+        title = f"Runners: {_runner_time(report.runner_cost)} of runner time, {_estimated_cost(report)}"
+        body = []
     if len(report.runner_cost.billed_attempts) > 1:
         current = sum(job.wall_seconds or 0 for job in report.billing_jobs
                       if (job.parent_run_attempt or job.run_attempt) == report.provenance.run_attempt)
         prior = report.runner_cost.raw_runner_seconds - current
-        attempts = [f"Latest attempt: **{format_seconds(current)} runner time**. "
-                    f"Earlier attempts: **{format_seconds(prior)}**. "
-                    "The runner badge includes all attempts; CI gates passed describes the latest attempt.", ""]
-    sharding = render_sharding(report)
-    from ci_esta.ci_observability import allocation
-    runner_sizing = allocation.section(report.billing_jobs, report=report)
+        body += [f"Latest attempt: **{format_seconds(current)} runner time**. "
+                 f"Earlier attempts: **{format_seconds(prior)}**. The total covers all attempts.", ""]
+    if sharding := render_sharding(report):
+        body.append(sharding)
     for data in read_evidence(report):
-        sections += data.section(report.billing_jobs)
-    sections += [render_avoided_work(report), *([sharding] if sharding else []), *runner_sizing,
-                 markdown.report_section("CI time and cost", [],
-                                         ["Configured CI gates only. Reviews, draft status, conflicts and deployment decisions are not assessed.", "",
-                                          ("Runner time is elapsed usage. Estimates follow each provider’s billing rules."
-                                           if _billing_plugins(report.runner_cost) else
-                                           "Runner minutes use per-job rounding; cost is an estimate."), "",
-                                          *attempts, *impact, *_latency_lines(report)],
-                                         metrics=[_readiness(report) or brand.unavailable("CI gates passed"),
-                                                  *_cost_badges(report)])]
-    body = "\n---\n\n".join(sections)
-    return "\n".join([*_header(report), body, "", "---", "", *_footer(report, marker)])
+        body += data.section(report.billing_jobs)
+    body += allocation.section(report.billing_jobs, report=report)
+    if report.collection_status != CollectionStatus.UNAVAILABLE:
+        body += [*_overlap(report), *_cost_details(report)]
+    if report.measured_impact:
+        body.append(render_impact(report.measured_impact, report.provenance.repository))
+    # The shard and cache sections already show these two.
+    signals = [signal for signal in report.repository_signals if signal.key not in {PYTEST_TIMING_SIGNAL, "mean_docker_cache_hit"}]
+    body += [f"_{markdown.inline(signal.label)}: {markdown.inline(signal.value)}._" for signal in signals]
+    return "\n".join(_details(title, body))
 
 
-def _footer(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> list[str]:
-    run = report.provenance.run_id
+def _footer(report: CiObservabilityReportV1, board: Board, marker: str) -> list[str]:
+    source, cost = report.provenance, report.runner_cost
     # Keep the JSON lossless while preventing gate names from closing the hidden comment.
     snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
-    return [
-        "<sub>Savings across selection, reuse, and caching are not additive.</sub><br>",
-        f"<sub>{brand.mark()} [{brand.CI_ESTA}]({brand.CI_ESTA_URL}) · {brand.TAGLINE}</sub><br>",
-        f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->",
-        marker,
-        f"<sub>[Reading this report]({brand.CI_ESTA_DOCS_URL}) "
-        f"· [run {run}](https://github.com/{report.provenance.repository}/actions/runs/{run}) "
-        f"· schema `{report.schema_version}`</sub>",
+    facts = ["The full report replaces this when CI finishes."] if board.state is State.RUNNING else (
+        [] if report.collection_status == CollectionStatus.UNAVAILABLE else
+        [f"{format_seconds(cost.raw_runner_seconds)} of runner time, {_estimated_cost(report)}"])
+    facts += [
+        *([markdown.literal(source.workflow_name)] if source.workflow_name else []),
+        f'<a href="https://github.com/{source.repository}/actions/runs/{source.run_id}">run {source.run_id}</a>, '
+        f"attempt {source.run_attempt}",
+        f"<code>{source.head_sha[:7]}</code>",
+        f'<a href="{brand.CI_ESTA_DOCS_URL}">how to read this</a>',
+        f'<a href="{brand.CI_ESTA_URL}">{brand.CI_ESTA}</a>: let proven work rest',
     ]
-
-
-def _readiness_label(report: CiObservabilityReportV1) -> str:
-    if report.collection_status == CollectionStatus.UNAVAILABLE:
-        return "timing unavailable"
-    return (
-        "blocked"
-        if any(gate.conclusion not in (None, "success") for gate in report.required_gates)
-        else "gates running"
-    )
-
-
-def _latency_table(report: CiObservabilityReportV1) -> list[str]:
-    """One row with the numbers a reader looks for; the rest of the section is detail."""
-    cost = report.runner_cost
-    gates = report.attempt_elapsed_seconds
-    admission = report.workflow_job_admission_delay_seconds
-    longest, longest_name = report.longest_latest_job_seconds, report.longest_latest_job_name
-    columns = [
-        ("Workflow", ":--", markdown.cell(report.provenance.workflow_name or "")),
-        ("CI gates passed", "--:", format_seconds(gates) if gates is not None else _readiness_label(report)),
-        ("First runner", "--:", f"after {format_seconds(admission)}" if admission is not None else ""),
-        (
-            "Longest runner wait",
-            ":--",
-            f"{markdown.cell(report.longest_job_queue_name)} · {format_seconds(report.longest_job_queue_seconds)}"
-            if report.longest_job_queue_seconds and report.longest_job_queue_name is not None
-            else "",
-        ),
-        (
-            "Longest job",
-            ":--",
-            f"{markdown.cell(longest_name)} · {format_seconds(longest)}"
-            if longest is not None and longest_name is not None
-            else "",
-        ),
-        ("Runner time", "--:", _runner_time(cost)),
-        ("Cost", "--:", f"${_format_usd(cost.estimated_cost_usd)}" if cost.estimated_cost_usd is not None else "—"),
-    ]
-    shown = [column for column in columns if column[2]]
-    return [
-        "| " + " | ".join(header for header, _, _ in shown) + " |",
-        "|" + "|".join(align for _, align, _ in shown) + "|",
-        "| " + " | ".join(value for _, _, value in shown) + " |",
-        "",
-    ]
+    return ["", f"<sub>{' · '.join(facts)}</sub>", "", f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->", marker]
 
 
 def _critical_path(report: CiObservabilityReportV1) -> list[str]:
@@ -953,43 +876,6 @@ def _prerequisites(report: CiObservabilityReportV1) -> list[str]:
 
 def _details(summary: str, body: list[str]) -> list[str]:
     return ["<details>", f"<summary>{summary}</summary>", "", *body, "", "</details>", ""]
-
-
-def _latency_lines(report: CiObservabilityReportV1) -> list[str]:
-    """
-    Latency and cost: one summary row, the timeline, then detail behind expanders.
-
-    The pytest timing signal is left out beside a test-selection section, which shows the same
-    wall and test time in its own summary row.
-    """
-    signals = [
-        signal
-        for signal in report.repository_signals
-        if signal.key not in {PYTEST_TIMING_SIGNAL, "mean_docker_cache_hit"}
-    ]
-    if report.collection_status == CollectionStatus.UNAVAILABLE:
-        return [
-            "CI timing and cost are unavailable; no runner usage estimate is shown.",
-            "",
-            *(f"_{markdown.inline(signal.label)}: {markdown.inline(signal.value)}._" for signal in signals),
-            "",
-            "> Collection unavailable: " + "; ".join(markdown.inline(error) for error in report.collection_errors),
-        ]
-    lines = [
-        *_latency_table(report),
-        *_overlap(report),
-        *_details("Timeline and critical path", [*render_timeline(report), *_critical_path(report)]),
-        *_cost_details(report),
-        *_step_details(report),
-        *_prerequisites(report),
-        *(f"_{markdown.inline(signal.label)}: {markdown.inline(signal.value)}._" for signal in signals),
-        *([""] if signals else []),
-    ]
-    if report.collection_errors:
-        lines.append("> Partial snapshot: " + "; ".join(report.collection_errors))
-    while lines and not lines[-1]:
-        lines.pop()
-    return lines
 
 
 def render_prometheus(report: CiObservabilityReportV1) -> str:

@@ -298,7 +298,7 @@ def _format_spread(seconds: float) -> str:
     return f"{int(rounded)}s" if rounded == int(rounded) else f"{rounded:.1f}s"
 
 
-def _staggered(pool: ShardPoolMeasurement) -> bool:
+def staggered(pool: ShardPoolMeasurement) -> bool:
     starts = [shard.start_seconds for shard in pool.shards]
     return max(starts) - min(starts) > 1.0
 
@@ -361,7 +361,7 @@ def _shard_balance_summary(
         for pool in pools:
             candidates = shard_pool_jobs(pool, report)
             matched = candidates[0] if len(candidates) == 1 else None
-            if matched is None or matched.conclusion != "success" or _staggered(pool):
+            if matched is None or matched.conclusion != "success" or staggered(pool):
                 continue
             gain_pct = _pool_rebalance_net_gain(pool, matched)
             if gain_pct is not None and meets_opportunity_threshold(gain_pct):
@@ -393,7 +393,7 @@ def _shard_balance_summary(
     if opportunities:
         _, best_gain = max(opportunities, key=lambda item: item[1])
         title = f"Shard balance · 🟡 Uneven finish · {format_up_to_pct(best_gain)} faster"
-    elif any(_staggered(pool) for pool in pools):
+    elif any(staggered(pool) for pool in pools):
         title = "Shard balance · ⚪ Staggered starts"
     elif all(len(pool.shards) == 1 for pool in pools):
         title = "Shard balance · ⚪ Single shard" if total_shards == 1 else "Shard balance · ⚪ One shard per pool"

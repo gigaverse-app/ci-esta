@@ -57,6 +57,16 @@ def inline(value: str) -> str:
     return escaped
 
 
+def literal(value: str) -> str:
+    """
+    Text anywhere on the board, inside HTML or Markdown: every mark becomes a character reference.
+
+    A reference still mentions people and links bare URLs, so a zero-width space breaks those too.
+    """
+    value = re.sub(r"(?<=:)(?=//)|(?<=@)|(?<=#)(?=\d)|(?<=www)(?=\.)", "\u200b", " ".join(value.split()))
+    return re.sub(r"[^\w\s.,\u0080-\uffff-]|_", lambda match: f"&#{ord(match[0])};", value)
+
+
 def plain_cell(value: str) -> str:
     """Literal text in tables where Markdown formatting is never intended."""
     return inline(escape(value, quote=False)).replace("|", r"\|")
