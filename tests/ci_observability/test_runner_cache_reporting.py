@@ -14,7 +14,7 @@ from tests.ci_observability.efficiency_builders import report
 def test_the_runners_fold_names_runner_labels_without_decoding_a_billing_sku():
     measured = report(labels=["ubuntu-latest"], runner_name="GitHub Actions 123", runner_group_name="GitHub Actions")
     sticky = render_markdown(measured)
-    assert "Runners: `ubuntu-latest`" in sticky.split("<summary>Runners")[1]
+    assert "| `ubuntu-latest` | GitHub per-minute |" in sticky.split("<summary>Runners")[1]
     assert "`GitHub Actions 123` / `GitHub Actions`" in sticky
     assert measured.latest_attempt_jobs[0].runner_name == "GitHub Actions 123"
 

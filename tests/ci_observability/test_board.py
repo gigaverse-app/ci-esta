@@ -403,3 +403,17 @@ def test_a_pass_with_a_failed_optional_job_names_it_at_the_top() -> None:
     sticky = visible(page([*PASSED, job("Docs", 60, 70, 80, conclusion="failure")]))
     top = sticky.split("<table>")[0]
     assert "Passed in 3m 14s" in top and ">Docs</a> failed, but it is not a required check" in top
+
+
+def test_the_job_writing_the_page_is_not_drawn_as_running() -> None:
+    writer = job("Publish the report", 124, 130)
+    sticky = page([*PASSED, writer], needs=NEEDS, publisher=writer.id)
+    assert headline(sticky).startswith("Passed in")
+    assert "Publish the report" not in sticky.split("<summary>Test plan")[0]
+
+
+def test_a_job_that_never_ran_is_not_part_of_the_drawn_critical_path() -> None:
+    skipped = job("Admit release", 0, conclusion="skipped")
+    sticky = page([skipped, *PASSED], needs={**NEEDS, "Plan": ["Admit release"], "Admit release": []})
+    line = next(line for line in sticky.splitlines() if "<strong>Critical path (" in line)
+    assert "<code>Plan</code>" in line and "Admit release" not in line

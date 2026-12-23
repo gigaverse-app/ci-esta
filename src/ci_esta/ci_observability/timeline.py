@@ -208,7 +208,9 @@ def render_waterfall(
             )
         else:
             delay_detail = f"{format_seconds(breakdown.total_delay_seconds)} waiting/scheduling"
-        path_text = " → ".join(markdown.html_code(short_job_name(name)) for name in breakdown.observed_path)
+        not_run = {job.name for job in report.latest_attempt_jobs if job.conclusion == "skipped"}
+        path_text = " → ".join(
+            markdown.html_code(short_job_name(name)) for name in breakdown.observed_path if name not in not_run)
         lines.append(
             f"<sub><strong>Critical path ({format_seconds(breakdown.observed_elapsed_seconds)}):</strong> "
             f"{format_seconds(breakdown.execution_seconds)} execution, {delay_detail} · {path_text}.</sub>"

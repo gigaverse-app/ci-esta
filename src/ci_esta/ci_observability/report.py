@@ -567,7 +567,9 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     idle = [job for job in board.skipped if job not in rested]
     title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(rested)} rested" if rested else "") + (
         f", {len(idle)} not run" if idle else "")
-    table = render_waterfall(report)
+    # The job writing this page is still running; its row would be wrong as soon as it is read.
+    unfinished = {job.job_id for job in report.latest_attempt_jobs if job.status != "completed"}
+    table = render_waterfall(report, exclude_job_ids=unfinished)
     gates = [f"| {markdown.literal(gate.display_name)} | {markdown.literal(gate.conclusion or gate.status)} | "
              f"{duration(at) if (at := board.gate_seconds(gate)) is not None else 'unknown'} |" for gate in report.required_gates]
     if gates:
@@ -579,7 +581,7 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     problems = ([f"> Collection unavailable: {'; '.join(markdown.inline(error) for error in report.collection_errors)}", ""]
                 if report.collection_status == CollectionStatus.UNAVAILABLE else
                 [f"> Partial snapshot: {'; '.join(report.collection_errors)}", ""] if report.collection_errors else [])
-    path, steps = _critical_path(report), render_slow_steps(report)
+    path, steps = _critical_path(report), render_slow_steps(report, exclude_job_ids=unfinished)
     return "\n".join(_details(title, [
         *table, "", *problems,
         *(_details("Slowest steps", [*steps, ""]) if steps else []),
@@ -604,9 +606,8 @@ def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
 
 
 def _runner_summary(report: CiObservabilityReportV1) -> list[str]:
-    """The runners this attempt used, and what a native test runner says it saw there."""
-    labels = sorted({label for job in report.latest_attempt_jobs for label in job.runner_labels})
-    parts = ["Runners: " + ", ".join(markdown.code(label) for label in labels)] if labels else []
+    """The machine a native test runner says it saw."""
+    parts = []
     for decision in report.work_selection.decisions if report.work_selection is not None else []:
         execution = decision.execution
         if execution is None:
@@ -668,11 +669,8 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
         return [f"Critical path unavailable: {markdown.cell(path.reason)}", ""]
     idle = {job.name for job in report.latest_attempt_jobs if job.conclusion == "skipped"}
     return [
-        f"Observed dependency chain ({format_seconds(path.elapsed_seconds)}): "
-        + " → ".join(markdown.cell(name) for name in path.observed_path),
-        "",
-        f"Execution-only CPM ({format_seconds(path.execution_seconds)}): "
-        + " → ".join(markdown.cell(name) for name in path.execution_path),
+        f"Execution alone, without the waits ({format_seconds(path.execution_seconds)}): "
+        + " → ".join(markdown.cell(name) for name in path.execution_path if name not in idle),
         "",
         "| Job | Execution (s) | Delay after prerequisites (s) | Execution slack (s) |",
         "| --- | ---: | ---: | ---: |",
