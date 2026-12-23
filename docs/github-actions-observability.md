@@ -278,7 +278,9 @@ Install these inputs only after the release containing them is available at
 branch; changing a PR branch does not update that observer until merge.
 
 The board's drawings live in [`docs/assets/board`](assets/board/). Comments already posted
-load them from `main`, so give a changed drawing a new name and leave the old file in place.
+load them from `main`, so a restyled drawing reaches them too: keep its meaning, or give it a new
+name and leave the old file in place. The tiles and icons share the logo's shape: a rounded square
+with one thick white mark.
 
 ### Execution measurements
 

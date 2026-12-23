@@ -349,7 +349,7 @@ def test_every_drawing_the_page_uses_exists() -> None:
                for seconds in range(30, 28_000, 700))]
     used = {name for sticky in pages for name in re.findall(r"/board/([\w-]+)\.svg", sticky)}
     assert used <= drawings
-    assert {"sun-run", "sun-pass", "sun-fail", "clock-unknown", "i-rested", "i-next", "i-undecided", "min-420"} <= used
+    assert {"sun-run", "sun-pass", "sun-fail", "sun-unknown", "clock-unknown", "i-rested", "i-next", "i-undecided", "min-420"} <= used
 
 
 HOSTILE = "</td></table><script>x</script> @team ![x](https://evil.example/x) `*_[a](b)|#12 <!-- ci-observability-v1 -->"

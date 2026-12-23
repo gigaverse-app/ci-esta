@@ -676,7 +676,7 @@ class Board:
             timed = self.verdict.at is not None
             verdict = (f"{self.verdict.owner} {self.verdict.outcome} at", duration(self.verdict.at)) if timed else (self.verdict.owner, self.verdict.outcome)
         else:
-            verdict = ("CI gates", "not confirmed")
+            verdict = ("CI", "not confirmed")
         color = {State.PASSED: brand.GREEN, State.FAILED: brand.RED}.get(self.state, brand.AMBER)
         badges = [brand.badge(*verdict, color), *selected]
         if self.report.collection_status is CollectionStatus.UNAVAILABLE:
@@ -695,8 +695,8 @@ class Board:
         return [brand.banner(), "", " ".join(self._badges()), "", *self._board()]
 
     def _board(self) -> list[str]:
-        mascot = {State.PASSED: "sun-pass", State.FAILED: "sun-fail"}.get(self.state, "sun-run")
-        title = f"<h3>{image(mascot, 40, alt='CI-esta')} {self.headline()}</h3>"
+        tile = {State.PASSED: "sun-pass", State.FAILED: "sun-fail", State.RUNNING: "sun-run"}.get(self.state, "sun-unknown")
+        title = f"<h3>{image(tile, 32, alt='CI-esta')} {self.headline()}</h3>"
         lead = "<br>".join(self.lead())
         plan = [*self.test_rows(), *self.lane_rows()]
         if self.state is State.RUNNING:
