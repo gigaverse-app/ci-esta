@@ -107,8 +107,8 @@ Test unit behavior · runner, at step `Run the planned shards`. Required check f
 +------------------------------------------------------------------+
 > Checks      every job, its times and slowest steps
 > Test plan   why these tests and lanes, and the receipts behind them
-> Runners     sizes, shard balance, caches and cost
-runner time and estimated cost · workflow · run, attempt, commit
+> Runners     runner time and estimated cost, sizes, shard balance, caches
+workflow · run, attempt, commit
 ```
 
 | Moment | Headline | Body |

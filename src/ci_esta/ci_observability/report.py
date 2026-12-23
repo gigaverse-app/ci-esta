@@ -653,13 +653,11 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
 
 
 def _footer(report: CiObservabilityReportV1, board: Board, marker: str) -> list[str]:
-    source, cost = report.provenance, report.runner_cost
+    source = report.provenance
     # Keep the JSON lossless while preventing gate names from closing the hidden comment.
     snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
-    facts = ["The full report replaces this when CI finishes."] if board.state is State.RUNNING else (
-        [] if report.collection_status == CollectionStatus.UNAVAILABLE else
-        [f"{format_seconds(cost.raw_runner_seconds)} of runner time, {_estimated_cost(report)}"])
-    facts += [
+    facts = [
+        *(["The full report replaces this when CI finishes."] if board.state is State.RUNNING else []),
         *([markdown.literal(source.workflow_name)] if source.workflow_name else []),
         f'<a href="https://github.com/{source.repository}/actions/runs/{source.run_id}">run {source.run_id}</a>, '
         f"attempt {source.run_attempt}",

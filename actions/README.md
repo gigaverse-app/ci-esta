@@ -86,8 +86,8 @@ job names, matrix size, and step ordering are never accounting keys.
 Run it on an existing off-path host. See
 [`docs/github-actions-observability.md`](../docs/github-actions-observability.md) for the versioned
 data, timing, cost, graph, metric, and failure contracts. When the run's
-`test-impact` action uploaded a selection explanation, the sticky opens with a
-test-selection section; consumers pass nothing extra for it.
+`test-impact` action uploaded a selection explanation, the sticky shows it in its Tests row and
+Test plan fold; consumers pass nothing extra for it.
 
 ## `reuse-ecr-image`
 
