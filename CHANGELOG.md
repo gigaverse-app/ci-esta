@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.54.0](https://github.com/gigaverse-app/ci-esta/compare/v1.53.0...v1.54.0) (2026-12-23)
+
+
+### Features
+
+* **adoption:** warn about hand-written lists that decide whether a check runs ([#408](https://github.com/gigaverse-app/ci-esta/issues/408)) ([6282502](https://github.com/gigaverse-app/ci-esta/commit/62825020ea57918c9a455e992fd806a5c61d6a3e))
+* **report:** one board from start to finish ([#405](https://github.com/gigaverse-app/ci-esta/issues/405)) ([710b5ad](https://github.com/gigaverse-app/ci-esta/commit/710b5ad45373157cef345461c47c7f9940cae23f))
+* **report:** predicted duration and clearer diagnostic folds ([#404](https://github.com/gigaverse-app/ci-esta/issues/404)) ([28d483f](https://github.com/gigaverse-app/ci-esta/commit/28d483f80cf749bb15100cf6d052b8cc00cc97b8))
+* **reuse:** publish why each lane rested or ran ([#403](https://github.com/gigaverse-app/ci-esta/issues/403)) ([b986443](https://github.com/gigaverse-app/ci-esta/commit/b986443a7344ec06e23fb0fc828b6221ad40510c))
+
+
+### Bug fixes
+
+* **ci:** run the quint lane when anything it imports changes ([#406](https://github.com/gigaverse-app/ci-esta/issues/406)) ([80051e0](https://github.com/gigaverse-app/ci-esta/commit/80051e0e81b95c8327b5c07f2eac352b7947fba5))
+* **report:** say "1 lane reused" ([#409](https://github.com/gigaverse-app/ci-esta/issues/409)) ([80e3ada](https://github.com/gigaverse-app/ci-esta/commit/80e3adaf8d59dade7f516c08634c198b48280ae8))
+
 ## [1.53.0](https://github.com/gigaverse-app/ci-esta/compare/v1.52.2...v1.53.0) (2026-12-22)
 
 
