@@ -57,6 +57,7 @@ jobs:
           commit-sha: ${{ github.event.pull_request.head.sha }}
           pull-request-number: ${{ github.event.pull_request.number }}
           append-summary: false
+          required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
           sticky-phase: start
 
   report-plan:
@@ -78,6 +79,7 @@ jobs:
           commit-sha: ${{ github.event.pull_request.head.sha }}
           pull-request-number: ${{ github.event.pull_request.number }}
           append-summary: false
+          required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
           sticky-phase: plan
 
   report-finished:

@@ -53,9 +53,12 @@ those children took.
 
 The [CI workflow](../.github/workflows/ci.yml) publishes one comment in stages.
 For same-repository PRs, give only the reporting jobs PR write access. Pass
-the PR head SHA and number to `actions/ci-observability`. Run `sticky-phase: start`
-independently and `sticky-phase: plan` after the planner. Those two calls only
-update the comment. Leave the input empty for a full report. A reporter inside
+the PR head SHA and number to `actions/ci-observability`. Run `sticky-phase: start` independently and `sticky-phase: plan` after the planner.
+Pass `required-gates-json` (with `actions_job` selectors) to those jobs so the
+start and plan updates can predict the 10th-90th percentile duration range from
+earlier gate completions; without required gate names, prediction declines with
+`No prediction yet`. Those two calls only update the comment. Leave the input
+empty for a full report. A reporter inside
 the measured run identifies itself by GitHub check ID, falling back to a
 unique active runner when the ID is absent. If needed, `publisher-job`
 overrides detection with an exact unique job display name.

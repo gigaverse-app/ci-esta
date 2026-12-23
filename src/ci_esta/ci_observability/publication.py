@@ -9,6 +9,7 @@ from ci_esta.ci_observability.lane_decisions import LaneRecord
 from ci_esta.ci_observability.models import StickyPhase, StickySnapshotV1
 
 if TYPE_CHECKING:
+    from ci_esta.ci_observability.prediction import Prediction
     from ci_esta.ci_observability.python_selection_models import SelectionSectionV1
 
 _REASONS = {
@@ -25,12 +26,19 @@ _REASONS = {
 
 def render_update(repository: str, snapshot: StickySnapshotV1, marker: str, *,
                   record: LaneRecord | None = None, selection: SelectionSectionV1 | None = None,
+                  prediction: Prediction | None = None, exceeded: bool = False,
                   cancelled: bool = False) -> str:
     url = f"https://github.com/{repository}/actions/runs/{snapshot.run_id}"
     title = "CI cancelled" if cancelled else "CI in progress"
     lines = [f"### {brand.mark()} {title}", ""]
     if not cancelled:
-        lines += ["No prediction yet.", ""]
+        if prediction is not None and prediction.available:
+            if exceeded:
+                lines += [f"{prediction.summary_text(exceeded=True)}.", ""]
+            else:
+                lines += [prediction.summary_text(), f"<sub>{prediction.basis_text()}</sub>", ""]
+        else:
+            lines += ["No prediction yet.", ""]
         if snapshot.phase == StickyPhase.START:
             lines.append("Waiting for the validation plan.")
         else:
