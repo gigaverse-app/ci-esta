@@ -98,7 +98,7 @@ def test_a_narrowed_selection_leads_with_time_saved_and_its_funnel() -> None:
     assert "| Ran | Wall |" not in markdown
     assert f"{APP_FACTORY_TESTS} of these come through `{APP_FACTORY}`." in markdown
     # The floor doesn't touch, change or inflate this PR's selection, so it isn't shown.
-    assert summaries(markdown) == [f"{WORTH_OPENING}Why these {SELECTED} tests?"]
+    assert summaries(markdown) == [f"{WORTH_OPENING}Why these {SELECTED} test files?"]
     assert "Startup floor" not in markdown
     assert f"| ↳ via `{FIXTURES}` | {FIXTURE_TESTS} |" in markdown
     assert f"Import path: `{APP_FACTORY}:{APP_FACTORY_LINE}` → `{BILLING}`" in markdown
@@ -159,7 +159,7 @@ def test_a_full_suite_saves_nothing_and_blames_the_startup_floor() -> None:
     assert "less summed test time" not in markdown
     assert "they're in the startup floor" in markdown
     assert summaries(markdown) == [
-        f"{WORTH_OPENING}Why all 1,087 tests?",
+        f"{WORTH_OPENING}Why all 1,087 test files?",
         f"{WORTH_OPENING}Startup floor: {FLOOR_FILES} files nearly every test loads · unchanged",
     ]
     assert f"**Your change is in the floor:** `{BILLING}`, so nearly every test ran." in markdown
@@ -271,7 +271,9 @@ def test_a_run_slower_than_the_full_suite_saved_nothing() -> None:
     assert full_suite_seconds is not None
     slower = FULL_SUITE_TIMINGS.model_copy(update={"total_test_seconds": full_suite_seconds * 2})
 
-    assert "0% less summed test time" in render(explanation(), slower, REFERENCES)
+    assert "100% more summed test time (51m 28s against 25m 44s)" in render(explanation(), slower, REFERENCES)
+    same = FULL_SUITE_TIMINGS.model_copy(update={"total_test_seconds": full_suite_seconds + 1})
+    assert "the same summed test time (25m 45s against 25m 44s)" in render(explanation(), same, REFERENCES)
 
 
 def test_the_saving_is_against_the_median_of_recent_full_suite_runs() -> None:
@@ -286,7 +288,7 @@ def test_the_saving_is_against_the_median_of_recent_full_suite_runs() -> None:
     markdown = render(explanation(), AI_TIMINGS, [newest, *older])
 
     assert (
-        f"<sub>Saved is against the median of 3 full-suite runs (newest: run {newest.run_id}, "
+        f"<sub>Compared with the median of 3 full-suite runs (newest: run {newest.run_id}, "
         "2026-09-30): 25m 44s test time, 3m 33s wall.</sub>"
     ) in markdown
     linked = render_selection_section(
@@ -308,7 +310,7 @@ def test_the_saving_is_against_the_median_of_recent_full_suite_runs() -> None:
 def test_no_reference_note_when_nothing_is_compared_against_it(
     pytest_timing: PytestTimingMetadata | None, selection: SelectionExplanation
 ) -> None:
-    assert "Saved is against" not in render(selection, pytest_timing, REFERENCES)
+    assert "Compared with" not in render(selection, pytest_timing, REFERENCES)
 
 
 def test_an_empty_selection_says_nothing_depends_on_the_change() -> None:
@@ -558,7 +560,7 @@ def test_the_why_expander_tabulates_each_changed_file_and_gives_its_hub_the_fix(
     assert (f"| `{CHANGE}` | {CHANGE_TESTS} | {CHANGE_OWN} | {CHANGE_DIRECT} | `{HUB}` · {HUB_TESTS} |") in markdown
     assert f"- `{HUB}`: a declared dependency" in markdown
     # A hub carrying most of the selection makes the expander worth opening.
-    assert summaries(markdown)[0] == f"{WORTH_OPENING}Why these {CHANGE_TESTS} tests?"
+    assert summaries(markdown)[0] == f"{WORTH_OPENING}Why these {CHANGE_TESTS} test files?"
 
 
 def test_a_change_its_tests_import_directly_is_called_its_real_users() -> None:
@@ -595,7 +597,7 @@ def test_a_change_in_the_floor_still_says_what_would_run_without_it() -> None:
 def test_an_empty_saving_explains_that_no_full_suite_reference_exists_yet() -> None:
     markdown = render(explanation(), AI_TIMINGS, [])
 
-    assert "Saved needs a full-suite reference, and this repository has none yet" in markdown
+    assert "Comparing test time needs a full-suite reference, and this repository has none yet" in markdown
 
 
 def test_a_hub_carrying_a_handful_of_tests_gets_no_fix() -> None:
