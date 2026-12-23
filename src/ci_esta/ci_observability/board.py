@@ -513,7 +513,7 @@ class Board:
     def _legend(self, body: str) -> str:
         says = (("finish", "set the finish time"), ("ran", "ran alongside" if self.path else "ran"),
                 ("failed", "failed"), ("wait", "waited for a runner"))
-        used = [f"{image(name, 22, 16)} {words}" for name, words in says if f"/{name}.svg" in body]
+        used = [f"{image(name, 22)} {words}" for name, words in says if f"/{name}.svg" in body]
         return f"<sub>{' &nbsp; '.join(used)}</sub>" if used else ""
 
     def render(self) -> list[str]:

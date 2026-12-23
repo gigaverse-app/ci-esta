@@ -7,7 +7,7 @@ from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-LANES_EXTENSION = "ci-esta.lanes"
+LANES_EXTENSION = "ci-esta/lanes/v1"
 PREDICTION_EXTENSION = "ci-esta.prediction"
 Model = TypeVar("Model", bound=BaseModel)
 

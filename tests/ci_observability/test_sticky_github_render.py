@@ -1,7 +1,7 @@
 """GFM escaping regressions observed in the live GitHub PR comment."""
 import re
 
-from ci_esta.ci_observability import brand, markdown
+from ci_esta.ci_observability import markdown
 
 
 def test_markdown_cell_preserves_code_span_backslashes_and_escapes_raw_html() -> None:
@@ -43,7 +43,7 @@ def test_markdown_report_section_and_html_code_collapse_newlines_in_summary() ->
         "Metrics\nTitle",
         [],
         ["Body"],
-        metrics=[brand.Badge("label\n\nx", "val\n\ny", brand.BLUE)],
+        metrics=[("val\n\ny", "label\n\nx")],
     )
     assert "Metrics Title" in metrics_section and "val  y" in metrics_section
     assert "\n" not in markdown.html_code("a\n\nb<c>&d")

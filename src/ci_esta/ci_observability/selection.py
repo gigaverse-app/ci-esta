@@ -24,7 +24,7 @@ from pytest_selective.impact_models import (
 )
 
 from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.brand import SELECTIVE_URL, Badge, quantity
+from ci_esta.ci_observability.brand import SELECTIVE_URL
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
 from ci_esta.ci_observability.models import SelectionSectionV1
 
@@ -121,12 +121,6 @@ def _test_share(section: SelectionSectionV1) -> float | None:
 
 def _saved(share: float | None) -> str | None:
     return None if share is None else f"{max(0, round((1 - share) * 100))}%"
-
-
-def badges(section: SelectionSectionV1) -> list[Badge]:
-    """The sticky's badges for file selection: what ran, and the saving when there is a baseline."""
-    explanation = section.explanation
-    return [quantity("selected", explanation.selected, explanation.total, "files")]
 
 
 def _one_funnel(explanation: SelectionExplanation) -> bool:
@@ -467,7 +461,7 @@ def render_selection_section(section: SelectionSectionV1, repository: str | None
     reason = "; ".join(explanation.selection_reasons)
     if not reason and explanation.forced_full:
         reason = "Full suite requested; the producer did not record the trigger"
-    summary = badges(section)[0].summary
+    summary = f"{explanation.selected:,} / {explanation.total:,} files selected"
     saved = _saved(_test_share(section))
     if saved is not None and not explanation.full_suite:
         summary += f" · {saved} less summed test time"

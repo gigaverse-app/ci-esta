@@ -10,10 +10,6 @@ from __future__ import annotations
 
 import re
 from html import escape
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ci_esta.ci_observability.brand import Badge
 
 LONGEST_BACKTICK_RUN = re.compile(r"`+")
 
@@ -99,19 +95,19 @@ def html_code(value: str) -> str:
 
 
 def report_section(title: str, facts: list[str], body: list[str], *, note: str = "",
-                   metrics: list[Badge] | None = None) -> str:
+                   metrics: list[tuple[str, str]] | None = None) -> str:
     """Keep titles and key figures visible while diagnostics stay closed.
 
     GitHub strips custom CSS and does not parse Markdown inside summary. Explicit
     HTML line breaks and emphasis preserve the approved hierarchy in real comments.
-    Facts are escaped plain text; only the diagnostic body accepts Markdown.
+    Metrics are (value, label) pairs. Facts are escaped plain text; only the diagnostic body accepts Markdown.
     """
     summary = [f"<summary><strong>{_summary_text(title)}</strong><br>"]
     if metrics is not None:
         # Inline HTML survives GitHub's sanitizer and wraps naturally on narrow
         # screens. Keep labels on the values' baseline; subscript lowers them.
         summary.append("&emsp;" + " · ".join(
-            f"<strong>{_summary_text(item.value)}</strong> {_summary_text(item.label)}" for item in metrics))
+            f"<strong>{_summary_text(value)}</strong> {_summary_text(label)}" for value, label in metrics))
     else:
         summary += ["<br>\n".join(f"&emsp;<strong>{_summary_text(fact)}</strong>" for fact in facts)]
     if note:

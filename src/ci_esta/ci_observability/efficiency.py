@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
-from ci_esta.ci_observability import brand, markdown
+from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.job_names import job_family
@@ -147,15 +147,15 @@ def reused_lane_count(report: CiObservabilityReportV1) -> int:
     return len({(lane.lane, job_family(lane.job)) for lane in reused_lanes(report)})
 
 
-def reuse_badge(report: CiObservabilityReportV1) -> brand.Badge:
+def _reused(report: CiObservabilityReportV1) -> tuple[str, str]:
     # Receipts and work decisions can describe the same work. Prefer measured
     # lanes, and never sum their count with provider work units.
     if any(isinstance(item, ReuseMeasurement) for item in report.measurements):
-        return brand.Badge("reused", f"{reused_lane_count(report)} lanes", brand.BLUE)
+        return f"{reused_lane_count(report)} lanes", "reused"
     if report.work_selection is not None:
         decisions = report.work_selection.decisions
-        return brand.quantity("reused", sum(item.decision == "reused" for item in decisions), len(decisions), "work units")
-    return brand.unavailable("reused")
+        return f"{sum(item.decision == 'reused' for item in decisions):,} / {len(decisions):,} work units", "reused"
+    return "unavailable", "reused"
 
 
 def cache_duration(seconds: float | None) -> str:
@@ -181,28 +181,28 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     operations = [item for item in report.measurements if isinstance(item, CacheOperationMeasurement)]
     counts = Counter(item.outcome for item in caches)
     known_reuse = any(isinstance(item, ReuseMeasurement) for item in report.measurements)
-    metrics = [reuse_badge(report)]
+    metrics = [_reused(report)]
     timed = [lane.source_seconds for lane in lanes if lane.source_seconds is not None]
     if timed:
-        metrics.append(brand.Badge("est. runner time avoided", f"≈{format_seconds(sum(timed))}", brand.BLUE))
+        metrics.append((f"≈{format_seconds(sum(timed))}", "est. runner time avoided"))
     lookups = sum(counts[key] for key in ("hit", "miss", "repaired"))
     if lookups:
-        metrics.append(brand.Badge("environment cache hits", f"{counts['hit']}/{lookups}", brand.BLUE))
+        metrics.append((f"{counts['hit']}/{lookups}", "environment cache hits"))
     if counts["disabled"]:
-        metrics.append(brand.Badge("environment caches", f"{counts['disabled']} disabled", brand.GREY))
+        metrics.append((f"{counts['disabled']} disabled", "environment caches"))
     if counts["unavailable"]:
-        metrics.append(brand.Badge("environment caches", f"{counts['unavailable']} unmeasured", brand.GREY))
+        metrics.append((f"{counts['unavailable']} unmeasured", "environment caches"))
     if not caches and not operations:
-        metrics.append(brand.Badge("environment caches", "not recorded", brand.GREY))
+        metrics.append(("not recorded", "environment caches"))
     if operations:
         hits = sum(item.outcome in {"exact-hit", "fallback-hit"} for item in operations)
         lookups = sum(item.outcome in {"exact-hit", "fallback-hit", "miss"} for item in operations)
         if lookups:
-            metrics.append(brand.Badge("cache restores", f"{hits}/{lookups}", brand.BLUE))
+            metrics.append((f"{hits}/{lookups}", "cache restores"))
         for outcome in ("skipped", "unavailable"):
             count = sum(item.outcome == outcome for item in operations)
             if count:
-                metrics.append(brand.Badge("caches", f"{count} {outcome}", brand.GREY))
+                metrics.append((f"{count} {outcome}", "caches"))
     body = ["#### Reused validation evidence", ""]
     if lanes:
         body += ["| Lane | Successful source | Source job duration |", "|:--|:--|--:|"]
@@ -264,7 +264,7 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     body += ["Cache time saved is unavailable without a comparable cold run."]
     images = [item for item in report.measurements if isinstance(item, ImageReuseMeasurement)]
     if images:
-        metrics.append(brand.Badge("verified image reuses", str(len(images)), brand.BLUE))
+        metrics.append((str(len(images)), "verified image reuses"))
         body += ["", "#### Image reuse", "", "| Job | Verified image digest |", "|:--|:--|",
                  *(f"| {markdown.cell(markdown.code(item.job))} | {markdown.code(item.digest)} |" for item in images),
                  "", "The source and target image digests matched. Build time avoided is unknown without a comparable build; "
