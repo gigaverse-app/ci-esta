@@ -676,7 +676,7 @@ class Board:
             timed = self.verdict.at is not None
             verdict = (f"{self.verdict.owner} {self.verdict.outcome} at", duration(self.verdict.at)) if timed else (self.verdict.owner, self.verdict.outcome)
         else:
-            verdict = ("CI gates", "not confirmed")
+            verdict = ("CI", "not confirmed")
         color = {State.PASSED: brand.GREEN, State.FAILED: brand.RED}.get(self.state, brand.AMBER)
         badges = [brand.badge(*verdict, color), *selected]
         if self.report.collection_status is CollectionStatus.UNAVAILABLE:
