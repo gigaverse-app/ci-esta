@@ -21,15 +21,18 @@ def body(run, **snapshot_fields):
 
 class Comments:
     """Mutable REST boundary; the production publisher owns every publication decision."""
-    def __init__(self, *comments, rival=None, fail_patch=False, author=AUTHOR):
+    def __init__(self, *comments, rival=None, fail_patch=False, author=AUTHOR, late=None):
         self.comments = {comment["id"]: comment for comment in comments}
         self.rival = rival
         self.fail_patch = fail_patch
         self.author = author
+        self.late = late  #: What another writer's edit leaves behind right after ours.
 
     def request(self, request):
         if request.url.path == "/user":
             return httpx.Response(200, json=self.author)
+        if request.method == "GET" and (found := request.url.path.rsplit("/", 1)[1]).isdigit():
+            return httpx.Response(200, json=self.comments[int(found)])
         if request.method == "GET":
             return httpx.Response(200, json=list(self.comments.values()))
         if request.method == "POST":
@@ -43,6 +46,8 @@ class Comments:
             if self.fail_patch:
                 return httpx.Response(503)
             self.comments[identifier].update(json.loads(request.content))
+            if self.late is not None:
+                self.comments[identifier]["body"], self.late = self.late, None
             return httpx.Response(200, json=self.comments[identifier])
         assert request.method == "DELETE"
         self.comments.pop(identifier, None)
@@ -158,6 +163,17 @@ def test_phase_precedes_count_configuration_and_time_but_yields_to_a_new_attempt
     assert list(api.comments) == [10] and api.comments[10]["body"] == body(101, phase="start")[0]
 
 
+def test_an_older_page_that_lands_on_top_of_a_newer_one_is_replaced_once():
+    plan, finish = body(100, phase="plan")[0], body(100)[0]
+    api = Comments(comment(1, 100, body=body(100, phase="start")[0]), late=plan)
+    api.publish(100)
+    assert api.comments[1]["body"] == finish
+    # A newer page that lands on top of an older one stays.
+    api = Comments(comment(1, 100, body=body(100, phase="start")[0]), late=finish)
+    api.publish(100, phase="plan")
+    assert api.comments[1]["body"] == finish
+
+
 def test_legacy_marker_is_terminal_and_snapshot_json_keeps_the_old_strict_schema():
     old = body(100)[0].rsplit("\n", 1)[0]
     api = Comments(comment(1, 100, body=old))
@@ -168,10 +184,10 @@ def test_legacy_marker_is_terminal_and_snapshot_json_keeps_the_old_strict_schema
     }
 
 
-@pytest.mark.parametrize("condition", ["pushed", "rerun", "completed", "live"])
+@pytest.mark.parametrize("condition", ["pushed", "rerun", "completed", "live", "finished"])
 def test_write_boundary_rechecks_pr_and_current_attempt_before_creating_sticky(condition):
     api = Comments()
-    content, snapshot = body(100, phase="plan")
+    content, snapshot = body(100, phase="finished" if condition == "finished" else "plan")
     stamp = snapshot.observed_at.isoformat()
     head = "a" * 40
 
@@ -179,7 +195,7 @@ def test_write_boundary_rechecks_pr_and_current_attempt_before_creating_sticky(c
         if route.url.path.endswith("/actions/runs/100"):
             return httpx.Response(200, json={
                 "id": 100, "name": "CI", "run_attempt": 2 if condition == "rerun" else 1,
-                "head_sha": head, "created_at": stamp, "status": "completed" if condition == "completed" else "in_progress",
+                "head_sha": head, "created_at": stamp, "status": "completed" if condition in ("completed", "finished") else "in_progress",
             })
         if route.url.path.endswith("/pulls/7"):
             ref = {"sha": "b" * 40 if condition == "pushed" else head, "ref": "topic", "repo": None}
@@ -189,7 +205,7 @@ def test_write_boundary_rechecks_pr_and_current_attempt_before_creating_sticky(c
     client = GitHubActionsClient("example/repo", "token", transport=httpx.MockTransport(request))
     try:
         identifier = client.upsert_sticky(7, MARKER, content, snapshot, head_sha=head)
-        assert identifier == (10 if condition == "live" else None)
-        assert len(api.comments) == int(condition == "live")
+        assert identifier == (10 if condition in ("live", "finished") else None)
+        assert len(api.comments) == int(condition in ("live", "finished"))
     finally:
         client.close()

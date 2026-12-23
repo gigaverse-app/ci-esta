@@ -363,8 +363,12 @@ def _usual_time(client: GitHubActionsClient, config: ActionConfig, run: GitHubRu
     started = run.run_started_at if run.run_attempt > 1 and run.run_started_at else run.created_at
     workflow = run.workflow_id or (Path(run.path).name if run.path else None)
     gates = tuple(gate.job_name for gate in config.gate_selectors if isinstance(gate, ActionsJobGateSelectorV1) and gate.job_name)
-    usual = Prediction(reason="workflow unknown") if workflow is None else fetch_prediction(
-        client, workflow=workflow, target_started_at=started, required_gate_names=gates, exclude_run_id=run.id)
+    if any(isinstance(gate, CommitStatusGateSelectorV1) for gate in config.gate_selectors):
+        usual = Prediction(reason="a commit status is required, and its earlier times are not recorded")
+    elif workflow is None:
+        usual = Prediction(reason="workflow unknown")
+    else:
+        usual = fetch_prediction(client, workflow=workflow, target_started_at=started, required_gate_names=gates, exclude_run_id=run.id)
     return usual.model_dump(mode="json")
 
 
@@ -379,19 +383,20 @@ def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed
         return
 
     jobs: list[GitHubJobV1] = []
-    selection, extensions = None, {PREDICTION_EXTENSION: _usual_time(client, config, source)}
+    selection, measurements, unproven = None, [], []
+    extensions = {PREDICTION_EXTENSION: _usual_time(client, config, source)}
     if config.sticky_phase == StickyPhase.PLAN:
         from ci_esta.ci_observability.efficiency import collect_measurements
 
         jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
-        measurements, _ = collect_measurements(client, source, jobs)
+        measurements, unproven = collect_measurements(client, source, jobs)
         if record := read_lane_record(client, source, jobs, measurements):
             extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         selection = _test_selection(client, config, source)
     report = build_report(
         repository=config.repository, pull_request_number=config.pull_request_number, run=source, latest_jobs=jobs,
         billing_jobs=[], commit_statuses=[], gate_selectors=[], observed_at=observed_at, extensions=extensions,
-        test_selection=selection)
+        test_selection=selection).model_copy(update={"measurements": measurements, "measurement_errors": unproven})
     marker = sticky_marker(config.sticky_key)
     client.upsert_sticky(config.pull_request_number, marker, render_markdown(report, marker, phase=config.sticky_phase),
                          sticky_snapshot(report, config.sticky_phase), head_sha=source.head_sha)
@@ -523,7 +528,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions.pop(PREDICTION_EXTENSION, None)
         if config.post_sticky and config.pull_request_number is not None:
             extensions[PREDICTION_EXTENSION] = _usual_time(client, config, run_metadata)
-        if run_metadata.conclusion == "cancelled":
+        if run_metadata.conclusion:
             extensions["ci-esta.run-conclusion"] = run_metadata.conclusion
         if publisher := _publisher_job_id(config, latest_jobs):
             extensions["ci-esta.publisher-job-id"] = publisher
@@ -623,10 +628,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     collected = perf_counter()
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
-    # GitHub can list no jobs for a run that has only just started: that is not a finished run.
-    listed = run_metadata is None or run_metadata.status == "completed" or report.latest_attempt_jobs
-    phase = None if listed else StickyPhase.PLAN
-    markdown = render_markdown(report, marker, phase=phase)
+    markdown = render_markdown(report, marker)
     prometheus = render_prometheus(report)
     _write_outputs(config, report_json, markdown, prometheus)
     if reference_to_record is not None:
@@ -640,7 +642,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 config.pull_request_number,
                 marker,
                 markdown,
-                sticky_snapshot(report, phase),
+                sticky_snapshot(report),
                 head_sha=report.provenance.head_sha,
             )
         except Exception as error:

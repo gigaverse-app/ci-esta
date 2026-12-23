@@ -1084,11 +1084,12 @@ def test_reference_throttle_preserves_valid_results_already_in_the_batch() -> No
 
 
 @pytest.mark.parametrize(("state", "phase", "title"), [
-    ("missing", "plan", "CI is running"),
+    ("missing", "finished", "CI had not finished"),
     ("cancelled", "finished", "CI was cancelled"),
     ("cancelled-gate", "finished", "CI was cancelled"),
     ("publisher", "finished", "Passed"),
-    ("other", "plan", "CI is running"),
+    ("other", "finished", "Required check passed at 1m"),
+    ("stale", "finished", "but GitHub had not reported how pytest ended when this was written."),
 ])
 def test_active_or_cancelled_publication(tmp_path, state, phase, title):
     config = _config(tmp_path).model_copy(update={
@@ -1096,13 +1097,13 @@ def test_active_or_cancelled_publication(tmp_path, state, phase, title):
         "publisher_job": "Publisher",
     })
     metadata = _run_metadata().model_copy(update={
-        "status": "completed" if state == "cancelled" else "in_progress",
-        "conclusion": "cancelled" if state == "cancelled" else None,
+        "status": "completed" if state in {"cancelled", "stale"} else "in_progress",
+        "conclusion": {"cancelled": "cancelled", "stale": "success"}.get(state),
     })
     jobs = [] if state == "missing" else [_job().model_copy(update={
         "conclusion": "cancelled" if state == "cancelled-gate" else "success",
     })]
-    if state in {"publisher", "other"}:
+    if state in {"publisher", "other", "stale"}:
         jobs.append(_job().model_copy(update={
             "id": 2, "status": "in_progress", "conclusion": None, "completed_at": None,
             "name": "Publisher" if state == "publisher" else "pytest",
@@ -1116,7 +1117,7 @@ def test_active_or_cancelled_publication(tmp_path, state, phase, title):
         assert run(config, LATER) == 0
     number, marker, markdown, snapshot = update.call_args.args
     assert (number, marker, snapshot.phase) == (PR_NUMBER, STICKY_MARKER, phase)
-    assert title in markdown and all(line in markdown for line in snapshot.markers())
+    assert title in markdown and "CI is running" not in markdown and all(line in markdown for line in snapshot.markers())
     assert update.call_args.kwargs == {"head_sha": HEAD_SHA}
 
 
@@ -1124,7 +1125,7 @@ def test_active_or_cancelled_publication(tmp_path, state, phase, title):
 @pytest.mark.parametrize(("gate", "other", "title"), [
     ("success", None, "Passed"),
     ("failure", None, "failed at"),
-    ("success", "in_progress", "CI is running"),
+    ("success", "in_progress", "Run pytest pool 1 had not finished when this was written."),
     ("failure", "in_progress", "failed at"),
     ("cancelled", "failure", "failed at"),
 ])
@@ -1162,7 +1163,7 @@ def test_in_run_publisher_needs_no_configuration(tmp_path, monkeypatch, gate, ot
         assert run(config, LATER) == 0
     markdown = config.markdown_output.read_text(encoding="utf-8")
     assert title in markdown and markdown == post.call_args.args[2]
-    assert post.call_args.args[3].phase == ("plan" if title == "CI is running" else "finished")
+    assert post.call_args.args[3].phase == "finished"
     report = CiObservabilityReportV1.model_validate_json(config.report_output.read_bytes())
     assert report.extensions["ci-esta.publisher-job-id"] == 2
     if other == "failure":

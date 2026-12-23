@@ -24,8 +24,8 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from ci_esta.ci_observability import brand
-from ci_esta.ci_observability.efficiency import reused_lanes, staggered
-from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, LaneDecision, LaneRecord
+from ci_esta.ci_observability.efficiency import pool_shard_ceiling_seconds, reused_lanes
+from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, LaneDecision, LaneRecord, lane_jobs
 from ci_esta.ci_observability.markdown import literal
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
@@ -62,7 +62,7 @@ REASONS = {
     "no_pr_runs": "this pull request has no earlier pass to reuse",
     "no_default_branch_runs": "the default branch has no recent pass to reuse",
     "no_merged_pr": "no merged pull request has a pass to reuse",
-    "expired_candidates": "its last pass is too old to reuse",
+    "expired_candidates": "the earlier runs were too old to check",
     "revoked_by_older_rerun": "a rerun withdrew its earlier pass",
     "contradicted_pr_evidence": "it failed in a recent run of this pull request",
     "contradicted_default_branch": "it failed in a recent run of the default branch",
@@ -79,12 +79,18 @@ class State(StrEnum):
     FAILED = "failed"
     #: Stopped, usually by a newer push, before anything failed.
     CANCELLED = "cancelled"
+    #: Written before every job had ended, or before GitHub said how: only what was known then.
+    UNFINISHED = "unfinished"
     #: CI ended, and nothing proves a required check passed or failed.
     UNPROVEN = "unproven"
 
 
-MASCOTS = {State.RUNNING: "sun-run", State.UNPROVEN: "sun-run", State.CANCELLED: "sun-run", State.PASSED: "sun-pass", State.FAILED: "sun-fail"}
-CLOCKS = {State.UNPROVEN: "clock-unknown", State.CANCELLED: "clock-unknown", State.PASSED: "clock-pass", State.FAILED: "clock-fail"}
+MASCOTS = {State.RUNNING: "sun-run", State.UNPROVEN: "sun-run", State.UNFINISHED: "sun-run", State.CANCELLED: "sun-run", State.PASSED: "sun-pass", State.FAILED: "sun-fail"}
+CLOCKS = {State.UNPROVEN: "clock-unknown", State.UNFINISHED: "clock-unknown", State.CANCELLED: "clock-unknown", State.PASSED: "clock-pass", State.FAILED: "clock-fail"}
+
+
+#: How a job or required check ended, when that was not a pass.
+ENDINGS = {"failure": "failed", "error": "failed", "timed_out": "timed out", "cancelled": "was cancelled", "skipped": "was skipped"}
 
 
 def duration(seconds: float) -> str:
@@ -102,13 +108,19 @@ def short(name: str) -> str:
     return said if len(said) <= 120 else said[:119] + "…"
 
 
+def listed(names: Iterable[str], limit: int) -> str:
+    """Names as text, the first ones in full and the rest counted."""
+    said = [literal(short(name)) for name in names]
+    return ", ".join(said[:limit]) + (f" and {len(said) - limit:,} more" if len(said) > limit else "")
+
+
 def image(name: str, width: int | str, height: int | None = None, alt: str = "") -> str:
     size = f' height="{height}"' if height is not None else ""
     return f'<img src="{brand.ASSETS_URL}/board/{name}.svg" width="{width}"{size} align="absmiddle" alt="{literal(alt)}">'
 
 
 def icon(kind: str) -> str:
-    says = {"ran": "passed", "skipped": "not run", "next": "will run", "undecided": "not decided yet"}
+    says = {"ran": "passed", "skipped": "not run", "next": "not reused", "undecided": "not decided yet"}
     return image(f"i-{kind}", 16, alt=says.get(kind, kind))
 
 
@@ -190,10 +202,11 @@ class Board:
         self.planned = planned
         self.prediction = self._recorded(Prediction, PREDICTION_EXTENSION)
         self.record = self._recorded(LaneRecord, LANES_EXTENSION)
-        #: When the last required check ended; None until all of them have.
-        ends = [self.gate_seconds(gate) for gate in report.required_gates if gate.conclusion is not None]
-        self.gates_end = max((end for end in ends if end is not None), default=None) if len(ends) == len(report.required_gates) else None
-        jobs = report.latest_attempt_jobs
+        gates, jobs = report.required_gates, report.latest_attempt_jobs
+        self.bad = [gate for gate in gates if gate.conclusion not in (None, "success")]
+        self.passed = bool(gates) and all(gate.conclusion == "success" for gate in gates)
+        #: How GitHub says the whole run ended; None when it had not, or an older report did not record it.
+        self.concluded = report.extensions.get("ci-esta.run-conclusion")
         self.ran = [job for job in jobs if job.wall_seconds is not None and job.timing_status is TimingStatus.COMPLETE]
         self.skipped = [job for job in jobs if job.conclusion == "skipped"]
 
@@ -211,30 +224,34 @@ class Board:
 
     @cached_property
     def state(self) -> State:
-        gates, jobs = self.report.required_gates, self.report.latest_attempt_jobs
-        broken = {gate.conclusion for gate in gates} - {None, "success"}
-        if broken - {"cancelled"}:
+        """Whoever writes last may be the last to write, so only a start or plan page says that CI is running."""
+        report, jobs = self.report, self.report.latest_attempt_jobs
+        if any(gate.conclusion != "cancelled" for gate in self.bad):
             return State.FAILED
         if self.planned:
             return State.RUNNING
-        pending = self.report.work_pending
+        if self.passed and self.concluded != "cancelled":
+            return State.UNFINISHED if report.unfinished_jobs else State.PASSED
+        if self.first_failure:
+            return State.FAILED
         # One cancelled job proves nothing while others run: a matrix stops its own shards.
-        stopped = not pending and gates and self.gates_end is None and any(job.conclusion == "cancelled" for job in jobs)
-        if broken or stopped or self.report.extensions.get("ci-esta.run-conclusion") == "cancelled":
-            return State.FAILED if self.first_failure else State.CANCELLED
-        if pending:
-            return State.RUNNING
-        if any(gate.matched and gate.conclusion is None for gate in gates):
-            return State.RUNNING
-        return State.PASSED if self.gates_end is not None else State.UNPROVEN
+        stopped = report.required_gates and not report.unfinished_jobs and any(job.conclusion == "cancelled" for job in jobs)
+        if self.bad or stopped or self.concluded == "cancelled":
+            return State.CANCELLED
+        # GitHub lists a job only once it can start, so a check missing from a run's own report may still come.
+        early = not jobs or "ci-esta.publisher-job-id" in report.extensions and any(gate.conclusion is None for gate in report.required_gates)
+        if self.concluded or report.collection_status is CollectionStatus.UNAVAILABLE or not (report.unfinished_jobs or early):
+            return State.UNPROVEN
+        return State.UNFINISHED
 
     @cached_property
     def seconds(self) -> float | None:
         """The run's length: to its last failed required check, its last required check, or its last job."""
-        if self.state is State.FAILED:
-            bad = [self.gate_seconds(gate) for gate in self.report.required_gates if gate.conclusion not in (None, "success")]
-            return max((end for end in bad if end is not None), default=None)
-        return self.gates_end or max((job.end_offset_seconds or 0 for job in self.ran), default=None)
+        gates = self.bad if self.state is State.FAILED else self.report.required_gates if self.passed else []
+        if gates:
+            ends = [self.gate_seconds(gate) for gate in gates]
+            return None if None in ends else max(end for end in ends if end is not None)
+        return max((job.end_offset_seconds or 0 for job in self.ran), default=None)
 
     @cached_property
     def path(self) -> list[str]:
@@ -254,50 +271,46 @@ class Board:
 
     @cached_property
     def lanes(self) -> list[LaneRow]:
-        """Every recorded decision; without a record, only the reuse this report has proof of."""
-        proven = {lane.lane: lane for lane in reused_lanes(self.report)}
-        decisions = self.record.lanes if self.record is not None else [
+        """The reuse this report has proof of, and every recorded decision that does not contradict it."""
+        recorded = self.record.lanes if self.record is not None else []
+        told = {lane.key for lane in recorded if lane.decision == "reused"}
+        proven = {lane.lane: lane for lane in reused_lanes(self.report) if lane.lane not in told}
+        decisions = [*(lane for lane in recorded if lane.key not in proven), *(
             LaneDecision.model_validate({"key": lane.lane, "job_name": lane.job, "decision": "reused", "reason_code": None, "source": {
                 "run_id": lane.source_run_id, "run_attempt": lane.source_attempt, "duration_seconds": lane.source_seconds, "completed_at": None,
                 "job_url": f"https://github.com/{self.report.provenance.repository}/actions/runs/{lane.source_run_id}"
-                           f"/job/{lane.source_job_id}"}}) for lane in proven.values()]
-        return [LaneRow(decision, self._lane_job(decision.job_name)) for decision in decisions]
-
-    def _lane_job(self, name: str) -> ObservedJobV1 | None:
-        jobs = self.report.latest_attempt_jobs
-        # A skipped reusable workflow never expands: GitHub lists its caller only.
-        for matches in ([job for job in jobs if job.name == name],
-                        [job for job in jobs if job.conclusion == "skipped" and name.startswith(f"{job.name} / ")]):
-            if matches:
-                return matches[0] if len(matches) == 1 else None
-        return None
+                           f"/job/{lane.source_job_id}"}}) for lane in proven.values())]
+        found = [lane_jobs(decision.job_name, self.report.latest_attempt_jobs) for decision in decisions]
+        return [LaneRow(decision, jobs[0] if len(jobs) == 1 else None) for decision, jobs in zip(decisions, found, strict=True)]
 
     def lane_rows(self) -> list[str]:
         lanes = self.lanes
+        unproven = sum("ci-esta-reuse-" in error for error in self.report.measurement_errors)
+        unchecked = f"{count(unproven, 'claimed reuse')} {'not confirmed yet' if self.planned else 'could not be checked'}" if unproven else ""
         if not lanes:
             asked = any(isinstance(item, ReuseMeasurement) for item in self.report.measurements)
             if self.record is None and (self.state is State.RUNNING or not asked):
-                return []
-            says = "no lane was checked for an earlier pass." if self.record is not None else (
+                return [table_row(f"<b>Lanes:</b> {unchecked}. {LANE}")] if unchecked else []
+            says = f"{unchecked}." if unchecked else "no lane was checked for an earlier pass." if self.record is not None else (
                 "none rested. This run did not record why.")
             return [table_row(f"<b>Lanes:</b> {says} {LANE}")]
         running = self.state is State.RUNNING
         rested = sum(lane.outcome == "rested" for lane in lanes)
         known = f"{rested or 'none'} of {len(lanes)} can rest" if running else f"{rested} of {len(lanes)} rested"
         if self.record is None:
-            known = f"{rested} rested"
+            known = f"{rested} {'can rest' if running else 'rested'}"
+        known += f", {unchecked}" if unchecked else ""
         order = ("rested", "ran", "undecided", "skipped")
         shown = sorted(lanes, key=lambda lane: order.index(lane.outcome))[:NAMED_LANES]
-        rest = [short(lane.decision.job_name) for lane in lanes if lane not in shown]
-        unnamed = f" and {len(rest) - LISTED_NAMES:,} more" if len(rest) > LISTED_NAMES else ""
-        more = f" Also: {', '.join(literal(name) for name in rest[:LISTED_NAMES])}{unnamed}." if rest else ""
+        rest = listed((lane.decision.job_name for lane in lanes if lane not in shown), LISTED_NAMES)
+        more = f" Also: {rest}." if rest else ""
         return [table_row(f"<b>Lanes: {known}.</b> {LANE}{more}"),
                 *(self._planned_lane(lane) if running else self._finished_lane(lane) for lane in shown)]
 
     def _planned_lane(self, lane: LaneRow) -> str:
         kind, words = {
             "rested": ("rested", f"rests: {lane.proof}"),
-            "ran": ("next", f"will run: {lane.why}"),
+            "ran": ("next", f"not reused: {lane.why}"),
             "skipped": ("skipped", f"not run. It could not rest either: {lane.why}"),
             "undecided": ("undecided", f"cannot rest: {lane.why}"),
         }[lane.outcome]
@@ -308,8 +321,9 @@ class Board:
         if lane.outcome == "undecided":
             return table_row(f"{icon('undecided')} {name} · could not be matched to one job, so whether it ran is unknown")
         if lane.outcome == "ran" and job not in self.ran:
-            # No time: a cancelled job may never have started, and an open one's time so far would go stale.
-            ended = "was cancelled before it started" if job is not None and job.status == "completed" else "had not finished"
+            # A missing clock changes no conclusion, and an open job's time so far would go stale.
+            ended = "had not finished" if job is None or job.status != "completed" else (
+                f"{ENDINGS.get(job.conclusion or '', 'passed' if job.conclusion == 'success' else 'ended')}, with no start or end time recorded")
             return table_row(f"{icon('skipped')} {name} · {ended}")
         if lane.outcome == "ran" and job is not None:
             because = f"ran: {lane.why}" if lane.decision.decision == "execute" else "ran, although a pass could be reused"
@@ -334,8 +348,7 @@ class Board:
                          + (f", shard{'s' if len(failed) > 1 else ''} {', '.join(failed[:LISTED_NAMES])}{' and more' if len(failed) > LISTED_NAMES else ''} failed" if failed else ""))
         rows = [table_row(", ".join(facts) + ".")] if facts else []
         if left_out := self.unselected_test_lanes:
-            unnamed = f" and {len(left_out) - LISTED_NAMES:,} more" if len(left_out) > LISTED_NAMES else ""
-            rows.append(table_row(f"<b>Not selected for this change:</b> {', '.join(literal(name) for name in left_out[:LISTED_NAMES])}{unnamed}."))
+            rows.append(table_row(f"<b>Not selected for this change:</b> {listed(left_out, LISTED_NAMES)}."))
         return rows + self._work_rows()
 
     @property
@@ -406,12 +419,14 @@ class Board:
                 f'/job/{job.job_id}">{literal(short(job.name))}</a>')
 
     def job_rows(self) -> list[str]:
-        lane_jobs = {lane.job.job_id for lane in self.lanes if lane.job is not None}
-        others = [job for job in self.ran if job.job_id not in lane_jobs or job.conclusion in FAILED]
+        laned = {lane.job.job_id for lane in self.lanes if lane.job is not None}
+        others = [job for job in self.ran if job.job_id not in laned or job.conclusion in FAILED]
+        # A long chain keeps the required check it ends in.
+        last = max(self.report.required_gates, key=lambda gate: self.gate_seconds(gate) or 0, default=None)
         # Without a dependency graph no job is known to have set the finish time: show the longest.
         key = [job for job in others if job.name in self.path or job.conclusion in FAILED]
         ranked = sorted(key or others, key=lambda job: (
-            job is not self.first_failure, job.name not in self.path, -(job.wall_seconds or 0), job.name))
+            job is not self.first_failure, not key or last is None or job.job_id != last.observed_job_id, job.name not in self.path, -(job.wall_seconds or 0), job.name))
         shown = sorted(ranked[:DRAWN_JOBS], key=lambda job: (job.start_offset_seconds or 0, job.name))
         if not shown:
             return []
@@ -420,14 +435,17 @@ class Board:
         spent = f"How the {duration(self.seconds)} were spent." if self.state is State.FAILED and self.seconds else "What set the finish time."
         title = spent if self.path else "Failed jobs." if key else "Longest jobs."
         # A lane on the path has its own row further down, so the rows here are then not the whole chain.
-        below = [job for job in self.ran if job.job_id in lane_jobs and job.name in self.path and job not in shown]
+        below = [job for job in self.ran if job.job_id in laned and job.name in self.path and job not in shown]
         chain = ""
         if below:
             names = " and ".join(literal(short(job.name)) for job in below)
             chain = f" The lane{'s' if len(below) > 1 else ''} {names}, below, {'were' if len(below) > 1 else 'was'} part of it."
         elif self.path and {job.job_id for job in shown} == {job.job_id for job in self.ran if job.name in self.path}:
             chain = " Each job waited for the one above."
-        more = f" {count(len(rest), 'other job')} ran alongside{f', {broken} of them failed' if broken else ''}." if rest else ""
+        beside = all(any((job.start_offset_seconds or 0) < (other.end_offset_seconds or 0) and (other.start_offset_seconds or 0) < (job.end_offset_seconds or 0)
+                         for other in shown) for job in rest)
+        where = "ran alongside" if beside else "is not shown" if len(rest) == 1 else "are not shown"
+        more = f" {count(len(rest), 'other job')} {where}{f', {broken} of them failed' if broken else ''}." if rest else ""
         return [table_row(f"<b>{title}</b>{chain}{more}"), *(
             table_row(f"{self.job_icon(job)} <b>{literal(short(job.name))}</b> · {self._about(job)}", self._track(job))
             for job in shown)]
@@ -452,10 +470,12 @@ class Board:
             if first is not None and first.end_offset_seconds is not None:
                 verb = "timed out" if first.conclusion == "timed_out" else "failed"
                 return f"First job {verb} at {duration(first.end_offset_seconds)}"
-            ended = self._gate_ending()
-            return f"Required check {ended}" + (f" after {duration(seconds)}" if seconds is not None else "")
+            return f"Required check {self._gate_ending()}" + (f" after {duration(seconds)}" if seconds is not None else "")
+        if self.state is State.UNFINISHED:
+            return "CI had not finished" if not self.passed else f"{self._checks} passed" + (f" at {duration(seconds)}" if seconds is not None else "")
         if self.state is State.CANCELLED:
-            return "CI was cancelled"
+            open_ = self.bad and self.report.unfinished_jobs and not self.concluded
+            return "Required check was cancelled" if open_ else "CI was cancelled"
         if self.report.collection_status is CollectionStatus.UNAVAILABLE:
             return "No timing for this run"
         return "CI finished, but no required check proves a pass"
@@ -471,33 +491,49 @@ class Board:
         return bool(self.prediction and start and self.prediction.is_exceeded(run_started_at=start, observed_at=source.observed_at))
 
     def _gate_ending(self) -> str:
-        endings = {gate.conclusion for gate in self.report.required_gates if gate.conclusion not in (None, "success")}
-        only = endings.pop() if len(endings) == 1 else "failure"
-        return {"failure": "failed", "error": "failed", "timed_out": "timed out", "cancelled": "was cancelled",
-                "skipped": "was skipped"}.get(only or "", "did not pass")
+        endings = {ENDINGS.get(gate.conclusion or "", "did not pass") for gate in self.bad}
+        return endings.pop() if len(endings) == 1 else "failed"
+
+    @property
+    def _checks(self) -> str:
+        return "Required check" if len(self.report.required_gates) == 1 else "All required checks"
+
+    def _unfinished(self) -> str | None:
+        """The jobs nobody may ever report on again, in words that stay true."""
+        jobs = self.report.unfinished_jobs
+        if not jobs:
+            return None
+        who = literal(short(jobs[0].name)) + (f" and {count(len(jobs) - 1, 'other job')}" if len(jobs) > 1 else "")
+        return (f"CI ended ({literal(str(self.concluded))}), but GitHub had not reported how {who} ended when this was written."
+                if self.concluded else f"{who} had not finished when this was written.")
+
+    def _unproven(self) -> str | None:
+        """Why no required check speaks for this run."""
+        gates, unfinished = self.report.required_gates, {job.job_id for job in self.report.unfinished_jobs}
+        missing = listed((gate.display_name for gate in gates if not gate.matched), DRAWN_JOBS)
+        waiting = listed((gate.display_name for gate in gates if gate.matched and gate.conclusion is None
+                          and gate.observed_job_id not in unfinished), DRAWN_JOBS)
+        return " ".join([*(["CI-esta was not told which check is required."] if not gates else []),
+                         *([f"Required check not found: {missing}."] if missing else []),
+                         *([f"Required check without a result when this was written: {waiting}."] if waiting else [])]) or None
 
     def lead(self) -> list[str]:
         """The lines under the headline: what it rests on, then at most one thing worth knowing."""
         if self.state is State.FAILED:
-            lines = [self._failure()]
+            lines = [self._failure(), self._unfinished(), self._unproven()]
         elif self.state is State.CANCELLED:
-            lines = ["No job had failed by then. A newer push usually cancels the run before it."]
-        elif self.state is State.UNPROVEN:
-            missing = [gate.display_name for gate in self.report.required_gates if not gate.matched]
-            lines = [f"Required check not found: {', '.join(literal(name) for name in missing)}."] if missing else (
-                ["CI-esta was not told which check is required, so it cannot say this run passed."]
-                if self.report.collection_status is not CollectionStatus.UNAVAILABLE else
-                [literal(error) for error in self.report.collection_errors])
-        elif self.prediction is None:
-            # A finished report may simply be older than the prediction.
-            lines = [] if self.state is State.PASSED else ["No prediction yet."]
-        elif self.state is State.PASSED and self.usual:
-            lines = [f"<b>{self._pace()}</b> 8 in 10 of the last {self.prediction.sample} passing PR runs took {self.usual}."]
-        elif self.late:
-            lines = [f"Longer than 9 in 10 of the last {self.prediction.sample} passing PR runs."]
+            lines = ["No job had failed by then. A newer push usually cancels the run before it.", self._unfinished()]
+        elif self.report.collection_status is CollectionStatus.UNAVAILABLE:
+            lines = [literal(error) for error in self.report.collection_errors]
+        elif self.state in (State.UNPROVEN, State.UNFINISHED):
+            lines = [self._unfinished(), self._unproven()]
+        elif self.state is State.RUNNING:
+            lines = [literal(self.prediction.basis_text()) if self.prediction else "No prediction yet."]
+        elif self.prediction and self.usual and self.seconds is not None:
+            lines = [f"<b>{self._pace()}</b> At least 8 in 10 of the last {self.prediction.sample} passing PR runs took {self.usual} to the required check."]
         else:
-            lines = [literal(self.prediction.basis_text())]
-        if self.state is State.PASSED and (first := self.first_failure):
+            lines = [f"Timed to the {'last ' if len(self.report.required_gates) > 1 else ''}required check."] if self.seconds is not None else []
+        if self.state in (State.PASSED, State.UNFINISHED) and (first := self.first_failure):
             others = sum(job.conclusion in FAILED for job in self.report.latest_attempt_jobs) - 1
             lines.insert(0, f"⚠️ {self.link(first)} failed, but it is not a required check." if not others else
                          f"⚠️ {self.link(first)} and {count(others, 'other job')} failed, but none is a required check.")
@@ -518,16 +554,17 @@ class Board:
 
     def _failure(self) -> str:
         first, seconds = self.first_failure, self.seconds
-        bad = [gate for gate in self.report.required_gates if gate.conclusion not in (None, "success")]
-        names = ", ".join(literal(gate.display_name) for gate in bad)
+        bad = self.bad
         if first is None:
+            names = listed((gate.display_name for gate in bad), DRAWN_JOBS)
             return f"{names}. No failed job was recorded." if names else ""
         step = failed_step(first)
         line = self.link(first) + (f", at step <code>{literal(step)}</code>." if step else ".")
-        if seconds is None or first.end_offset_seconds is None or any(gate.observed_job_id == first.job_id for gate in bad):
+        if not bad or seconds is None or first.end_offset_seconds is None or any(gate.observed_job_id == first.job_id for gate in bad):
             return line
-        which = "Required check" if len(bad) == 1 else f"The last of {len(bad)} required checks"
-        return f"{line} {which} {self._gate_ending()} {duration(max(0, seconds - first.end_offset_seconds))} later."
+        which = "Required check" if len(bad) == 1 else f"The last of {len(bad)} required checks that did not pass"
+        after = seconds - first.end_offset_seconds
+        return f"{line} {which} {self._gate_ending()} {f'{duration(after)} later' if after >= 0 else f'at {duration(seconds)}'}."
 
     def _noticed(self) -> str | None:
         """A measured fact worth a look. It states time spent and never promises a saving."""
@@ -548,9 +585,8 @@ class Board:
             facts.append(f"<b>{duration(queued)}</b> of the {duration(total)} was spent in the runner queue (the dots)")
         for pool in self.pools if self.state is State.PASSED else []:
             times = [shard.seconds for shard in pool.shards]
-            headroom = pool.wall_seconds - sum(times) / len(times)
-            whole = len(times) == pool.configured_shards and not staggered(pool)
-            if whole and min(times) > 0 and max(times) >= TAIL_RATIO * median(times) and headroom >= HEADROOM_SHARE * total:
+            headroom = pool_shard_ceiling_seconds(pool) or 0
+            if max(times) >= TAIL_RATIO * median(times) > 0 and headroom >= HEADROOM_SHARE * total:
                 facts.append(f"one of {len(times)} test shards ran {max(times) / median(times):.1f}× as long as the typical one "
                              f"({duration(headroom)} of shard headroom)")
                 break

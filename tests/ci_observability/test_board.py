@@ -8,16 +8,20 @@ from pathlib import Path
 import pytest
 
 from ci_esta.ci_observability.critical_path import analyze
+from ci_esta.ci_observability.github import SNAPSHOT_PATTERN
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION
 from ci_esta.ci_observability.models import (
     ActionsJobGateSelectorV1,
+    CiObservabilityReportV1,
     GitHubJobV1,
     GitHubRunV1,
     GitHubStepV1,
+    ObservedGateV1,
+    StickySnapshotV1,
 )
 from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction
 from ci_esta.ci_observability.report import COMMENT_CHARACTERS, STICKY_MARKER, build_report, render_markdown
-from ci_esta.measurements import ShardPoolMeasurement
+from ci_esta.measurements import ReusedLane, ReuseMeasurement, ShardPoolMeasurement
 
 START = datetime(2026, 12, 22, 9, tzinfo=timezone.utc)
 HEAD = "a" * 40
@@ -42,10 +46,13 @@ def lane(key, name, reason=None, source=None):
             "source": None if reason else source or SOURCE}
 
 
-def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1, publisher=None):
+def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1, publisher=None,
+         phase=None, concluded=None, errors=()):
     run = GitHubRunV1(id=431, run_attempt=attempt, head_sha=HEAD, name="CI", status="completed", created_at=START,
                       run_started_at=START)
     extensions = {} if publisher is None else {"ci-esta.publisher-job-id": publisher}
+    if concluded is not None:
+        extensions["ci-esta.run-conclusion"] = concluded
     if lanes is not None:
         extensions[LANES_EXTENSION] = {
             "schema": "ci-esta/lanes/v1", "repository": "org/repo", "run_id": 431, "run_attempt": attempt,
@@ -57,7 +64,8 @@ def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=60
         gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name=name) for name in gates],
         observed_at=START + timedelta(seconds=now), extensions=extensions)
     path = analyze(START, jobs, needs, list(gates)) if needs else None
-    return render_markdown(report.model_copy(update={"critical_path": path, "measurements": list(measurements)}))
+    return render_markdown(report.model_copy(update={"critical_path": path, "measurements": list(measurements),
+                                                   "measurement_errors": list(errors)}), phase=phase)
 
 
 def visible(sticky):
@@ -90,13 +98,41 @@ def shards(*seconds, failed=()):
 def test_a_passed_required_check_is_not_a_pass_while_tests_still_run() -> None:
     """The comment once said "Required checks passed" when type checking had finished and pytest had not."""
     sticky = page([job("Type checking", 5, 10, 121), job("Run pytest pool 1", 60, 90)], gates=("Type checking",))
-    assert headline(sticky) == "CI is running"
-    assert "Passed" not in sticky and "sun-pass" not in sticky
+    assert headline(sticky) == "Required check passed at 2m 1s"
+    assert "Run pytest pool 1 had not finished when this was written." in visible(sticky)
+    assert "Passed" not in visible(sticky) and "-pass.svg" not in sticky.split("<details>")[0] and "running" not in visible(sticky)
 
 
-def test_a_test_pool_that_started_after_the_required_check_keeps_the_page_running() -> None:
-    """The required check may be one the tests wait for. Only the recorded publisher may still be running."""
-    assert headline(page([*PASSED, job("Run pytest pool 1", 194, 200)])) == "CI is running"
+def test_a_pool_that_started_after_the_required_check_is_named_as_unfinished_and_the_publisher_is_not() -> None:
+    """The required check may be one the tests wait for. This page may be the last one anybody writes."""
+    late = [job("Run pytest pool 1", 194, 200), job("Lint", 194), job("Docs", 194), job("Report", 194, 200, job_id=77)]
+    text = visible(page([*PASSED, *late], publisher=77))
+    assert "Required check passed at 3m 14s" in text
+    assert "Run pytest pool 1 and 2 other jobs had not finished when this was written." in text
+
+
+def test_the_folds_of_an_unfinished_run_say_that_their_totals_are_partial() -> None:
+    open_, whole = page([*PASSED, job("Tail", 194, 200)]), page(PASSED)
+    assert "Checks: 3 jobs ran, 1 had not finished" in open_ and "of runner time when this was written," in open_
+    assert "not finished" not in whole and "when this was written" not in whole
+
+
+def test_a_stale_job_list_after_the_end_is_said_to_be_stale_and_nothing_turns_green() -> None:
+    sticky = page([*PASSED, job("Tail", 194, 200)], concluded="success")
+    assert headline(sticky) == "Required check passed at 3m 14s"
+    assert ("CI ended (success), but GitHub had not reported how Tail ended when this was written.") in visible(sticky)
+    assert "-pass.svg" not in sticky.split("<details>")[0]
+    unknown = page([PLAN, job(GATE, 170, 180)], concluded="success")
+    assert headline(unknown) == "CI finished, but no required check proves a pass"
+    assert f"had not reported how {GATE} ended" in visible(unknown) and "was not told" not in visible(unknown)
+
+
+@pytest.mark.parametrize(("jobs", "publisher"), [
+    ([job("Plan", 0, 20, 60), job(GATE, 170, 180)], None), ([job("Plan", 0, 20, 60), job("Report", 60, 70, job_id=77)], 77), ([], None)])
+def test_a_report_written_before_the_required_check_ended_never_says_running(jobs, publisher) -> None:
+    sticky = page(jobs, publisher=publisher, prediction=PREDICTED)
+    assert headline(sticky) == "CI had not finished"
+    assert "running" not in visible(sticky) and "usually" not in visible(sticky)
 
 
 @pytest.mark.parametrize(("ending", "says"), [("success", "Passed in 3m 14s"), ("failure", "First job failed at 3m 14s")])
@@ -109,9 +145,9 @@ def test_a_report_posted_from_inside_the_run_is_a_finished_page(ending, says) ->
 
 
 def test_the_start_page_holds_the_usual_time_and_nothing_that_goes_stale() -> None:
-    sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=47)
+    sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=47, phase="start")
     assert headline(sticky) == "CI is running. It usually takes 1 to 3 minutes."
-    assert "8 in 10 of the last 14 passing PR runs." in sticky
+    assert "Based on the last 14 passing PR runs, up to the required check." in sticky
     assert "still being decided" in sticky
     assert "<details>" not in sticky and "<table>" not in sticky
     assert not re.search(r"\b(47|27)s\b", sticky), "neither the time passed nor a job's time so far"
@@ -119,20 +155,20 @@ def test_the_start_page_holds_the_usual_time_and_nothing_that_goes_stale() -> No
 
 def test_a_running_page_does_not_change_as_time_passes() -> None:
     lanes = [lane("python", "Types", "receipt_mismatch")]
-    pages = [visible(page([PLAN, job("Types", 60, started)], lanes=lanes, prediction=PREDICTED, now=now))
+    pages = [visible(page([PLAN, job("Types", 60, started)], lanes=lanes, prediction=PREDICTED, now=now, phase="plan"))
              for started, now in ((None, 65), (70, 100), (70, 179))]
     assert len(set(pages)) == 1
 
 
 def test_a_run_past_its_usual_time_says_so_without_a_duration() -> None:
-    sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=181)
+    sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=181, phase="plan")
     assert headline(sticky) == "CI is taking longer than usual"
     assert "3 minutes" not in sticky
-    assert "Longer than 9 in 10 of the last 14 passing PR runs." in sticky
+    assert "Based on the last 14 passing PR runs, up to the required check." in sticky
 
 
 def test_no_prediction_gives_its_reason() -> None:
-    sticky = page([job("Plan", 0, 20)], prediction={"sample": 3, "reason": "only 3 finished runs"})
+    sticky = page([job("Plan", 0, 20)], prediction={"sample": 3, "reason": "only 3 finished runs"}, phase="start")
     assert headline(sticky) == "CI is running"
     assert "No prediction yet (only 3 finished runs)." in html.unescape(sticky)
 
@@ -141,7 +177,8 @@ def test_no_prediction_gives_its_reason() -> None:
     (60, 180, "Slower than usual."), (60, 210, "The usual time."), (210, 240, "Faster than usual.")])
 def test_a_pass_is_compared_with_the_usual_range(low, high, says) -> None:
     sticky = page(PASSED, needs=NEEDS, prediction={"low_seconds": low, "high_seconds": high, "sample": 20})
-    assert f"<b>{says}</b> 8 in 10 of the last 20 passing PR runs took {Prediction(low_seconds=low, high_seconds=high, sample=20).range_text()}." in sticky
+    usual = Prediction(low_seconds=low, high_seconds=high, sample=20).range_text()
+    assert f"<b>{says}</b> At least 8 in 10 of the last 20 passing PR runs took {usual} to the required check." in sticky
     assert "/usual.svg" in sticky
 
 
@@ -149,11 +186,12 @@ def test_the_plan_says_of_each_lane_what_was_decided_and_why() -> None:
     sticky = visible(page([
         PLAN, job("Migrations", 60, conclusion="skipped"), job("Types", 60, 70), job("ci-code", 60, conclusion="skipped"),
     ], lanes=[lane("migrations", "Migrations"), lane("python", "Types", "receipt_mismatch"),
-              lane("ci", "ci-code / validate / Check", "no_pr_runs"), lane("late", "Not listed yet", "no_pr_runs")]))
+              lane("ci", "ci-code / validate / Check", "no_pr_runs"), lane("late", "Not listed yet", "no_pr_runs")],
+        phase="plan"))
     assert "<b>Lanes: 1 of 4 can rest.</b>" in sticky
     assert ("<b>Migrations</b> · rests: matching inputs "
             '<a href="https://github.com/org/repo/actions/runs/7/job/8">passed earlier</a>, and took 1m 50s') in sticky
-    assert "<b>Types</b> · will run: its inputs or check scope differed from the last pass" in sticky
+    assert "<b>Types</b> · not reused: its inputs or check scope differed from the last pass" in sticky
     # GitHub lists a skipped reusable workflow by its caller only.
     assert "<b>ci-code &#47; validate &#47; Check</b> · not run." in sticky
     # A job GitHub does not list yet is not promised to run.
@@ -280,7 +318,7 @@ def test_a_failed_job_without_a_length_is_still_the_first_failure() -> None:
 
 
 def test_one_cancelled_shard_does_not_cancel_a_run_that_goes_on() -> None:
-    assert headline(page([PLAN, job("Shard 1", 60, 70, 90, "cancelled"), job("Shard 2", 60, 70)])) == "CI is running"
+    assert headline(page([PLAN, job("Shard 1", 60, 70, 90, "cancelled"), job("Shard 2", 60, 70)])) == "CI had not finished"
 
 
 def test_a_lane_that_helped_set_the_finish_time_is_named_not_skipped_over() -> None:
@@ -327,7 +365,7 @@ def test_every_drawing_the_page_uses_exists() -> None:
     lanes = [lane("a", "A"), lane("b", "Types", "no_pr_runs"), lane("c", "C", "no_pr_runs")]
     long = [job("Plan", 0, 20, 20_000), job(GATE, 20_000, 20_010, 20_020)]
     pages = [page(PASSED, needs=NEEDS, prediction=PREDICTED), page(BROKEN, needs=NEEDS), page(long), page([PLAN], gates=()),
-             page([PLAN, job("Types", 60, 70), job("A", 60, conclusion="skipped")], lanes=lanes),
+             page([PLAN, job("Types", 60, 70), job("A", 60, conclusion="skipped")], lanes=lanes, phase="plan"),
              *(page([job("Plan", 0, 1, seconds), job(GATE, seconds, seconds + 1, seconds + 2)])
                for seconds in range(30, 28_000, 700))]
     used = {name for sticky in pages for name in re.findall(r"/board/([\w-]+)\.svg", sticky)}
@@ -375,9 +413,10 @@ def lane_words(sticky, name="Types"):
     return [row for row in visible(sticky).split("</tr>") if f"<b>{name}</b>" in row][-1]
 
 
-def test_a_lane_cancelled_before_it_started_has_no_time() -> None:
-    row = lane_words(page([PLAN, TESTS, GATE_FAILED, job("Types", 60, None, 65, conclusion="cancelled")], lanes=TYPES))
-    assert "was cancelled before it started" in row
+@pytest.mark.parametrize(("conclusion", "says"), [("cancelled", "was cancelled"), ("success", "passed"), ("failure", "failed")])
+def test_a_missing_start_time_does_not_change_how_a_lane_ended(conclusion, says) -> None:
+    row = lane_words(page([PLAN, TESTS, GATE_FAILED, job("Types", 60, None, 65, conclusion=conclusion)], lanes=TYPES))
+    assert f"</b> · {says}, with no start or end time recorded" in row
 
 
 def test_a_lane_still_running_when_a_check_failed_shows_no_time_so_far() -> None:
@@ -417,3 +456,120 @@ def test_a_job_that_never_ran_is_not_part_of_the_drawn_critical_path() -> None:
     sticky = page([skipped, *PASSED], needs={**NEEDS, "Plan": ["Admit release"], "Admit release": []})
     line = next(line for line in sticky.splitlines() if "<strong>Critical path (" in line)
     assert "<code>Plan</code>" in line and "Admit release" not in line
+
+
+# ---- never something false
+
+
+def test_proven_reuse_is_shown_whatever_the_lane_record_says() -> None:
+    """The record can lack a lane, or contradict it: the receipt was checked against the source job."""
+    proof = ReuseMeasurement(run_id=431, run_attempt=1, head_sha=HEAD, receipt="Validated inputs", lanes=[ReusedLane(
+        lane="types", job="Types", source_run_id=7, source_attempt=1, source_head_sha="b" * 40, source_job_id=8, source_seconds=42)])
+    jobs = [*PASSED, job("Types", 60, conclusion="skipped")]
+    for lanes in (None, [lane("plan", "Plan", "reuse_disabled")], [lane("plan", "Plan", "reuse_disabled"), lane("types", "Types", "no_pr_runs")]):
+        sticky = page(jobs, lanes=lanes, measurements=[proof])
+        assert "took 42s of runner time then" in lane_words(sticky)
+        assert ("1 rested." if lanes is None else "1 of 2 rested.") in visible(sticky)
+        assert "Not run:" not in sticky
+
+
+def test_a_reuse_that_could_not_be_checked_is_not_counted_as_none() -> None:
+    unproven = ReuseMeasurement(run_id=431, run_attempt=1, head_sha=HEAD, receipt="Validated inputs", lanes=[])
+    error = "ci-esta-reuse-plan-1 / types: source unavailable"
+    text = visible(page(PASSED, measurements=[unproven], errors=[error]))
+    assert "<b>Lanes:</b> 1 claimed reuse could not be checked." in text and "none rested" not in text
+    text = visible(page(PASSED, measurements=[unproven], errors=[error], lanes=[lane("plan", "Plan", "reuse_disabled")]))
+    assert "<b>Lanes: 0 of 1 rested, 1 claimed reuse could not be checked.</b>" in text
+
+
+def serial(count):
+    jobs = [job(f"job{index}", index * 20, index * 20 + 1, index * 20 + 20) for index in range(count)]
+    return jobs, {item.name: [jobs[index - 1].name] if index else [] for index, item in enumerate(jobs)}
+
+
+@pytest.mark.parametrize(("length", "says"), [(6, "Each job waited for the one above."), (7, "1 other job is not shown."),
+                                              (8, "2 other jobs are not shown.")])
+def test_a_long_chain_keeps_its_required_check_and_calls_nothing_in_it_alongside(length, says) -> None:
+    jobs, needs = serial(length)
+    text = visible(page(jobs, gates=(jobs[-1].name,), needs=needs))
+    assert says in text and "alongside" not in text
+    assert f"<b>job{length - 1}</b>" in text
+
+
+def test_a_job_that_started_after_the_required_check_did_not_run_alongside() -> None:
+    text = visible(page([*PASSED, job("Docs", 195, 200, 330)], needs={**NEEDS, "Docs": [GATE]}))
+    assert "1 other job is not shown." in text and "alongside" not in text
+
+
+def test_a_failed_pool_gets_no_estimate_of_what_balance_would_save() -> None:
+    sticky = page([*PASSED, job("Optional", 60, 70, 155, "failure")], measurements=[shards(10, 10, 10, 80, failed=(4,))])
+    assert headline(sticky) == "Passed in 3m 14s" and "headroom" not in visible(sticky)
+
+
+def test_a_required_check_that_ended_before_the_first_failure_keeps_its_own_time() -> None:
+    text = visible(page([job("Optional", 1, 10, 80, "failure"), job(GATE, 2, 3, 40, "cancelled")]))
+    assert "First job failed at 1m 20s" in text and "Required check was cancelled at 40s." in text
+    assert "later" not in text
+
+
+@pytest.mark.parametrize("gates", [(), ("Renamed",), (GATE,)])
+def test_a_failed_job_leads_whatever_is_known_about_the_required_check(gates) -> None:
+    jobs = [PLAN, job("Tests", 60, 70, 202, "failure", step="Run the shards")] + ([job(GATE, 202, 205)] if gates == (GATE,) else [])
+    sticky = page(jobs, gates=gates)
+    assert headline(sticky) == "First job failed at 3m 22s"
+    lead = visible(sticky).split("<table>")[0]
+    assert ">Tests</a>, at step <code>Run the shards</code>." in lead
+    assert {(): "CI-esta was not told which check is required.", ("Renamed",): "Required check not found: Renamed.",
+            (GATE,): "Required gate had not finished when this was written."}[gates] in lead
+
+
+def test_a_required_check_without_a_clock_still_passed_and_lends_no_time() -> None:
+    untimed = GATE_JOB.model_copy(update={"completed_at": None})
+    assert headline(page([PLAN, untimed])) == "Passed"
+    sticky = page([TESTS, untimed], gates=("Tests", GATE), prediction=PREDICTED)
+    assert headline(sticky) == "Passed" and "was not told" not in sticky and "usual." not in visible(sticky)
+
+
+PICTURE = "![unexpected](https://example.org/demo.png)"
+
+
+def test_a_job_name_is_text_in_every_table() -> None:
+    jobs = [PLAN, job(PICTURE, 60, 70, 170, step="work"), GATE_JOB]
+    sticky = page(jobs, gates=(GATE, PICTURE + "2"), needs={"Plan": [], PICTURE: ["Plan"], GATE: [PICTURE]})
+    assert "](https://example.org" not in sticky.split("<!--")[0]
+
+
+def test_256_long_required_checks_fit_with_a_snapshot_older_readers_accept() -> None:
+    jobs = [job(f"J{index}" + "a" * 245, 0, 1, 60, job_id=index + 10) for index in range(256)]
+    names = tuple(item.name for item in jobs)
+    for listed in (jobs, jobs[:1], [*jobs[1:], job(names[0], 0, 1, 60, "failure")]):
+        sticky = page(listed, gates=names)
+        assert len(sticky) <= COMMENT_CHARACTERS and sticky.rstrip().endswith(STICKY_MARKER)
+        found = SNAPSHOT_PATTERN.search(sticky)
+        snapshot = StickySnapshotV1.model_validate_json(found["snapshot"])
+        assert found["phase"] == "finished" and snapshot.gate_identities
+    assert "actions_job:Required gate" in page(PASSED), "a short list stays readable"
+
+
+def test_an_open_run_with_a_cancelled_check_is_not_called_cancelled_and_a_failed_extra_job_is_named() -> None:
+    tail = job("Tail", 194, 200)
+    stopped = page([PLAN, job(GATE, 60, 70, 90, "cancelled"), tail])
+    assert headline(stopped) == "Required check was cancelled"
+    assert "Tail had not finished when this was written." in visible(stopped)
+    failed = visible(page([*PASSED, job("Docs", 60, 70, 80, "failure"), tail]))
+    assert "Required check passed at 3m 14s" in failed and ">Docs</a> failed, but it is not a required check." in failed
+
+
+@pytest.mark.parametrize(("publisher", "says"), [(None, "CI finished, but no required check proves a pass"), (77, "CI had not finished")])
+def test_a_required_status_without_a_result_is_named(publisher, says) -> None:
+    pending = ObservedGateV1(kind="commit_status", identity="ci/types", display_name="ci/types", status="pending", conclusion=None,
+                             matched=True, observed_job_id=None, completed_at=None, elapsed_from_creation_seconds=None,
+                             elapsed_from_run_start_seconds=None, direct_prerequisites=[])
+    report = CiObservabilityReportV1.model_validate({**build_report(
+        repository="org/repo", pull_request_number=1, commit_statuses=[], gate_selectors=[], observed_at=START, billing_jobs=[],
+        run=GitHubRunV1(id=431, run_attempt=1, head_sha=HEAD, name="CI", status="in_progress", created_at=START, run_started_at=START),
+        latest_jobs=[PLAN, *([job("Report", 60, 70, job_id=77)] if publisher else [])],
+        extensions={"ci-esta.publisher-job-id": publisher} if publisher else {}).model_dump(), "required_gates": [pending]})
+    sticky = render_markdown(report)
+    assert headline(sticky) == says
+    assert "Required check without a result when this was written: ci&#47;types." in sticky

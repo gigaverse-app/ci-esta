@@ -62,6 +62,8 @@ def collect_measurements(client: GitHubActionsClient, run: GitHubRunV1, jobs: li
                 lanes = []
                 for lane in item.lanes:
                     current = [job for job in jobs if job_family(job.name) == job_family(lane.job)]
+                    if not current:
+                        errors.append(f"{artifact.name} / {lane.lane}: its job is not listed in this run")
                     if not current or any(
                         job.conclusion != "skipped" and not (
                             job.status == "completed" and job.conclusion == "success"
@@ -300,7 +302,7 @@ _SHARD_IMBALANCE_MIN_TAIL_RATIO = 1.5
 _SHARD_IMBALANCE_MIN_WALL_SECONDS = 10.0
 
 
-def _pool_shard_ceiling_seconds(pool: ShardPoolMeasurement) -> float | None:
+def pool_shard_ceiling_seconds(pool: ShardPoolMeasurement) -> float | None:
     """Theoretical shard-wall headroom (seconds) for complete, passing, concurrent imbalanced pools.
 
     Returns None for failed, incomplete, staggered, single-shard, or balanced pools.
@@ -436,7 +438,7 @@ def render_shard_diagnostics(
             spread_text = _format_spread(spread) if spread is not None else "—"
             failed_count = sum(1 for shard in pool.shards if shard.exit_code != 0)
             complete = len(pool.shards) == pool.configured_shards
-            ceiling = _pool_shard_ceiling_seconds(pool)
+            ceiling = pool_shard_ceiling_seconds(pool)
             cpus_text = f" on {pool.cpu_count} {'CPU' if pool.cpu_count == 1 else 'CPUs'}" if pool.cpu_count else ""
 
             if failed_count:

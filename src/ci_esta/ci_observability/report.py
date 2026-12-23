@@ -4,15 +4,17 @@ Pure CI observability accounting and rendering.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime
 from decimal import Decimal
+from hashlib import sha256
 
 from pydantic import BaseModel, JsonValue
 
 from ci_esta.ci_observability import brand, markdown, optional_selection, work_selection
-from ci_esta.ci_observability.board import Board, State, count, duration, short
+from ci_esta.ci_observability.board import Board, State, count, duration, listed
 from ci_esta.ci_observability.critical_path import analyze
 from ci_esta.ci_observability.efficiency import render_avoided_work, render_cost_diagnostics, render_shard_diagnostics
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
@@ -496,14 +498,17 @@ def _gate_conclusion(report: CiObservabilityReportV1) -> str:
 
 
 def sticky_snapshot(report: CiObservabilityReportV1, phase: StickyPhase | None = None) -> StickySnapshotV1:
-    """What identifies this edit. A report on unfinished work is a plan page, so a finished one replaces it."""
-    running = Board(report).state is State.RUNNING
+    """What identifies this edit. A report is a finished page even on unfinished work, so no later plan replaces it."""
+    gates = tuple(sorted(f"{gate.kind}:{gate.identity}" for gate in report.required_gates))
+    if len("".join(gates)) > SNAPSHOT_CHARACTERS:
+        # Readers only ask whether two lists are the same, so a digest answers for a list too long to keep.
+        gates = (f"sha256:{sha256(json.dumps(gates).encode()).hexdigest()} ({len(gates)} checks)",)
     return StickySnapshotV1(
-        phase=phase or (StickyPhase.PLAN if running else StickyPhase.FINISHED),
+        phase=phase or StickyPhase.FINISHED,
         run_id=report.provenance.run_id,
         run_attempt=report.provenance.run_attempt,
         completed_gates=sum(gate.completed_at is not None for gate in report.required_gates),
-        gate_identities=tuple(sorted(f"{gate.kind}:{gate.identity}" for gate in report.required_gates)),
+        gate_identities=gates,
         observed_at=report.provenance.observed_at,
     )
 
@@ -536,6 +541,8 @@ def _estimated_cost(report: CiObservabilityReportV1) -> str:
 
 #: GitHub refuses a longer comment; the JSON artifact keeps everything.
 COMMENT_CHARACTERS = 65_536
+#: Required check names kept in the hidden snapshot, which no reader sees, before a digest stands for them.
+SNAPSHOT_CHARACTERS = 8_000
 #: Jobs listed in the Checks fold before the rest are counted.
 LISTED_JOBS = 60
 
@@ -566,7 +573,7 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     rested = [lane.job for lane in board.lanes if lane.outcome == "rested" and lane.job is not None]
     idle = [job for job in board.skipped if job not in rested]
     title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(rested)} rested" if rested else "") + (
-        f", {len(idle)} not run" if idle else "")
+        f", {len(idle)} not run" if idle else "") + (f", {len(report.unfinished_jobs)} had not finished" if report.unfinished_jobs else "")
     # The job writing this page is still running; its row would be wrong as soon as it is read.
     unfinished = {job.job_id for job in report.latest_attempt_jobs if job.status != "completed"}
     table = render_waterfall(report, exclude_job_ids=unfinished)
@@ -575,12 +582,9 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     if gates:
         table += ["", "| Required check | Result | Done at |", "|:--|:--|--:|", *gates, ""]
     if idle:
-        names = ", ".join(markdown.literal(short(job.name)) for job in idle[:LISTED_JOBS])
-        more = f" and {len(idle) - LISTED_JOBS} more" if len(idle) > LISTED_JOBS else ""
-        table += [f"**Not run:** {names}{more}. GitHub records that a job was skipped, not which condition did it.", ""]
-    problems = ([f"> Collection unavailable: {'; '.join(markdown.inline(error) for error in report.collection_errors)}", ""]
-                if report.collection_status == CollectionStatus.UNAVAILABLE else
-                [f"> Partial snapshot: {'; '.join(report.collection_errors)}", ""] if report.collection_errors else [])
+        table += [f"**Not run:** {listed((job.name for job in idle), LISTED_JOBS)}. GitHub records that a job was skipped, not which condition did it.", ""]
+    trouble = "Collection unavailable" if report.collection_status == CollectionStatus.UNAVAILABLE else "Partial snapshot"
+    problems = [f"> {trouble}: {'; '.join(markdown.literal(error) for error in report.collection_errors)}", ""] if report.collection_errors else []
     path, steps = _critical_path(report), render_slow_steps(report, exclude_job_ids=unfinished)
     return "\n".join(_details(title, [
         *table, "", *problems,
@@ -625,7 +629,7 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
     if report.collection_status == CollectionStatus.UNAVAILABLE:
         title, body = "Runners: no measurements", ["CI timing and cost are unavailable; no runner usage estimate is shown.", ""]
     else:
-        title = f"Runners: {format_seconds(report.runner_cost.raw_runner_seconds)} of runner time, {_estimated_cost(report)}"
+        title = f"Runners: {format_seconds(report.runner_cost.raw_runner_seconds)} of runner time{' when this was written' if report.unfinished_jobs else ''}, {_estimated_cost(report)}"
         body = _runner_summary(report)
     if len(report.runner_cost.billed_attempts) > 1:
         current = sum(job.wall_seconds or 0 for job in report.billing_jobs
@@ -666,15 +670,15 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
     if path is None:
         return []
     if path.status != "complete":
-        return [f"Critical path unavailable: {markdown.cell(path.reason)}", ""]
+        return [f"Critical path unavailable: {markdown.literal(path.reason)}", ""]
     idle = {job.name for job in report.latest_attempt_jobs if job.conclusion == "skipped"}
     return [
         f"Execution alone, without the waits ({format_seconds(path.execution_seconds)}): "
-        + " → ".join(markdown.cell(name) for name in path.execution_path if name not in idle),
+        + " → ".join(markdown.literal(name) for name in path.execution_path if name not in idle),
         "",
         "| Job | Execution (s) | Delay after prerequisites (s) | Execution slack (s) |",
         "| --- | ---: | ---: | ---: |",
-        *[f"| {markdown.cell(n.name)} | {n.execution_seconds:g} | {n.delay_seconds:g} | {n.slack_seconds:g} |"
+        *[f"| {markdown.literal(n.name)} | {n.execution_seconds:g} | {n.delay_seconds:g} | {n.slack_seconds:g} |"
           for n in path.nodes if n.name not in idle],
         "",
         "Delay includes scheduling, runner admission and other waits; it is not isolated queue time. "
@@ -719,7 +723,7 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
         labels = ", ".join(markdown.cell(markdown.code(label)) for label in job.runner_labels) or "unavailable"
         runner = " / ".join(markdown.cell(markdown.code(value)) for value in
                             (job.runner_name, job.runner_group_name) if value) or "unavailable"
-        name = markdown.cell(job.name)
+        name = markdown.literal(job.name)
         plugin = plugins.get(job.runner_labels[0]) if len(job.runner_labels) == 1 else None
         if job.source_run_id:
             url = f"https://github.com/{report.provenance.repository}/actions/runs/{job.source_run_id}/job/{job.job_id}"
@@ -751,8 +755,8 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
 
 def _prerequisites(report: CiObservabilityReportV1) -> list[str]:
     rows = [
-        f"| {markdown.cell(gate.display_name)} | "
-        f"{markdown.cell(prerequisite.display_name or prerequisite.job_id)} | {markdown.cell(prerequisite.result)} |"
+        f"| {markdown.literal(gate.display_name)} | "
+        f"{markdown.literal(prerequisite.display_name or prerequisite.job_id)} | {markdown.literal(prerequisite.result)} |"
         for gate in report.required_gates
         for prerequisite in gate.direct_prerequisites
     ]

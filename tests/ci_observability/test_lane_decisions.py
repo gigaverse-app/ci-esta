@@ -92,3 +92,16 @@ def test_execute_is_a_decision_even_when_github_did_not_run_the_job():
     record = read_lane_record(API(lanes=[lane]), RUN, JOBS, [])
     assert record.lanes[0].reason_code == "reuse_disabled"
     assert record.lanes[0].source is None
+
+
+def test_a_child_of_a_skipped_reusable_workflow_keeps_its_name_when_the_run_has_ended():
+    """GitHub lists only the skipped caller, before the end and after it."""
+    lane = {**LANE, "job_name": "Tests / Python", "decision": "execute", "reason_code": "no_pr_runs", "source": None}
+    for run in (RUN.model_copy(update={"status": "in_progress"}), RUN):
+        assert [kept.job_name for kept in read_lane_record(API(lanes=[lane]), run, JOBS, []).lanes] == ["Tests / Python"]
+
+
+def test_a_receipt_whose_job_is_not_listed_is_unknown_and_not_absent():
+    records, errors = collect_measurements(API(), RUN, JOBS[:1])
+    assert records[0].lanes == []
+    assert errors == ["ci-esta-reuse-plan-2 / tests: its job is not listed in this run"]

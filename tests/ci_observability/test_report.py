@@ -1,3 +1,4 @@
+import html
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -364,11 +365,11 @@ def test_report_separates_latest_topology_from_all_attempt_runner_cost() -> None
     # One row per job. The text marks the job that finished last before the required checks passed.
     rows = [line for line in markdown.splitlines() if line.startswith(("| ◆", "| ✓"))]
     assert ["critical path" in row for row in rows] == [True, False]
-    assert "Build: image" in rows[0] and "**2m&nbsp;1s**" in rows[0]
+    assert "Build: image" in html.unescape(rows[0]) and "**2m&nbsp;1s**" in rows[0]
     assert "Required gate" in rows[1] and "**59s**" in rows[1]
     assert "| Backend validation | success | 2m 15s |" in markdown
     assert "| Required gate | Plan | success |" in markdown
-    assert "| Build: image | unavailable | unavailable | 1 | 61s | 2 | 1s | 59s |" in markdown
+    assert "| Build: image | unavailable | unavailable | 1 | 61s | 2 | 1s | 59s |" in html.unescape(markdown)
     assert "2.0 min (33%)" in markdown
     assert "_pytest: 4271 passed, 0 failed._" in markdown
     assert "_Coverage: 70.5% line\\_rate._" in markdown
@@ -540,9 +541,7 @@ def test_active_skipped_reversed_and_missing_gate_data_are_explicit() -> None:
     assert report.latest_attempt_jobs[3].timing_status == "complete"
     assert report.merge_ready_from_creation_seconds is None
     page = render_markdown(report)
-    assert "CI is running</h3>" in page
-    # Every figure in a fold would be stale before the next edit.
-    assert "<details>" not in page
+    assert "CI had not finished</h3>" in page and "Active had not finished when this was written." in page
     assert 'gate_conclusion="pending"' in render_prometheus(report)
 
 
@@ -579,7 +578,7 @@ def test_merge_ready_requires_success_and_ignores_later_reporting(conclusion: st
     assert report.merge_ready_from_creation_seconds == expected
     markdown = render_markdown(report)
     headline = markdown.splitlines()[0]
-    says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI is running",
+    says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI had not finished",
             "cancelled": "CI was cancelled", "skipped": "Required check was skipped after 2m 6s"}
     assert says[conclusion] in headline
 
@@ -803,7 +802,7 @@ def test_every_fold_is_closed_and_in_reading_order() -> None:
 @pytest.mark.parametrize("conclusion,expected", [
     ("success", "Passed in "),
     ("failure", "First job failed at "),
-    (None, "CI is running"),
+    (None, "CI had not finished"),
 ])
 def test_status_line_reports_gate_results_independently_of_snapshot_completeness(conclusion, expected) -> None:
     gate = _job(job_id=FIRST_JOB_ID, name="Validation gate", attempt=RUN_ATTEMPT,
@@ -929,7 +928,7 @@ def test_passing_type_check_does_not_finish_active_pytest_pool():
                           billing_jobs=jobs, commit_statuses=[], gate_selectors=[selector], observed_at=OBSERVED_AT)
     assert report.required_gates[0].conclusion == "success"
     rendered = render_markdown(report)
-    assert "CI is running" in rendered and "Passed" not in rendered
+    assert "Required check passed at" in rendered and "had not finished when this was written" in rendered and "Passed" not in rendered
 
 
 @pytest.mark.parametrize("publisher", [SECOND_JOB_ID, None])
@@ -944,5 +943,5 @@ def test_only_the_recorded_publisher_may_still_run_on_a_finished_page(publisher)
                           billing_jobs=[gate, active], commit_statuses=[], observed_at=OBSERVED_AT,
                           gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")],
                           extensions={"ci-esta.publisher-job-id": publisher} if publisher else {})
-    assert report.work_pending is (publisher is None)
+    assert bool(report.unfinished_jobs) is (publisher is None)
     assert ("Passed in" in render_markdown(report)) is (publisher is not None)

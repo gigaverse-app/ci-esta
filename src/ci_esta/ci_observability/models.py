@@ -554,15 +554,15 @@ class CiObservabilityReportV1(BaseModel):
     critical_path: CriticalPathResult | None = None
 
     @property
-    def work_pending(self) -> bool:
-        """A successful subset of checks cannot speak for unfinished validation."""
+    def unfinished_jobs(self) -> list[ObservedJobV1]:
+        """A successful subset of checks cannot speak for these. The job that writes the report is not one."""
         publisher = self.extensions.get("ci-esta.publisher-job-id")
-        return any(job.status != "completed" and job.job_id != publisher for job in self.latest_attempt_jobs)
+        return [job for job in self.latest_attempt_jobs if job.status != "completed" and job.job_id != publisher]
 
     @property
     def attempt_elapsed_seconds(self) -> float | None:
         """Gate latency for this attempt; retain literal creation metrics separately."""
-        if self.work_pending:
+        if self.unfinished_jobs:
             return None
         if self.provenance.run_attempt > 1:
             return self.merge_ready_from_run_start_seconds

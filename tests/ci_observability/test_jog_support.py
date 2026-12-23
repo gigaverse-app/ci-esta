@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import subprocess
@@ -446,7 +447,7 @@ def test_action_run_enriches_jog_telemetry_advice_and_prometheus(tmp_path: Path,
     assert "Jog runner telemetry" in md
     assert "1 OOM kill" in md
     assert "Run suite" in md
-    assert "Move to" not in md and "OOM kill observed; move to jog-16vcpu" in md
+    assert "Move to" not in md and "OOM kill observed; move to jog-16vcpu" in html.unescape(md)
     assert 'ci_jog_billed_cost_usd{pool="jog-8vcpu"} 0.0044' in prom
     assert 'ci_runner_memory_kills_total{pool="jog-8vcpu"} 1' in prom
     assert 'ci_runner_memory_peak_bytes{pool="jog-8vcpu"}' in prom

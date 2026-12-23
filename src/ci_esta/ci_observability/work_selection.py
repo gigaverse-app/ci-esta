@@ -132,7 +132,7 @@ def _render_execution(name: str, execution: WorkExecutionV1) -> list[str]:
     lines = [f"#### {markdown.inline(name)}: {execution.mode}", "",
              "| Result | Files executed / full inventory | Test wall time | Runtime |",
              "| :-- | --: | --: | :-- |",
-             f"| {execution.status.replace('_', ' ')} | {count} | {wall} | {markdown.cell(execution.runtime)} |", ""]
+             f"| {execution.status.replace('_', ' ')} | {count} | {wall} | {markdown.literal(execution.runtime)} |", ""]
     if files is not None and execution.status == "passed" and len(files) < execution.total_files:
         lines += [f"**{execution.total_files - len(files)} test files avoided.** "
                   "File-count reduction is not a measured time saving.", ""]

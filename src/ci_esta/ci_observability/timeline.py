@@ -188,7 +188,7 @@ def render_waterfall(
         if len(display_name) > 42:
             display_name = display_name[:41].rstrip() + "…"
         url = job_url(report.provenance.repository, report.provenance.run_id, job.job_id)
-        escaped = markdown.cell(display_name)
+        escaped = markdown.literal(display_name)
         linked = f"[**{escaped}**]({url})" if (is_cp or is_gate or bar_kind == "fail") else f"[{escaped}]({url})"
         role_note = f"<br><sub>{role}</sub>" if role else ""
         job_cell = f"{symbol} {linked}{role_note}"
@@ -271,7 +271,7 @@ def render_slow_steps(
             url = job_url(report.provenance.repository, report.provenance.run_id, job.job_id)
             prefix = "✕ " if failed_step else ""
             step_cell = f"{prefix}{markdown.cell(markdown.code(step_name))}"
-            job_cell = f"[{markdown.cell(short_job_name(job.name))}]({url})"
+            job_cell = f"[{markdown.literal(short_job_name(job.name))}]({url})"
             share = (
                 f"{min(100, round(step_wall / job.wall_seconds * 100))}%"
                 if job.wall_seconds and job.wall_seconds > 0
