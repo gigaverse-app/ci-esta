@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.github import GitHubActionsClient, linked_worker_runs
 from ci_esta.ci_observability.impact import ImpactComparison, collect_impact
+from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, read_lane_record
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
@@ -35,8 +36,11 @@ from ci_esta.ci_observability.models import (
     GitHubRunV1,
     RepositorySignalV1,
     RunnerSkuRateV1,
+    StickyPhase,
+    StickySnapshotV1,
 )
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
+from ci_esta.ci_observability.publication import render_update
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -89,6 +93,8 @@ class ActionConfig(BaseModel):
     full_suite_reference_output: Path = Path("ci-full-suite-reference.json")
     #: The run's pytest-selective lane plan; empty disables the lane section.
     lane_selection_artifact: str = ""
+    sticky_phase: StickyPhase | None = None
+    publisher_job: str = ""
     #: Keys the sticky, so several observed workflows each keep their own comment.
     sticky_key: str = ""
     sticky_workflow: str = ""
@@ -138,6 +144,8 @@ class ActionConfig(BaseModel):
             work_selection_artifact=os.environ.get("INPUT_WORK_SELECTION_ARTIFACT", "").strip(),
             impact_comparisons=TypeAdapter(list[ImpactComparison]).validate_json(
                 os.environ.get("INPUT_IMPACT_COMPARISONS_JSON", "[]")),
+            sticky_phase=os.environ.get("INPUT_STICKY_PHASE") or None,
+            publisher_job=os.environ.get("INPUT_PUBLISHER_JOB", ""),
             sticky_key=os.environ.get("INPUT_STICKY_KEY", "").strip(),
             sticky_workflow=os.environ.get("INPUT_STICKY_WORKFLOW", "").strip(),
             job_dependencies=TypeAdapter(dict[str, list[str]]).validate_json(
@@ -332,12 +340,66 @@ def _own_reference(
     )
 
 
+def _publisher_job_id(config: ActionConfig, jobs: list[GitHubJobV1]) -> int | None:
+    """Match only an active job. A workflow_run observer has its own unrelated job ID."""
+    if config.publisher_job:
+        matches = [job for job in jobs if job.name == config.publisher_job]
+    elif (os.getenv("GITHUB_RUN_ID"), os.getenv("GITHUB_RUN_ATTEMPT")) == (
+        str(config.run_id), str(config.run_attempt)
+    ):
+        check_id = os.getenv("CI_ESTA_CHECK_RUN_ID")
+        runner = os.getenv("RUNNER_NAME")
+        if check_id:
+            matches = [job for job in jobs if str(job.id) == check_id]
+        else:
+            matches = [job for job in jobs if runner and job.runner_name == runner and job.status == "in_progress"]
+    else:
+        return None
+    return matches[0].id if len(matches) == 1 and matches[0].status == "in_progress" else None
+
+
+def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed_at: datetime) -> None:
+    """The start job has no dependency on planning. Plan runs after all planners."""
+    if not config.post_sticky or config.pull_request_number is None:
+        return
+    source = client.get_run(config.run_id)
+    if (source.run_attempt != config.run_attempt or source.status == "completed"
+            or config.commit_sha and source.head_sha != config.commit_sha
+            or config.sticky_workflow and source.name != config.sticky_workflow):
+        return
+
+    phase = config.sticky_phase
+    assert phase is not None
+    record = selection = None
+    if phase == StickyPhase.PLAN:
+        from ci_esta.ci_observability.efficiency import collect_measurements
+
+        jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
+        measurements, _ = collect_measurements(client, source, jobs)
+        record = read_lane_record(client, source, jobs, measurements)
+        selection = _test_selection(client, config, source)
+    snapshot = StickySnapshotV1(run_id=source.id, run_attempt=source.run_attempt, phase=phase,
+                                completed_gates=0, observed_at=observed_at)
+    marker = sticky_marker(config.sticky_key)
+    body = render_update(config.repository, snapshot, marker, record=record, selection=selection)
+    client.upsert_sticky(config.pull_request_number, marker, body, snapshot, head_sha=source.head_sha)
+
+
 def run(config: ActionConfig, observed_at: datetime) -> int:
     started = perf_counter()
     client = GitHubActionsClient(config.repository, config.github_token, config.api_url,
                                 workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
     errors: list[str] = []
     reference_to_record: FullSuiteReferenceV1 | None = None
+    run_metadata = record = None
+    if config.sticky_phase in (StickyPhase.START, StickyPhase.PLAN):
+        try:
+            publish_progress(client, config, observed_at)
+        except Exception as error:
+            print(f"::warning::CI progress unavailable ({type(error).__name__})")
+        finally:
+            client.close()
+        return 0
     try:
         run_metadata = client.get_run(config.run_id)
         older_attempt = run_metadata.run_attempt != config.run_attempt
@@ -442,6 +504,13 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 statuses = client.list_commit_statuses(run_metadata.head_sha)
             except Exception as error:
                 errors.append(f"commit statuses unavailable: {error}")
+        extensions = dict(config.extensions)
+        extensions.pop(LANES_EXTENSION, None)
+        extensions.pop("ci-esta.publisher-job-id", None)
+        if publisher := _publisher_job_id(config, latest_jobs):
+            extensions["ci-esta.publisher-job-id"] = publisher
+        if record := read_lane_record(client, run_metadata, latest_jobs, measurements):
+            extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         report = build_report(
             repository=config.repository,
             pull_request_number=config.pull_request_number,
@@ -454,7 +523,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             overlapping_prior_runs=overlapping_prior_runs,
             collection_errors=errors,
             repository_signals=config.repository_signals,
-            extensions=config.extensions,
+            extensions=extensions,
             runner_sku_rates=config.runner_sku_rates,
             pricing_plugins=config.pricing_plugins,
             test_selection=test_selection,
@@ -536,7 +605,21 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     collected = perf_counter()
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
-    markdown = render_markdown(report, marker)
+    snapshot = sticky_snapshot(report)
+    cancelled = (run_metadata and run_metadata.conclusion == "cancelled") or any(
+        gate.conclusion == "cancelled" for gate in report.required_gates
+    )
+    if any(gate.conclusion in {"failure", "error", "timed_out"} for gate in report.required_gates) or (
+        cancelled and report.first_failed_job is not None
+    ):
+        markdown = render_markdown(report, marker)
+    elif cancelled:
+        markdown = render_update(config.repository, snapshot, marker, cancelled=True)
+    elif run_metadata and run_metadata.status != "completed" and (not report.latest_attempt_jobs or report.work_pending):
+        snapshot = snapshot.model_copy(update={"phase": StickyPhase.PLAN})
+        markdown = render_update(config.repository, snapshot, marker, record=record)
+    else:
+        markdown = render_markdown(report, marker)
     prometheus = render_prometheus(report)
     _write_outputs(config, report_json, markdown, prometheus)
     if reference_to_record is not None:
@@ -550,7 +633,8 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 config.pull_request_number,
                 marker,
                 markdown,
-                sticky_snapshot(report),
+                snapshot,
+                head_sha=report.provenance.head_sha,
             )
         except Exception as error:
             print(f"::warning::CI observability sticky unavailable: {error}")

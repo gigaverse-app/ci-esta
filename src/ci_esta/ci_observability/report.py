@@ -52,7 +52,6 @@ from ci_esta.timing import elapsed_seconds
 STICKY_MARKER = "<!-- ci-observability-v1 -->"
 #: The keyed sticky marker's prefix. A bare marker is never a substring of a keyed one.
 STICKY_KEY_MARKER_PREFIX = "<!-- ci-observability-v1 key="
-SNAPSHOT_MARKER_PREFIX = "<!-- ci-observability-snapshot "
 
 
 def _elapsed(start: datetime | None, end: datetime | None, *, allow_zero: bool = False) -> float | None:
