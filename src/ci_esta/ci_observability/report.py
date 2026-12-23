@@ -564,7 +564,10 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
     """Every job and required check, then what the finish time was made of."""
     jobs = sorted(board.ran, key=lambda job: (job.start_offset_seconds or 0, job.name))
-    title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(board.skipped)} not run" if board.skipped else "")
+    rested = [lane.job for lane in board.lanes if lane.outcome == "rested" and lane.job is not None]
+    idle = [job for job in board.skipped if job not in rested]
+    title = f"Checks: {count(len(jobs), 'job')} ran" + (f", {len(rested)} rested" if rested else "") + (
+        f", {len(idle)} not run" if idle else "")
     rows = [f"| {board.job_icon(job)} {board.link(job)} | "
             f"{duration(job.queue_seconds) if job.queue_seconds is not None else 'unknown'} + {duration(job.wall_seconds or 0)} | "
             f"{duration(job.end_offset_seconds) if job.end_offset_seconds is not None else 'unknown'} |" for job in jobs[:LISTED_JOBS]]
@@ -575,9 +578,9 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
              f"{duration(at) if (at := board.gate_seconds(gate)) is not None else 'unknown'} |" for gate in report.required_gates]
     if gates:
         table += ["| Required check | Result | Done at |", "|:--|:--|--:|", *gates, ""]
-    if board.skipped:
-        names = ", ".join(markdown.literal(short(job.name)) for job in board.skipped[:LISTED_JOBS])
-        more = f" and {len(board.skipped) - LISTED_JOBS} more" if len(board.skipped) > LISTED_JOBS else ""
+    if idle:
+        names = ", ".join(markdown.literal(short(job.name)) for job in idle[:LISTED_JOBS])
+        more = f" and {len(idle) - LISTED_JOBS} more" if len(idle) > LISTED_JOBS else ""
         table += [f"**Not run:** {names}{more}. GitHub records that a job was skipped, not which condition did it.", ""]
     problems = ([f"> Collection unavailable: {'; '.join(markdown.inline(error) for error in report.collection_errors)}", ""]
                 if report.collection_status == CollectionStatus.UNAVAILABLE else
@@ -674,6 +677,7 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
         return []
     if path.status != "complete":
         return [f"Critical path unavailable: {markdown.cell(path.reason)}", ""]
+    idle = {job.name for job in report.latest_attempt_jobs if job.conclusion == "skipped"}
     return [
         "### Critical path",
         "",
@@ -686,11 +690,12 @@ def _critical_path(report: CiObservabilityReportV1) -> list[str]:
         "| Job | Execution (s) | Delay after prerequisites (s) | Execution slack (s) |",
         "| --- | ---: | ---: | ---: |",
         *[f"| {markdown.cell(n.name)} | {n.execution_seconds:g} | {n.delay_seconds:g} | {n.slack_seconds:g} |"
-          for n in path.nodes],
+          for n in path.nodes if n.name not in idle],
         "",
         "Delay includes scheduling, runner admission and other waits; it is not isolated queue time. "
         "Execution CPM holds measured durations constant and excludes those delays. "
-        "The declared DAG must cover every prerequisite; this analysis does not assert validation success.",
+        "The declared DAG must cover every prerequisite; this analysis does not assert validation success. "
+        "Jobs that did not run are left out.",
         "",
     ]
 

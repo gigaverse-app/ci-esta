@@ -863,12 +863,12 @@ def test_visible_summary_text_cannot_inject_markup_or_expand_its_details() -> No
 
 
 @pytest.mark.parametrize(("cost", "summary"), [(COST, "about $0.18 estimated"), (None, "cost unknown: a runner has no price set")])
-def test_the_runners_fold_and_the_footer_state_the_cost_or_why_it_is_unknown(cost: Decimal | None, summary: str) -> None:
+def test_the_runners_fold_states_the_cost_once_or_why_it_is_unknown(cost: Decimal | None, summary: str) -> None:
     sticky = _sticky_with_selection(runner_cost=RunnerCostV1(
         raw_runner_seconds=0, estimated_rounded_runner_minutes=ROUNDED_MINUTES, rounding_waste_seconds=0,
         billed_attempts=[RUN_ATTEMPT], estimated_cost_usd=cost))
     assert f"<summary>Runners: 16 min of runner time, {summary}</summary>" in sticky
-    assert summary in sticky.rsplit("<sub>", 1)[1]
+    assert summary not in sticky.rsplit("<sub>", 1)[1]
 
 
 def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_selection() -> None:

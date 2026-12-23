@@ -196,6 +196,17 @@ def test_an_unknown_reason_code_is_shown_and_not_translated() -> None:
         [*PASSED, job("Types", 60, 70, 80)], lanes=[lane("python", "Types", "brand_new_code")])
 
 
+def test_the_checks_fold_does_not_call_a_rested_lane_not_run() -> None:
+    sticky = page([*PASSED, job("Migrations", 60, conclusion="skipped"), job("Docs", 60, conclusion="skipped")],
+                  lanes=[lane("migrations", "Migrations")])
+    assert "Checks: 3 jobs ran, 1 rested, 1 not run" in sticky
+    assert "**Not run:** Docs." in sticky
+
+
+def test_a_finished_run_without_a_recorded_prediction_does_not_promise_one() -> None:
+    assert "prediction" not in visible(page(PASSED))
+
+
 def test_a_run_without_a_lane_record_claims_nothing_about_lanes() -> None:
     assert "Lanes" not in visible(page(PASSED))
     assert "no lane was checked for an earlier pass" in visible(page(PASSED, lanes=[]))

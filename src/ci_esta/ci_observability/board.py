@@ -454,6 +454,8 @@ class Board:
             opening = f"<b>Predicted: about {rounded_minutes(self.prediction.seconds)}</b>," if self.state is State.PASSED else (
                 "The prediction was" if self.late else "That is")
             lines = [f"{opening} {basis}."]
+        elif self.state is State.PASSED and not self.prediction.reason:
+            lines = []  # A finished run without a recorded prediction, such as one from an older report.
         else:
             lines = [f"No prediction yet{f': {literal(self.prediction.reason)}' if self.prediction.reason else ''}."]
         noticed = self._noticed() if self.state in (State.PASSED, State.FAILED) else None
