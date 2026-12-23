@@ -139,7 +139,8 @@ look yourself for:
 - the workflow file that holds the job;
 - tool configuration, lock files and pinned versions the job reads;
 - files a script opens by path;
-- filters inside a local composite action, and lists in `on: paths:`, which it does not inspect.
+- filters inside a local composite action, conditions that read the filter's combined `changes`
+  output, and lists in `on: paths:`, none of which it inspects.
 
 It also reports `reuse-no-lanes` when `resolve-lane-evidence` is called with `lanes: '{}'`,
 which can never let a job rest.

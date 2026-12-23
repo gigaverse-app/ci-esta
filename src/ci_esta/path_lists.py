@@ -22,8 +22,13 @@ from ci_esta.workflow_graph import WorkflowGraph, is_workflow, strings
 PATHS_FILTER = re.compile(r"[\w.-]+/paths-filter@", re.IGNORECASE)
 #: Files a job executes. A README or a lock file it names may be a cache key, so those are left out.
 EXECUTED = frozenset({".bash", ".cjs", ".js", ".mjs", ".php", ".ps1", ".py", ".rb", ".sh", ".ts"})
-#: The job also runs on every pull request, whatever the list says: `list == 'true' || event == 'pull_request'`.
-ALWAYS_ON_PULL_REQUESTS = re.compile(r"\|\|\s*\(?\s*github\.event_name\s*==\s*['\"]pull_request['\"]\s*(?:\}|\|\||\)|$)")
+#: `list == 'true' || github.event_name == 'pull_request'`, in either order: every pull request may run the job
+#: whatever the list says. `(event == 'pull_request' || ...) && list` also matches and stays unreported.
+PULL_REQUEST = r"github\.event_name\s*==\s*['\"]pull_request['\"]"
+ALWAYS_ON_PULL_REQUESTS = re.compile(rf"\|\|\s*\(?\s*{PULL_REQUEST}|{PULL_REQUEST}\s*\)?\s*\|\|")
+#: An output read so that the job runs when the list does not match: `list != 'true'`, `!list`.
+OUTPUT = r"needs\.[\w-]+\.outputs(?:\.[\w-]+|\[[^\]]*\])"
+NEGATED = re.compile(rf"!\s*{OUTPUT}|{OUTPUT}\s*(?:!=\s*['\"]true['\"]|==\s*['\"]false['\"])")
 NEVER_RUNS = re.compile(r"&&\s*false\s*(?:\}\}\s*)?$")
 BRACES = re.compile(r"\{([^{}]*,[^{}]*)\}")
 
@@ -95,7 +100,7 @@ def unlisted_files(graph: WorkflowGraph) -> list[UnlistedFiles]:
         lists = [(f"needs.{name}", output, listed) for name, job in jobs.items()
                  for output, listed in path_lists(graph, job)]
         for name, job in jobs.items():
-            condition = str(job.get("if", "")).strip()
+            condition = NEGATED.sub("", str(job.get("if", "")).strip())
             admitting = [listed for owner, output, listed in lists if output_read(owner, output, condition)]
             if not admitting or ALWAYS_ON_PULL_REQUESTS.search(condition) or NEVER_RUNS.search(condition):
                 continue
