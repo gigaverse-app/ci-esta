@@ -53,7 +53,7 @@ def visible(sticky):
 
 
 def headline(sticky):
-    return re.sub(r"<[^>]*>", "", sticky.splitlines()[0]).strip()
+    return re.sub(r"<[^>]*>", "", next(line for line in sticky.splitlines() if line.startswith("<h3>"))).strip()
 
 
 PLAN = job("Plan", 0, 20, 60)
@@ -582,3 +582,28 @@ def test_names_that_grow_when_escaped_still_fit_with_every_marker(name) -> None:
         assert len(sticky) <= COMMENT_CHARACTERS and sticky.rstrip().endswith(STICKY_MARKER)
         assert SNAPSHOT_PATTERN.search(sticky) and f"Lanes: 0 of {many} rested." in visible(sticky)
         assert sticky.count("<details>") == sticky.count("</details>") and sticky.count("<table>") == sticky.count("</table>")
+
+
+# ---- the banner and the badges
+
+def badges(sticky):
+    return re.findall(r'<img alt="([^"]*)" src="https://img.shields.io', sticky)
+
+
+@pytest.mark.parametrize("phase", ["start", "plan", None])
+def test_every_page_opens_with_the_banner_then_the_badges(phase) -> None:
+    lines = page(PASSED, needs=NEEDS, **({"phase": phase} if phase else {})).splitlines()
+    assert "sticky-banner-dark.svg" in lines[0] and "sticky-banner-light.svg" in lines[0]
+    assert "img.shields.io" in lines[2] and lines[4].startswith("<h3>")
+
+
+def test_the_badges_hold_the_runs_own_figures() -> None:
+    shown = badges(page(PASSED, needs=NEEDS, lanes=[lane("migrations", "Migrations"), lane("python", "Tests", "receipt_mismatch")]))
+    assert shown[0] == "CI gates passed: 3m 14s"
+    assert {"executed: 3 jobs", "reused: 1 / 2 lanes"} <= set(shown)
+
+
+def test_a_failed_page_has_a_failed_badge_and_no_passed_one() -> None:
+    shown = badges(page([PLAN, job("Tests", 60, 70, 202, conclusion="failure"), GATE_FAILED]))
+    assert shown[0].startswith("First job failed at: ")
+    assert not any("passed" in each for each in shown)

@@ -7,8 +7,8 @@ finished, the same page shows the verdict, one clock for the whole run, the jobs
 length, and what each lane did.
 
 Every picture is a small static SVG from `docs/assets/board`, stretched by its HTML width: GitHub
-strips styles from comments but keeps `width`. No run data goes into an image or its address, and
-every row says in words what its picture shows.
+strips styles from comments but keeps `width`. Every row says in words what its picture shows. Only
+the badges under the banner carry run data in their address, and only counts, times and cost.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from functools import cached_property
 from statistics import median
@@ -662,8 +663,38 @@ class Board:
         used = [f"{image(name, 22)} {words}" for name, words in says if f"/{name}.svg" in body]
         return f"<sub>{' &nbsp; '.join(used)}</sub>" if used else ""
 
+    def _badges(self) -> list[str]:
+        """The run at a glance. Each badge is a figure this page knows; one it does not know is left out."""
+        files, cost = self.selected_files, self.report.runner_cost
+        selected = [brand.badge("selected", f"{files[0]:,} / {files[1]:,} files", brand.BLUE)] if files else []
+        if self.state is State.RUNNING:
+            usual = [brand.badge("usual time", self.usual, brand.GREY)] if self.usual and not self.late else []
+            return [brand.badge("CI gates", "running", brand.AMBER), *usual, *selected]
+        if self.state is State.PASSED:
+            verdict = ("CI gates passed", duration(self.seconds)) if self.seconds is not None else ("CI gates", "passed")
+        elif self.state is State.FAILED:
+            timed = self.verdict.at is not None
+            verdict = (f"{self.verdict.owner} {self.verdict.outcome} at", duration(self.verdict.at)) if timed else (self.verdict.owner, self.verdict.outcome)
+        else:
+            verdict = ("CI gates", "not confirmed")
+        color = {State.PASSED: brand.GREEN, State.FAILED: brand.RED}.get(self.state, brand.AMBER)
+        badges = [brand.badge(*verdict, color), *selected]
+        if self.report.collection_status is CollectionStatus.UNAVAILABLE:
+            return badges
+        partial = " so far" if self.report.unfinished_jobs else ""
+        badges.append(brand.badge("executed" + partial, count(len(self.ran), "job"), brand.BLUE))
+        rested = sum(lane.outcome == "rested" for lane in self.lanes)
+        badges.append(brand.badge("reused" + partial, f"{rested} / {count(len(self.lanes), 'lane')}" if self.record is not None else count(rested, "lane"), brand.BLUE))
+        badges.append(brand.badge("runner" + partial, duration(cost.raw_runner_seconds), brand.GREY))
+        if (usd := cost.estimated_cost_usd) is not None:
+            badges.append(brand.badge("est. cost" + partial, "under $0.01" if 0 < usd < Decimal("0.01") else f"${usd:,.2f}", brand.GREY))
+        return badges
+
     def render(self) -> list[str]:
         """The whole visible page above the folds."""
+        return [brand.banner(), "", " ".join(self._badges()), "", *self._board()]
+
+    def _board(self) -> list[str]:
         mascot = {State.PASSED: "sun-pass", State.FAILED: "sun-fail"}.get(self.state, "sun-run")
         title = f"<h3>{image(mascot, 40, alt='CI-esta')} {self.headline()}</h3>"
         lead = "<br>".join(self.lead())

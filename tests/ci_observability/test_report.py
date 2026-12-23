@@ -71,6 +71,10 @@ def _run() -> GitHubRunV1:
     )
 
 
+def _headline(markdown: str) -> str:
+    return next(line for line in markdown.splitlines() if line.startswith("<h3>"))
+
+
 def _job(
     *,
     job_id: int,
@@ -361,7 +365,7 @@ def test_report_separates_latest_topology_from_all_attempt_runner_cost() -> None
     assert report.longest_latest_job_seconds == 121.0
 
     markdown = render_markdown(report)
-    assert "Passed in 2m 15s</h3>" in markdown.splitlines()[0]
+    assert "Passed in 2m 15s</h3>" in _headline(markdown)
     # One row per job. The text marks the job that finished last before the required checks passed.
     rows = [line for line in markdown.splitlines() if line.startswith(("| ◆", "| ✓"))]
     assert ["critical path" in row for row in rows] == [True, False]
@@ -577,7 +581,7 @@ def test_merge_ready_requires_success_and_ignores_later_reporting(conclusion: st
     expected = (FIRST_END - CREATED_AT).total_seconds() if conclusion == "success" else None
     assert report.merge_ready_from_creation_seconds == expected
     markdown = render_markdown(report)
-    headline = markdown.splitlines()[0]
+    headline = _headline(markdown)
     says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI had not finished",
             "cancelled": "Required check was cancelled at 2m 6s", "skipped": "CI finished, but no required check proves a pass"}
     assert says[conclusion] in headline
@@ -631,7 +635,7 @@ def test_unavailable_report_is_schema_valid_and_fail_open() -> None:
     assert report.provenance.workflow_created_at is None
     assert report.runner_cost.raw_runner_seconds == 0.0
     assert "Collection unavailable: GitHub API unavailable" in render_markdown(report)
-    assert "No timing for this run" in render_markdown(report).splitlines()[0]
+    assert "No timing for this run" in _headline(render_markdown(report))
 
 
 def test_additive_admission_and_overlap_fields_accept_older_v1_artifacts() -> None:
