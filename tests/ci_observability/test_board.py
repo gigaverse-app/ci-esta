@@ -452,6 +452,7 @@ def test_proven_reuse_is_shown_whatever_the_lane_record_says() -> None:
         assert "took 42s of runner time then" in lane_words(sticky)
         assert ("1 rested." if lanes is None else "1 of 2 rested.") in visible(sticky)
         assert "Not run:" not in sticky
+        assert "1 lane</strong> reused" in sticky
 
 
 def test_a_reuse_that_could_not_be_checked_is_not_counted_as_none() -> None:

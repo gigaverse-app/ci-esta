@@ -158,7 +158,8 @@ def _reused(report: CiObservabilityReportV1) -> tuple[str, str]:
     # Receipts and work decisions can describe the same work. Prefer measured
     # lanes, and never sum their count with provider work units.
     if any(isinstance(item, ReuseMeasurement) for item in report.measurements):
-        return f"{reused_lane_count(report)} lanes", "confirmed reused" if unchecked_reuses(report) else "reused"
+        count = reused_lane_count(report)
+        return f"{count} lane{'s' * (count != 1)}", "confirmed reused" if unchecked_reuses(report) else "reused"
     if report.work_selection is not None:
         decisions = report.work_selection.decisions
         return f"{sum(item.decision == 'reused' for item in decisions):,} / {len(decisions):,} work units", "reused"
