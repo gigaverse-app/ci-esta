@@ -35,6 +35,37 @@ if: ${{ !cancelled() && (needs.plan.result != 'success' || !fromJSON(needs.plan.
 
 The planner-failure branch is essential: missing evidence runs tests. Use the [complete dogfood workflow](../.github/workflows/ci.yml) as a working example of outputs, admission, receipts and an aggregate gate.
 
+## Explain the plan on a pull request
+
+Give the resolver the planner's exact Actions display name with `planner-job`
+(for example, `Evidence plan`). The default is the job ID, which works when
+the job has no separate display name. Use one resolver per workflow attempt.
+It uploads `lanes.json` in `ci-esta-lanes-<workflow>-<attempt>` even when reuse
+is disabled or selection is empty. A workflow name like `Unit tests` becomes
+`Unit-tests`. A missing upload leaves reasons unavailable.
+
+The report stores checked explanations in `extensions["ci-esta/lanes/v1"]`.
+An execute decision means the resolver found no usable proof. GitHub may still
+skip that job. A reused decision needs independent verification against the
+existing `ci-esta/reuse/v1` measurements and source jobs. Older readers ignore
+the separate file. A job that attested to child work cannot tell us how long
+those children took.
+
+The [CI workflow](../.github/workflows/ci.yml) publishes one comment in stages.
+For same-repository PRs, give only the reporting jobs PR write access. Pass
+the PR head SHA and number to `actions/ci-observability`. Run `sticky-phase: start`
+independently and `sticky-phase: plan` after the planner. Those two calls only
+update the comment. Leave the input empty for a full report. For a reporter
+inside the measured run, set `publisher-job` to its exact unique display name
+so its own execution does not hold the result open.
+
+Give **every writer** the same job concurrency group
+`ci-esta-publish-${{ github.repository }}-${{ github.event.pull_request.number }}`
+and `cancel-in-progress: false`. The [completed-run observer](../.github/workflows/observe-ci.yml)
+uses the same PR number from the source run via the reusable report workflow.
+Keep that observer to cover cancellation and forks. Never execute fork code
+in a privileged observer. No validation job should depend on a publisher.
+
 ## Declared execution inputs
 
 When one job conditionally runs different sets of work, pass that selection as
