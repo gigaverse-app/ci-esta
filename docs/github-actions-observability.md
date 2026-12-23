@@ -117,10 +117,12 @@ workflow · run, attempt, commit
 | Plan known | the same | the selected test files and what each lane will do |
 | Passed | "Passed in 4m 42s" | the board and the folds |
 | Failed | "First job failed at 3m 22s" | the failing job and step, then the board |
+| Jobs still open | "Required check passed at 2m 1s" | which jobs had not finished when this was written |
 | Not provable | "CI finished, but no required check proves a pass" | which required check was not found |
 
 While CI runs the sticky never shows elapsed time, progress or running counts: they would be
-wrong between two edits. It is not a pass until every required check has been seen passing.
+wrong between two edits. Only the start and plan pages say that CI is running, because a later
+page replaces them. Any other page may be the last one, so it states only what stays true.
 
 A **lane** is a check that can rest: when matching inputs passed it earlier, that result counts.
 A rested lane has no bar, because its time was not spent in this run; its row links the earlier
@@ -147,6 +149,7 @@ One comment follows a run from start to finish, and one renderer
 | Plan known | The same | Selected tests, and why each lane rests or runs |
 | Passed | Passed in 3m 14s | How that compares with the usual time, the run's clock, tests, lanes, then three folds |
 | Failed | First job failed at 3m 22s | The job, its failing step and when the required check failed, then the same page |
+| Required checks passed, other jobs open | Required check passed at 2m 1s | The jobs that had not finished, then the same page in neutral colors |
 | Cancelled | CI was cancelled | The same page. If a job had already failed, that failure leads instead |
 
 Rules the page keeps:
@@ -155,7 +158,11 @@ Rules the page keeps:
 - It turns green only when every required check passed and no other job of the run is unfinished. The one
   exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
 - A lane is **rested** only with proof of the earlier pass. A lane GitHub skipped without that proof is **not run**, with no cause given.
-- A missing value is called unknown, never zero.
+- A failed job leads the page even when no required check was named.
+- A missing value is called unknown, never zero. A reuse receipt that could not be checked is counted as that, not as "none rested".
+- The usual time is the range that held at least 8 in 10 of up to 20 earlier passing PR runs, from the run's creation to its last
+  required check. A run counts only if it had ended before this one started and passed every required check. Under 5 such
+  runs, or with a commit status among the required checks, there is no prediction.
 
 ### Optional runner pricing plugins
 
@@ -246,6 +253,10 @@ The reusable workflow serializes report jobs per PR without cancelling an active
 publisher. Consumers do not need to copy its concurrency block. Direct action
 callers use the same publication code; they should serialize overlapping jobs
 if they need strict ordering, since GitHub's comment API has no atomic upsert.
+The publisher reads its edit back once and repairs an older page that landed on
+top of it. An edit that lands later is not seen, so `sticky-phase` needs the shared
+group described in [evidence reuse](evidence-reuse.md#explain-the-plan-on-a-pull-request).
+`ci-esta adoption` reports a workflow whose reporting jobs do not share one.
 The publisher also repairs matching owned duplicates, including a concurrent first
 create: it keeps the oldest permalink, saves the newest snapshot there, then
 removes redundant comments from the same bot or authenticated user. Other people's comments, other keys and
