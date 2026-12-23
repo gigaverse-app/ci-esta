@@ -18,6 +18,7 @@ from ci_esta.ci_observability.models import (
     GitHubJobV1,
     GitHubRunJobsV1,
     GitHubRunV1,
+    GitHubStepV1,
     RepositorySignalV1,
     RunnerCostV1,
     RunnerSkuRateV1,
@@ -898,7 +899,8 @@ def test_the_selection_sticky_keeps_cost_figures_visible_above_folded_details(
     # The summary line stands in for the heading; the footer that identifies the sticky stays outside.
     assert "#### ⏱️ CI time and cost" not in sticky
     latency = sticky.index(summary)
-    assert latency < sticky.index("| CI gates passed |") < sticky.index("</details>", latency) < sticky.index(STICKY_MARKER)
+    heading = "| CI gates passed |" if changes else "| CI gates |"
+    assert latency < sticky.index(heading) < sticky.index("</details>", latency) < sticky.index(STICKY_MARKER)
 
 
 def test_a_report_without_a_selection_still_collapses_latency_and_cost() -> None:
@@ -970,3 +972,33 @@ def test_longest_runner_wait_is_reported_beside_the_first_job_admission() -> Non
                           billing_jobs=jobs, commit_statuses=[], gate_selectors=[], observed_at=OBSERVED_AT)
     assert report.latest_attempt_jobs[1].queue_seconds is None
     assert report.longest_job_queue_seconds is None and report.longest_job_queue_name is None
+
+
+def test_passing_type_check_does_not_finish_active_pytest_pool():
+    jobs = [
+        _job(job_id=FIRST_JOB_ID, name="Type checking", attempt=RUN_ATTEMPT,
+             started_at=FIRST_START, completed_at=FIRST_END),
+        _job(job_id=SECOND_JOB_ID, name="Run pytest pool 1", attempt=RUN_ATTEMPT,
+             started_at=FIRST_START, completed_at=None, status="in_progress", conclusion=None),
+    ]
+    selector = ActionsJobGateSelectorV1(kind="actions_job", job_name="Type checking")
+    report = build_report(repository=REPOSITORY, pull_request_number=PR_NUMBER, run=_run(), latest_jobs=jobs,
+                          billing_jobs=jobs, commit_statuses=[], gate_selectors=[selector], observed_at=OBSERVED_AT)
+    assert report.required_gates[0].conclusion == "success"
+    rendered = render_markdown(report)
+    assert "Required checks passed" not in rendered
+    assert "CI gates passed" not in rendered
+
+
+@pytest.mark.parametrize("step", ["Publish shared CI observability", "Render shared CI observability", "Run pytest"])
+def test_old_snapshot_identifies_the_active_reporting_step_only(step):
+    gate = _job(job_id=FIRST_JOB_ID, name="Validate", attempt=RUN_ATTEMPT,
+                started_at=FIRST_START, completed_at=FIRST_END)
+    active = _job(job_id=SECOND_JOB_ID, name="Publish final CI report", attempt=RUN_ATTEMPT,
+                  started_at=FIRST_START, completed_at=None, status="in_progress", conclusion=None)
+    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name=step, status="in_progress")]})
+    report = build_report(repository=REPOSITORY, pull_request_number=PR_NUMBER, run=_run(), latest_jobs=[gate, active],
+                          billing_jobs=[gate, active], commit_statuses=[], observed_at=OBSERVED_AT,
+                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")])
+    assert report.work_pending is (step == "Run pytest")
+    assert ("Required checks passed" in render_markdown(report)) is (step != "Run pytest")

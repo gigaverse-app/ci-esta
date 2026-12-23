@@ -51,7 +51,6 @@ from ci_esta.timing import elapsed_seconds
 STICKY_MARKER = "<!-- ci-observability-v1 -->"
 #: The keyed sticky marker's prefix. A bare marker is never a substring of a keyed one.
 STICKY_KEY_MARKER_PREFIX = "<!-- ci-observability-v1 key="
-SNAPSHOT_MARKER_PREFIX = "<!-- ci-observability-snapshot "
 
 
 def _elapsed(start: datetime | None, end: datetime | None, *, allow_zero: bool = False) -> float | None:
@@ -574,7 +573,7 @@ def _check_status(report: CiObservabilityReportV1) -> str:
         label, color = "Required checks unreported", brand.AMBER
     elif not all(gate.matched for gate in gates):
         label, color = "Required checks unavailable", brand.AMBER
-    elif all(gate.conclusion == "success" for gate in gates):
+    elif not report.work_pending and all(gate.conclusion == "success" for gate in gates):
         label, color = "✓ Required checks passed", brand.GREEN
     else:
         label, color = "Required checks running", brand.AMBER
@@ -607,6 +606,10 @@ def _header(report: CiObservabilityReportV1) -> list[str]:
     verdict = [item for item in [_readiness(report)] if item is not None]
     verdict.extend(_work_badges(report))
     workflow = f"{markdown.inline(provenance.workflow_name)} · " if provenance.workflow_name else ""
+    failure = []
+    if job := report.first_failed_job:
+        url = f"https://github.com/{provenance.repository}/actions/runs/{provenance.run_id}/job/{job.job_id}"
+        failure = [f"Failed job [{markdown.code(job.name)}]({url})", ""]
     return [
         brand.banner(),
         "",
@@ -615,6 +618,7 @@ def _header(report: CiObservabilityReportV1) -> list[str]:
         f"{_check_status(report)} {workflow}{markdown.code(provenance.head_sha[:7])} · attempt {provenance.run_attempt} · "
         f"{report.collection_status.value} snapshot",
         "",
+        *failure,
         _runner_summary(report),
         "",
         "---",
@@ -672,12 +676,10 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 
 def _footer(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> list[str]:
     run = report.provenance.run_id
-    # Keep the JSON lossless while preventing gate names from closing the hidden comment.
-    snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
     return [
         "<sub>Savings across selection, reuse, and caching are not additive.</sub><br>",
         f"<sub>{brand.mark()} [{brand.CI_ESTA}]({brand.CI_ESTA_URL}) · {brand.TAGLINE}</sub><br>",
-        f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->",
+        *sticky_snapshot(report).markers(),
         marker,
         f"<sub>[Reading this report]({brand.CI_ESTA_DOCS_URL}) "
         f"· [run {run}](https://github.com/{report.provenance.repository}/actions/runs/{run}) "
@@ -703,7 +705,7 @@ def _latency_table(report: CiObservabilityReportV1) -> list[str]:
     longest, longest_name = report.longest_latest_job_seconds, report.longest_latest_job_name
     columns = [
         ("Workflow", ":--", markdown.cell(report.provenance.workflow_name or "")),
-        ("CI gates passed", "--:", format_seconds(gates) if gates is not None else _readiness_label(report)),
+        ("CI gates passed" if gates is not None else "CI gates", "--:", format_seconds(gates) if gates is not None else _readiness_label(report)),
         ("First runner", "--:", f"after {format_seconds(admission)}" if admission is not None else ""),
         (
             "Longest runner wait",

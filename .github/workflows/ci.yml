@@ -32,6 +32,76 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
+  # One writer per PR, shared with report.yml. Never put publication behind the validation gate.
+  report-start:
+    name: CI report start
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: &report-permissions
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: write
+    concurrency: &report-concurrency
+      group: ci-esta-publish-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./actions/ci-observability
+        with:
+          github-token: ${{ github.token }}
+          commit-sha: ${{ github.event.pull_request.head.sha }}
+          pull-request-number: ${{ github.event.pull_request.number }}
+          append-summary: false
+          sticky-phase: start
+
+  report-plan:
+    name: CI report plan
+    needs: plan
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: *report-permissions
+    concurrency: *report-concurrency
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./actions/ci-observability
+        with:
+          github-token: ${{ github.token }}
+          commit-sha: ${{ github.event.pull_request.head.sha }}
+          pull-request-number: ${{ github.event.pull_request.number }}
+          append-summary: false
+          sticky-phase: plan
+
+  report-finished:
+    name: CI report finished
+    needs: gate
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: *report-permissions
+    concurrency: *report-concurrency
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./actions/ci-observability
+        with:
+          github-token: ${{ github.token }}
+          commit-sha: ${{ github.event.pull_request.head.sha }}
+          pull-request-number: ${{ github.event.pull_request.number }}
+          append-summary: false
+          required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
+          analyze-critical-path: true
+
   timing-example:
     # Only a manual run of this workflow that chose a mode. A workflow_call (Publish re-dispatched on a tag)
     # keeps the caller's workflow_dispatch event but has no timing-example input, which is not 'off'.
@@ -188,6 +258,7 @@ jobs:
               && (github.event_name == 'pull_request' || github.event_name == 'push')
               && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         with:
+          planner-job: Evidence plan
           lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts","quint":"Merged PR evidence contract"}'
           execution-context: ${{ steps.summary.outputs.mode }} ${{ steps.summary.outputs.files }}
           reuse-after-merge: 'true'

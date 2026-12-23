@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from ci_esta.ci_observability.lane_decisions import LaneRecord
+from ci_esta.measurements import ReuseMeasurement
 from tests.testing.git_repo import commit, write
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -232,6 +234,8 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', 'getOctokit
             "GITHUB_WORKSPACE": str(workspace) if workspace else "",
             "GITHUB_RUN_ATTEMPT": str(attempt),
             "GITHUB_JOB": "plan",
+            "GITHUB_WORKFLOW": "Unit tests",
+            "PLANNER_JOB": "Evidence plan",
             "RUNNER_TEMP": tmp,
             "TESTED_MERGE_SHA": sha,
             "ALLOW_REUSE": allow_reuse,
@@ -252,7 +256,12 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', 'getOctokit
             env.pop("EVIDENCE_MAX_AGE_HOURS", None)
         completed = subprocess.run(["node", "-e", harness], capture_output=True, text=True, env=env)
         assert completed.returncode == 0, completed.stderr
-        return json.loads(completed.stdout)
+        result = json.loads(completed.stdout)
+        outputs = result["outputs"]
+        result["record"] = json.loads(Path(outputs["lanes-path"]).read_bytes())
+        if "measurement-path" in outputs:
+            result["measurement"] = json.loads(Path(outputs["measurement-path"]).read_bytes())
+        return result
 
 
 def _init_repo(tmp_path: Path) -> tuple[Path, str, str]:
@@ -278,9 +287,10 @@ def _lane_jobs(receipt: str, *, pr_number: int | None = None, head_sha: str | No
                 "steps": [{"name": f"PR evidence #{pr_number} head {head_sha}", "conclusion": "success"}],
             }
         )
-    for job_name in LANES.values():
+    for job_id, job_name in enumerate(LANES.values(), 1):
         jobs.append(
             {
+                "id": job_id,
                 "name": job_name,
                 "conclusion": conclusion,
                 "started_at": _iso(NOW_MS - 25 * HOUR_MS - 20_000),
@@ -370,6 +380,17 @@ def test_old_but_identical_post_merge_proof_reuses_under_168h_and_explains_24h_e
     # Bounded 168h opt-in: reuses all 3 lanes from the 25h-old identical PR proof in 1 shared jobs read.
     opt_in_out = _run_action(**common, max_age_hours="168")
     assert json.loads(opt_in_out["outputs"]["reused"]) == {"tests": True, "compat": True, "contracts": True}
+    record = LaneRecord.model_validate(opt_in_out["record"])
+    legacy = ReuseMeasurement.model_validate(opt_in_out["measurement"])
+    assert [lane.key for lane in record.lanes] == [lane.lane for lane in legacy.lanes] == list(LANES)
+    assert all(lane.source and lane.source.run_id == 50627670606 for lane in record.lanes)
+    assert all(lane.source.duration_seconds == 20 for lane in record.lanes)
+    for job in common["jobs_by_run"]["50627670606"]:
+        job.pop("completed_at", None)
+    no_clock = _run_action(**common, max_age_hours="168")
+    assert no_clock["outputs"]["reused"] == opt_in_out["outputs"]["reused"]
+    assert all(lane["source"]["completed_at"] is None and lane["source"]["duration_seconds"] is None
+               for lane in no_clock["record"]["lanes"])
     decisions_168 = json.loads(opt_in_out["outputs"]["decisions"])
     for key in LANES:
         assert decisions_168[key]["decision"] == "reused"
@@ -1160,3 +1181,14 @@ def test_post_merge_push_reports_specific_merged_pr_skip_reason(tmp_path: Path, 
     assert decision["sources"]["pull_request"]["reason_code"] == expected_code
 
 
+
+
+@pytest.mark.parametrize(("reuse", "code"), [("false", "reuse_disabled"), ("true", "no_lanes_selected")])
+def test_early_exit_publishes_decision_without_issuing_receipt(reuse, code):
+    result = _run_action(workspace=None, event_name="pull_request", sha="a" * 40, allow_reuse=reuse,
+                         selection_keys=["tests"], selection={"tests": False},
+                         selection_report={"lanes": {"tests": False}, "reason": "no affected files"})
+    assert not result["reads"] and "measurement" not in result
+    assert result["outputs"]["lanes-name"] == "ci-esta-lanes-Unit-tests-1"
+    assert {lane["reason_code"] for lane in result["record"]["lanes"]} == {code}
+    assert [lane["key"] for lane in result["record"]["lanes"]] == list(LANES)
