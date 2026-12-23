@@ -71,7 +71,12 @@ def test_a_list_that_covers_those_files_is_not_reported(tmp_path, globs):
 @pytest.mark.parametrize("condition", [
     # Every pull request runs the job, so the list hides nothing there.
     f"{ADMITTED} || github.event_name == 'pull_request'",
+    f"github.event_name == 'pull_request' || {ADMITTED}",
     f"${{{{ {ADMITTED} && false }}}}",
+    # The job runs when the list does not match, so a file the list misses runs it.
+    "needs.changes.outputs.types != 'true'",
+    "needs.changes.outputs.types == 'false'",
+    "${{ !needs.changes.outputs.types }}",
     # No path list decides this job.
     "github.event_name == 'pull_request'",
 ])
