@@ -24,7 +24,13 @@ from ci_esta.ci_observability import brand
 from ci_esta.ci_observability.board_inputs import LaneDecision, LaneRecord, Prediction, lane_record, prediction
 from ci_esta.ci_observability.efficiency import reused_lanes, staggered
 from ci_esta.ci_observability.markdown import literal
-from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedGateV1, ObservedJobV1, TimingStatus
+from ci_esta.ci_observability.models import (
+    CiObservabilityReportV1,
+    CollectionStatus,
+    ObservedGateV1,
+    ObservedJobV1,
+    TimingStatus,
+)
 from ci_esta.measurements import ReuseMeasurement, ShardPoolMeasurement
 from ci_esta.timing import format_duration
 
@@ -203,8 +209,6 @@ class Board:
             return State.FAILED
         if self.open_jobs or any(gate.matched and gate.conclusion is None for gate in gates):
             return State.RUNNING
-        if not self.report.latest_attempt_jobs and not gates:
-            return State.UNPROVEN
         return State.PASSED if self.gates_end is not None else State.UNPROVEN
 
     @cached_property
@@ -304,10 +308,9 @@ class Board:
         if shards and self.state is not State.RUNNING:
             facts.append(f"{'' if facts else 'Tests: '}{count(len(shards), 'shard')} ran"
                          + (f", shard{'s' if len(failed) > 1 else ''} {', '.join(failed)} failed" if failed else ""))
-        lanes = self.selected_test_lanes
-        if lanes is not None:
-            facts.append(f"{lanes[0]} of {count(lanes[1], 'test lane')} selected")
         rows = [table_row(", ".join(facts) + ".")] if facts else []
+        if (lanes := self.selected_test_lanes) is not None:
+            rows.append(table_row(f"<b>Test lanes: {lanes[0]} of {lanes[1]} selected</b> for this change."))
         return rows + self._work_rows()
 
     @property
@@ -420,7 +423,7 @@ class Board:
                 return f"First job {verb} at {duration(first.end_offset_seconds)}"
             ended = self._gate_ending()
             return f"Required check {ended}" + (f" after {duration(seconds)}" if seconds is not None else "")
-        if not self.report.latest_attempt_jobs:
+        if self.report.collection_status is CollectionStatus.UNAVAILABLE:
             return "No timing for this run"
         return "CI finished, but no required check proves a pass"
 
@@ -444,7 +447,8 @@ class Board:
             missing = [gate.display_name for gate in self.report.required_gates if not gate.matched]
             lines = [f"Required check not found: {', '.join(literal(name) for name in missing)}."] if missing else (
                 ["CI-esta was not told which check is required, so it cannot say this run passed."]
-                if self.report.latest_attempt_jobs else [literal(error) for error in self.report.collection_errors])
+                if self.report.collection_status is not CollectionStatus.UNAVAILABLE else
+                [literal(error) for error in self.report.collection_errors])
         elif self.prediction.seconds:
             basis = f"the median of the last {self.prediction.sample} passing pull request runs"
             opening = f"<b>Predicted: about {rounded_minutes(self.prediction.seconds)}</b>," if self.state is State.PASSED else (

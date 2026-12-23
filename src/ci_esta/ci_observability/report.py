@@ -606,6 +606,22 @@ def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
         *(body or ["No selection plan was recorded.", ""]), render_avoided_work(report)]))
 
 
+def _runner_summary(report: CiObservabilityReportV1) -> list[str]:
+    """The runners this attempt used, and what a native test runner says it saw there."""
+    labels = sorted({label for job in report.latest_attempt_jobs for label in job.runner_labels})
+    parts = ["Runners: " + ", ".join(markdown.code(label) for label in labels)] if labels else []
+    for decision in report.work_selection.decisions if report.work_selection is not None else []:
+        execution = decision.execution
+        if execution is None:
+            continue
+        capacity = [*([markdown.code(execution.runner_label)] if execution.runner_label else []),
+                    *([f"{execution.cpu_count} visible CPUs"] if execution.cpu_count is not None else []),
+                    *([f"{execution.worker_limit} worker limit"] if execution.worker_limit is not None else [])]
+        if capacity:
+            parts.append(f"{markdown.inline(decision.name)}: " + " · ".join(capacity))
+    return ["  \n".join(parts), ""] if parts else []
+
+
 def _runners_fold(report: CiObservabilityReportV1) -> str:
     """Where runner time went: shards, processors, providers and cost."""
     from ci_esta.ci_observability import allocation
@@ -614,7 +630,7 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
         title, body = "Runners: no measurements", ["CI timing and cost are unavailable; no runner usage estimate is shown.", ""]
     else:
         title = f"Runners: {_runner_time(report.runner_cost)} of runner time, {_estimated_cost(report)}"
-        body = []
+        body = _runner_summary(report)
     if len(report.runner_cost.billed_attempts) > 1:
         current = sum(job.wall_seconds or 0 for job in report.billing_jobs
                       if (job.parent_run_attempt or job.run_attempt) == report.provenance.run_attempt)

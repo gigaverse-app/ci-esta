@@ -271,7 +271,7 @@ def test_the_action_prices_skipped_lanes_against_the_last_full_run(tmp_path: Pat
     assert report.lane_selection.reference == SkippedLaneReferenceV1(
         run_id=REFERENCE_RUN_ID, head_branch="main", jobs=["saleor (3.14)"], runner_seconds=600
     )
-    assert "![selected: 1 / 3 lanes](" in sticky
+    assert "<b>Test lanes: 1 of 3 selected</b>" in sticky
     assert "Historical cost of skipped jobs: ≈10 runner-min" in sticky
     assert marker == sticky_marker("CI") and marker in sticky
 

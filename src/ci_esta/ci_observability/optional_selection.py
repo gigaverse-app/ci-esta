@@ -15,14 +15,6 @@ def validate_legacy_section(field: str, value):
     return model.model_validate(value)
 
 
-def badges(section, *, lanes=False):
-    if isinstance(section, dict):
-        return []
-    from ci_esta.ci_observability import lanes as lane_renderer
-    from ci_esta.ci_observability import selection
-    return (lane_renderer if lanes else selection).badges(section)
-
-
 def render(section, repository: str, *, lanes=False) -> str:
     if isinstance(section, dict):
         return "Python selection details are preserved in JSON. Install `ci-esta[selection]` to render them.\n"

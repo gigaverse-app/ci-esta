@@ -143,20 +143,6 @@ def reused_lanes(report: CiObservabilityReportV1):
     return [lane for item in report.measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
 
 
-def execution_badge(report: CiObservabilityReportV1) -> brand.Badge:
-    """Observed execution only: never turn a selected lane/file into a completed test."""
-    pools = [item for item in report.measurements if isinstance(item, ShardPoolMeasurement)]
-    if pools:
-        count = sum(len(pool.shards) for pool in pools)
-        return brand.Badge("executed", f"{count} {'shard' if count == 1 else 'shards'}", brand.BLUE)
-    jobs = [job for job in report.latest_attempt_jobs if job.run_attempt == report.provenance.run_attempt]
-    started = [job for job in jobs if job.started_at is not None and job.conclusion != "skipped"
-               and job.status in ("in_progress", "completed")]
-    if started or (jobs and all(job.conclusion == "skipped" for job in jobs)):
-        return brand.Badge("executed", f"{len(started)} {'job' if len(started) == 1 else 'jobs'}", brand.BLUE)
-    return brand.unavailable("executed")
-
-
 def reused_lane_count(report: CiObservabilityReportV1) -> int:
     return len({(lane.lane, job_family(lane.job)) for lane in reused_lanes(report)})
 

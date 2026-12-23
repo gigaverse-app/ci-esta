@@ -32,7 +32,6 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
-from ci_esta.ci_observability.report import STICKY_MARKER
 from ci_esta.cli import main as cli_main
 from tests.ci_observability.builders import (
     AI_TIMINGS,
@@ -254,7 +253,7 @@ def test_run_writes_all_outputs_summary_and_sticky(
     assert report["schema_version"] == "ci-observability/v1"
     assert report["collection_status"] == "complete"
     markdown = config.markdown_output.read_text(encoding="utf-8")
-    assert "| CI gates passed |" in markdown
+    assert "<h3>" in markdown and "Passed in " in markdown
     assert "_pytest: 42 passed, 0 failed._" in markdown
     assert "ci_raw_runner_seconds" in config.prometheus_output.read_text()
     assert summary_path.read_text(encoding="utf-8") == markdown + "\n"
@@ -435,10 +434,9 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     if label == "jog-8vcpu":
         assert "Jog pricing" in config.markdown_output.read_text(encoding="utf-8")
         assert report["billing_jobs"][0]["cpu_allocation"]["cores"] == 8
-        badge = "![est. cost: $0.004474]"
-    else:
-        badge = f"![est. cost: ${float(expected):.2f}]" if expected else "![est. cost: unavailable]"
-    assert badge in config.markdown_output.read_text(encoding="utf-8")
+    says = ("cost unknown" if expected is None else "under $0.01 estimated" if float(expected) < 0.01
+            else f"about ${Decimal(expected):.2f} estimated")
+    assert f"of runner time, {says}" in config.markdown_output.read_text(encoding="utf-8")
 
 
 def test_run_collects_jobs_for_overlapping_prior_same_pr_run(
@@ -705,15 +703,9 @@ def test_sticky_leads_with_the_selection_measured_against_comparable_runs_of_oth
         assert run(config, LATER) == 0
 
     sticky = github["upsert"].call_args.args[2]
-    assert sticky.startswith('<a href="https://github.com/gigaverse-app/ci-esta"><picture>')
-    assert sticky.index("![selected: ") < sticky.index("#### 🎯 Test selection")
+    assert sticky.index("<b>Tests: ") < sticky.index("<summary>Test plan: ") < sticky.index("#### 🎯 Test selection")
     assert f"{SELECTED} / 1,087 files selected · 81% less summed test time" in sticky
     assert "1m 18s longest-shard wall, 4m 53s summed test time" in sticky
-    # The latency report folds into one closed expander after the section; the footer stays visible.
-    latency = sticky.index("<details>\n<summary><strong>CI time and cost</strong>")
-    assert sticky.index("#### 🎯 Test selection") < latency < sticky.index("| CI gates passed |")
-    assert sticky.rstrip().endswith("· schema `ci-observability/v1`</sub>")
-    assert sticky.index("</details>", sticky.index("| CI gates passed |")) < sticky.index(STICKY_MARKER)
     section = _report(config).test_selection
     assert section is not None
     # Not this run's own, not a fork's, not unreadable, not another suite size; newest first.
@@ -820,7 +812,7 @@ def test_a_run_without_an_explanation_keeps_the_rest_of_the_sticky(
     with github_with_artifacts(FakeArtifacts(explanation), _selection_run()) as github:
         assert run(config, LATER) == 0
 
-    assert "<details>\n<summary><strong>CI time and cost" in github["upsert"].call_args.args[2]
+    assert "<summary>Runners: " in github["upsert"].call_args.args[2]
     assert _report(config).collection_status == "complete"
     # A fallback plan is an expected outcome, not a failure to read.
     assert "::warning::" not in capsys.readouterr().out

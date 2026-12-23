@@ -176,8 +176,8 @@ def test_mixed_jog_and_github_billing_keeps_per_second_and_per_minute_separate()
 def test_pure_jog_markdown_shows_raw_time_microdollar_cost_and_jog_citation() -> None:
     measured = _jog_report(["jog-8vcpu"], runner_name="jog-vm-9", seconds=61)
     rendered = render_markdown(measured)
-    assert "![runner: 1m 1s]" in rendered
-    assert "![est. cost: $0.004474]" in rendered
+    assert "<summary>Runners: 1m 1s of runner time, under $0.01 estimated</summary>" in rendered
+    assert "$0.004474" in rendered
     assert "[Jog pricing](https://usejog.com/docs/pricing/)" in rendered
     assert "per second" in rendered
     assert "save 1 min" not in rendered

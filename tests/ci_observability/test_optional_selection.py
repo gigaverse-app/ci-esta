@@ -35,7 +35,7 @@ plan = WorkSelectionV1(provider='bun', run_id=123, run_attempt=1, head_sha='a'*4
 report = report.model_copy(update={'work_selection': plan})
 restored = CiObservabilityReportV1.model_validate_json(report.model_dump_json())
 assert 'Prior validation reused' in render_markdown(restored)
-assert 'CI time and cost'  in render_markdown(restored)
+assert 'Runners' in render_markdown(restored)
 assert render_prometheus(restored)
 assert not any(name.startswith('pytest_selective') for name in sys.modules)
 """

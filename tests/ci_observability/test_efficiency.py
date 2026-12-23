@@ -23,7 +23,6 @@ def test_observed_intervals_define_occupancy_and_all_the_detail_sections_survive
     assert "What else avoided work?" in sticky
     assert "Timeline and critical path" in sticky
     assert "Runner minutes and cost by runner and job" in sticky
-    assert "<picture>" in sticky
     assert "gantt" in sticky
 
 

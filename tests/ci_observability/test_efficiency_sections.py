@@ -129,14 +129,18 @@ def _make_report(
 
 
 def _details_block(sticky: str, title_prefix: str) -> str:
-    sections = [chunk.strip() for chunk in sticky.split("\n---\n\n")]
-    matches = [
-        chunk
-        for chunk in sections
-        if chunk.startswith("<details>") and f"<strong>{title_prefix}" in chunk
-    ]
-    assert len(matches) == 1, f"Expected exactly 1 details block for {title_prefix!r}, found {len(matches)}"
-    return matches[0]
+    """The one fold with this title, whole, with every fold inside it."""
+    # Tags inside code are text. Blank them at the same length, so offsets still hold.
+    plain = re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", lambda match: " " * len(match[0]), sticky)
+    starts = [match.start() for match in re.finditer(r"<details>\n<summary>", plain)
+              if f"<strong>{title_prefix}" in sticky[match.start():sticky.index("</summary>", match.start())]]
+    assert len(starts) == 1, f"Expected exactly 1 details block for {title_prefix!r}, found {len(starts)}"
+    depth = 0
+    for tag in re.finditer(r"<(/?)details>", plain[starts[0]:]):
+        depth += -1 if tag[1] else 1
+        if depth == 0:
+            return sticky[starts[0]:starts[0] + tag.end()]
+    raise AssertionError(f"{title_prefix!r} is never closed")
 
 
 def build_sanitized_example_reports() -> dict[str, object]:
@@ -288,22 +292,21 @@ def render_sanitized_examples() -> dict[str, str]:
 def test_realistic_sticky_renders_approved_efficiency_sections_and_keeps_other_sections_unchanged() -> None:
     sticky = render_sanitized_examples()["realistic"]
 
-    # Sticky top and unrelated sections remain intact and all details remain closed.
+    # The board answers first; the evidence stays closed below it.
     assert "<details open" not in sticky
-    assert "![CI gates passed: 1m 0s]" in sticky
-    assert "✓ Required checks passed" in sticky
-    assert "<strong>Selection and execution</strong>" in sticky
+    assert "Passed in 1m</h3>" in sticky
     assert "<strong>What else avoided work?</strong>" in sticky
-    assert "<strong>CI time and cost</strong>" in sticky
     assert "Sharding &amp; runner efficiency" not in sticky
     assert "Runner CPU allocation" not in sticky
 
-    # Shard balance and Runner sizing stay together in approved order right before CI time and cost.
+    # Shard balance and Runner sizing stay together inside the Runners fold.
     assert (
-        sticky.index("<strong>What else avoided work?</strong>")
+        sticky.index("<summary>Checks")
+        < sticky.index("<summary>Test plan")
+        < sticky.index("<strong>What else avoided work?</strong>")
+        < sticky.index("<summary>Runners")
         < sticky.index("<strong>Shard balance")
         < sticky.index("<strong>Runner sizing")
-        < sticky.index("<strong>CI time and cost</strong>")
     )
     # Shard balance section matches approved summary and retains shard evidence.
     shard_section = _details_block(sticky, "Shard balance")
