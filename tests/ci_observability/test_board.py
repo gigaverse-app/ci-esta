@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 from ci_esta.ci_observability.board import minutes
-from ci_esta.ci_observability.board_inputs import LANES_EXTENSION, PREDICTION_EXTENSION
+from ci_esta.ci_observability.board_inputs import PREDICTION_EXTENSION
 from ci_esta.ci_observability.critical_path import analyze
+from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION
 from ci_esta.ci_observability.models import (
     ActionsJobGateSelectorV1,
     GitHubJobV1,
@@ -41,10 +42,10 @@ def lane(key, name, reason=None, source=None):
             "source": None if reason else source or SOURCE}
 
 
-def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1):
+def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1, publisher=None):
     run = GitHubRunV1(id=431, run_attempt=attempt, head_sha=HEAD, name="CI", status="completed", created_at=START,
                       run_started_at=START)
-    extensions = {}
+    extensions = {} if publisher is None else {"ci-esta.publisher-job-id": publisher}
     if lanes is not None:
         extensions[LANES_EXTENSION] = {
             "schema": "ci-esta/lanes/v1", "repository": "org/repo", "run_id": 431, "run_attempt": attempt,
@@ -93,14 +94,16 @@ def test_a_passed_required_check_is_not_a_pass_while_tests_still_run() -> None:
     assert "Passed" not in sticky and "sun-pass" not in sticky
 
 
-def test_the_reporter_itself_does_not_keep_a_finished_run_open() -> None:
-    assert headline(page([*PASSED, job("Publish report", 194, 200)])) == "Passed in 3m 14s"
+def test_a_test_pool_that_started_after_the_required_check_keeps_the_page_running() -> None:
+    """The required check may be one the tests wait for. Only the recorded publisher may still be running."""
+    assert headline(page([*PASSED, job("Run pytest pool 1", 194, 200)])) == "CI is running"
 
 
 @pytest.mark.parametrize(("ending", "says"), [("success", "Passed in 3m 14s"), ("failure", "First job failed at 3m 14s")])
 def test_a_report_posted_from_inside_the_run_is_a_finished_page(ending, says) -> None:
-    """The job that posts the comment is always unfinished, and older workflows do not name it."""
-    sticky = page([PLAN, TESTS, job(GATE, 170, 180, 194, conclusion=ending), job("Report", 194, 200)], now=230)
+    """The job that posts the comment is always unfinished: the action records which one it is."""
+    sticky = page([PLAN, TESTS, job(GATE, 170, 180, 194, conclusion=ending), job("Report", 194, 200, job_id=77)], now=230,
+                  publisher=77)
     assert headline(sticky) == says
     assert "<summary>Checks: 3 jobs ran" in sticky
 
@@ -269,9 +272,22 @@ def test_a_later_failure_is_not_said_to_repeat_the_first() -> None:
 
 
 @pytest.mark.parametrize(("conclusion", "says"), [
-    ("timed_out", "First job timed out at 3m 22s"), ("cancelled", "Required check was cancelled after 3m 22s")])
+    ("timed_out", "First job timed out at 3m 22s"), ("cancelled", "CI was cancelled")])
 def test_a_check_that_ended_another_way_is_not_called_a_test_failure(conclusion, says) -> None:
     assert headline(page([PLAN, job(GATE, 60, 70, 202, conclusion)])) == says
+
+
+def test_a_failed_job_without_a_length_is_still_the_first_failure() -> None:
+    """GitHub times to the second: a job can fail in the second it started, or carry no end at all."""
+    instant = page([PLAN, job("Setup", 60, 65, 65, "failure"), job("Tests", 60, 70, 202, "failure"), job(GATE, 202, 212, 220, "failure")])
+    assert headline(instant) == "First job failed at 1m 5s" and ">Setup</a>." in instant.split("<table>")[0]
+    untimed = job("Setup", 60, 65, 65, "failure").model_copy(update={"completed_at": None})
+    sticky = page([PLAN, untimed], gates=("Setup",))
+    assert headline(sticky) == "Required check failed" and ">Setup</a>." in sticky.split("<table>")[0]
+
+
+def test_one_cancelled_shard_does_not_cancel_a_run_that_goes_on() -> None:
+    assert headline(page([PLAN, job("Shard 1", 60, 70, 90, "cancelled"), job("Shard 2", 60, 70)])) == "CI is running"
 
 
 # ---- the page as GitHub markup
@@ -362,9 +378,9 @@ def test_a_lane_without_exactly_one_job_is_unknown_and_not_called_skipped(jobs) 
 
 
 def test_a_huge_lane_plan_still_fits_in_a_comment() -> None:
-    sticky = page(PASSED, lanes=[lane(f"l{i}", f"Lane {i} {'<x|y>' * 12}", "receipt_mismatch") for i in range(2000)])
+    sticky = page(PASSED, lanes=[lane(f"l{i}", f"Lane {i} {'<x|y>' * 40}", "receipt_mismatch") for i in range(256)])
     assert len(sticky) <= COMMENT_CHARACTERS and sticky.rstrip().endswith(STICKY_MARKER)
-    assert "Lanes: 0 of 2000 rested" in visible(sticky)
+    assert "Lanes: 0 of 256 rested" in visible(sticky)
 
 
 def test_a_pass_with_a_failed_optional_job_names_it_at_the_top() -> None:

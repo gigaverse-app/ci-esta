@@ -37,10 +37,8 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
     StickyPhase,
-    StickySnapshotV1,
 )
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
-from ci_esta.ci_observability.publication import render_update
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -368,21 +366,23 @@ def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed
             or config.sticky_workflow and source.name != config.sticky_workflow):
         return
 
-    phase = config.sticky_phase
-    assert phase is not None
-    record = selection = None
-    if phase == StickyPhase.PLAN:
+    jobs: list[GitHubJobV1] = []
+    selection, extensions = None, {}
+    if config.sticky_phase == StickyPhase.PLAN:
         from ci_esta.ci_observability.efficiency import collect_measurements
 
         jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
         measurements, _ = collect_measurements(client, source, jobs)
-        record = read_lane_record(client, source, jobs, measurements)
+        if record := read_lane_record(client, source, jobs, measurements):
+            extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         selection = _test_selection(client, config, source)
-    snapshot = StickySnapshotV1(run_id=source.id, run_attempt=source.run_attempt, phase=phase,
-                                completed_gates=0, observed_at=observed_at)
+    report = build_report(
+        repository=config.repository, pull_request_number=config.pull_request_number, run=source, latest_jobs=jobs,
+        billing_jobs=[], commit_statuses=[], gate_selectors=[], observed_at=observed_at, extensions=extensions,
+        test_selection=selection)
     marker = sticky_marker(config.sticky_key)
-    body = render_update(config.repository, snapshot, marker, record=record, selection=selection)
-    client.upsert_sticky(config.pull_request_number, marker, body, snapshot, head_sha=source.head_sha)
+    client.upsert_sticky(config.pull_request_number, marker, render_markdown(report, marker, phase=config.sticky_phase),
+                         sticky_snapshot(report, config.sticky_phase), head_sha=source.head_sha)
 
 
 def run(config: ActionConfig, observed_at: datetime) -> int:
@@ -391,7 +391,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                                 workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
     errors: list[str] = []
     reference_to_record: FullSuiteReferenceV1 | None = None
-    run_metadata = record = None
+    run_metadata = None
     if config.sticky_phase in (StickyPhase.START, StickyPhase.PLAN):
         try:
             publish_progress(client, config, observed_at)
@@ -507,6 +507,9 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions = dict(config.extensions)
         extensions.pop(LANES_EXTENSION, None)
         extensions.pop("ci-esta.publisher-job-id", None)
+        extensions.pop("ci-esta.run-conclusion", None)
+        if run_metadata.conclusion == "cancelled":
+            extensions["ci-esta.run-conclusion"] = run_metadata.conclusion
         if publisher := _publisher_job_id(config, latest_jobs):
             extensions["ci-esta.publisher-job-id"] = publisher
         if record := read_lane_record(client, run_metadata, latest_jobs, measurements):
@@ -605,21 +608,10 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     collected = perf_counter()
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
-    snapshot = sticky_snapshot(report)
-    cancelled = (run_metadata and run_metadata.conclusion == "cancelled") or any(
-        gate.conclusion == "cancelled" for gate in report.required_gates
-    )
-    if any(gate.conclusion in {"failure", "error", "timed_out"} for gate in report.required_gates) or (
-        cancelled and report.first_failed_job is not None
-    ):
-        markdown = render_markdown(report, marker)
-    elif cancelled:
-        markdown = render_update(config.repository, snapshot, marker, cancelled=True)
-    elif run_metadata and run_metadata.status != "completed" and (not report.latest_attempt_jobs or report.work_pending):
-        snapshot = snapshot.model_copy(update={"phase": StickyPhase.PLAN})
-        markdown = render_update(config.repository, snapshot, marker, record=record)
-    else:
-        markdown = render_markdown(report, marker)
+    # GitHub can list no jobs for a run that has only just started: that is not a finished run.
+    listed = run_metadata is None or run_metadata.status == "completed" or report.latest_attempt_jobs
+    phase = None if listed else StickyPhase.PLAN
+    markdown = render_markdown(report, marker, phase=phase)
     prometheus = render_prometheus(report)
     _write_outputs(config, report_json, markdown, prometheus)
     if reference_to_record is not None:
@@ -633,7 +625,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 config.pull_request_number,
                 marker,
                 markdown,
-                snapshot,
+                sticky_snapshot(report, phase),
                 head_sha=report.provenance.head_sha,
             )
         except Exception as error:

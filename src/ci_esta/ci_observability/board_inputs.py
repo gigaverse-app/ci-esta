@@ -1,43 +1,10 @@
-"""What the board reads besides the report's own fields: the lane decisions and the prediction."""
+"""How long CI usually takes, as the board reads it."""
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Literal, TypeVar
-
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-LANES_EXTENSION = "ci-esta/lanes/v1"
 PREDICTION_EXTENSION = "ci-esta.prediction"
-Model = TypeVar("Model", bound=BaseModel)
-
-
-class LaneSource(BaseModel):
-    """The earlier passing job whose result a lane reused."""
-
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    run_id: int
-    run_attempt: int
-    job_url: str | None = None
-    completed_at: datetime | None = None
-    duration_seconds: float | None = Field(default=None, ge=0)
-
-
-class LaneDecision(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    key: str
-    job_name: str
-    decision: Literal["reused", "execute"]
-    reason_code: str | None = None
-    source: LaneSource | None = None
-
-
-class LaneRecord(BaseModel):
-    """`lanes.json`, schema `ci-esta/lanes/v1`: why each lane rested or ran."""
-
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    planner_job: str | None = None
-    lanes: list[LaneDecision]
 
 
 class Prediction(BaseModel):
@@ -50,17 +17,8 @@ class Prediction(BaseModel):
     reason: str | None = None
 
 
-def _read(model: type[Model], value: JsonValue) -> Model | None:
-    # An unreadable optional record must never cost the reader the report.
-    try:
-        return None if value is None else model.model_validate(value)
-    except ValidationError:
-        return None
-
-
-def lane_record(extensions: dict[str, JsonValue]) -> LaneRecord | None:
-    return _read(LaneRecord, extensions.get(LANES_EXTENSION))
-
-
 def prediction(extensions: dict[str, JsonValue]) -> Prediction:
-    return _read(Prediction, extensions.get(PREDICTION_EXTENSION)) or Prediction()
+    try:
+        return Prediction.model_validate(extensions.get(PREDICTION_EXTENSION) or {})
+    except ValidationError:
+        return Prediction()  # An unreadable optional record must never cost the reader the report.

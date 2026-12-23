@@ -590,7 +590,7 @@ def test_merge_ready_requires_success_and_ignores_later_reporting(conclusion: st
     markdown = render_markdown(report)
     headline = markdown.splitlines()[0]
     says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI is running",
-            "cancelled": "Required check was cancelled after 2m 6s", "skipped": "Required check was skipped after 2m 6s"}
+            "cancelled": "CI was cancelled", "skipped": "Required check was skipped after 2m 6s"}
     assert says[conclusion] in headline
 
 
@@ -894,7 +894,7 @@ def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_select
 
 
 def test_the_sticky_marker_stays_out_of_the_visible_footer() -> None:
-    *_, footer, _, snapshot, marker = _sticky_with_selection().splitlines()
+    *_, footer, _, snapshot, _, marker = _sticky_with_selection().splitlines()
 
     assert footer.startswith("<sub>") and footer.endswith("</sub>") and f"attempt {RUN_ATTEMPT}" in footer
     assert snapshot.startswith("<!-- ci-observability-snapshot {")
@@ -939,19 +939,20 @@ def test_passing_type_check_does_not_finish_active_pytest_pool():
                           billing_jobs=jobs, commit_statuses=[], gate_selectors=[selector], observed_at=OBSERVED_AT)
     assert report.required_gates[0].conclusion == "success"
     rendered = render_markdown(report)
-    assert "Required checks passed" not in rendered
-    assert "CI gates passed" not in rendered
+    assert "CI is running" in rendered and "Passed" not in rendered
 
 
-@pytest.mark.parametrize("step", ["Publish shared CI observability", "Render shared CI observability", "Run pytest"])
-def test_old_snapshot_identifies_the_active_reporting_step_only(step):
+@pytest.mark.parametrize("publisher", [SECOND_JOB_ID, None])
+def test_only_the_recorded_publisher_may_still_run_on_a_finished_page(publisher):
+    """A step or job name never exempts unfinished work, whatever it is called."""
     gate = _job(job_id=FIRST_JOB_ID, name="Validate", attempt=RUN_ATTEMPT,
                 started_at=FIRST_START, completed_at=FIRST_END)
     active = _job(job_id=SECOND_JOB_ID, name="Publish final CI report", attempt=RUN_ATTEMPT,
                   started_at=FIRST_START, completed_at=None, status="in_progress", conclusion=None)
-    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name=step, status="in_progress")]})
+    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name="Publish shared CI observability", status="in_progress")]})
     report = build_report(repository=REPOSITORY, pull_request_number=PR_NUMBER, run=_run(), latest_jobs=[gate, active],
                           billing_jobs=[gate, active], commit_statuses=[], observed_at=OBSERVED_AT,
-                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")])
-    assert report.work_pending is (step == "Run pytest")
-    assert ("Required checks passed" in render_markdown(report)) is (step != "Run pytest")
+                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")],
+                          extensions={"ci-esta.publisher-job-id": publisher} if publisher else {})
+    assert report.work_pending is (publisher is None)
+    assert ("Passed in" in render_markdown(report)) is (publisher is not None)

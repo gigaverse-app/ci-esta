@@ -32,6 +32,7 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
 )
+from ci_esta.ci_observability.report import STICKY_MARKER
 from ci_esta.cli import main as cli_main
 from tests.ci_observability.builders import (
     AI_TIMINGS,
@@ -1082,11 +1083,11 @@ def test_reference_throttle_preserves_valid_results_already_in_the_batch() -> No
 
 
 @pytest.mark.parametrize(("state", "phase", "title"), [
-    ("missing", "plan", "CI in progress"),
-    ("cancelled", "finished", "CI cancelled"),
-    ("cancelled-gate", "finished", "CI cancelled"),
-    ("publisher", "finished", "Required checks passed"),
-    ("other", "plan", "CI in progress"),
+    ("missing", "plan", "CI is running"),
+    ("cancelled", "finished", "CI was cancelled"),
+    ("cancelled-gate", "finished", "CI was cancelled"),
+    ("publisher", "finished", "Passed"),
+    ("other", "plan", "CI is running"),
 ])
 def test_active_or_cancelled_publication(tmp_path, state, phase, title):
     config = _config(tmp_path).model_copy(update={
@@ -1120,11 +1121,11 @@ def test_active_or_cancelled_publication(tmp_path, state, phase, title):
 
 @pytest.mark.parametrize("check_id", ["2", ""])
 @pytest.mark.parametrize(("gate", "other", "title"), [
-    ("success", None, "Required checks passed"),
-    ("failure", None, "Required checks failed"),
-    ("success", "in_progress", "CI in progress"),
-    ("failure", "in_progress", "Required checks failed"),
-    ("cancelled", "failure", "Required checks failed"),
+    ("success", None, "Passed"),
+    ("failure", None, "failed at"),
+    ("success", "in_progress", "CI is running"),
+    ("failure", "in_progress", "failed at"),
+    ("cancelled", "failure", "failed at"),
 ])
 def test_in_run_publisher_needs_no_configuration(tmp_path, monkeypatch, gate, other, title, check_id):
     config = _config(tmp_path).model_copy(update={
@@ -1160,13 +1161,13 @@ def test_in_run_publisher_needs_no_configuration(tmp_path, monkeypatch, gate, ot
         assert run(config, LATER) == 0
     markdown = config.markdown_output.read_text(encoding="utf-8")
     assert title in markdown and markdown == post.call_args.args[2]
-    assert post.call_args.args[3].phase == ("plan" if title == "CI in progress" else "finished")
+    assert post.call_args.args[3].phase == ("plan" if title == "CI is running" else "finished")
     report = CiObservabilityReportV1.model_validate_json(config.report_output.read_bytes())
     assert report.extensions["ci-esta.publisher-job-id"] == 2
     if other == "failure":
-        headline = markdown.split("<details", 1)[0]
-        assert "Run pytest pool 1" in headline and "/job/3)" in headline
-        assert "Later failure" not in headline and "CI cancelled" not in headline
+        headline = markdown.split("<table>", 1)[0]
+        assert "Run pytest pool 1" in headline and "/job/3\"" in headline
+        assert "Later failure" not in headline and "CI was cancelled" not in headline
 
 
 @pytest.mark.parametrize(("run_id", "attempt", "check_id"), [

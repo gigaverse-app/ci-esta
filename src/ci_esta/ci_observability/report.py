@@ -40,6 +40,7 @@ from ci_esta.ci_observability.models import (
     RunnerSkuCostV1,
     RunnerSkuRateV1,
     RunProvenanceV1,
+    StickyPhase,
     StickySnapshotV1,
     TimingStatus,
 )
@@ -493,8 +494,11 @@ def _gate_conclusion(report: CiObservabilityReportV1) -> str:
     return "failure"
 
 
-def sticky_snapshot(report: CiObservabilityReportV1) -> StickySnapshotV1:
+def sticky_snapshot(report: CiObservabilityReportV1, phase: StickyPhase | None = None) -> StickySnapshotV1:
+    """What identifies this edit. A report on unfinished work is a plan page, so a finished one replaces it."""
+    running = Board(report).state is State.RUNNING
     return StickySnapshotV1(
+        phase=phase or (StickyPhase.PLAN if running else StickyPhase.FINISHED),
         run_id=report.provenance.run_id,
         run_attempt=report.provenance.run_attempt,
         completed_gates=sum(gate.completed_at is not None for gate in report.required_gates),
@@ -541,22 +545,23 @@ COMMENT_CHARACTERS = 65_536
 LISTED_JOBS = 60
 
 
-def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> str:
+def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER, *, phase: StickyPhase | None = None) -> str:
     """
     The sticky: the board, and once CI has finished, its evidence in three folds.
 
     While CI runs there are no folds: every figure in them would be stale before the next edit.
     """
-    board = Board(report)
+    board = Board(report, planned=phase in (StickyPhase.START, StickyPhase.PLAN))
+    footer = _footer(report, board, sticky_snapshot(report, phase), marker)
     folds = [] if board.state is State.RUNNING else [_checks_fold(report, board), _plan_fold(report, board), _runners_fold(report)]
-    page = "\n".join([*board.render(), *folds, *_footer(report, board, marker)])
+    page = "\n".join([*board.render(), *folds, *footer])
     # Drop the least urgent evidence first, whole folds at a time, so no fold is left open.
     for index in (2, 1, 0):
         if len(page) <= COMMENT_CHARACTERS or not folds:
             break
         folds[index] = "\n".join(_details(f"{('Checks', 'Test plan', 'Runners')[index]}: too long for a comment",
                                           ["This run's JSON report artifact has all of it."]))
-        page = "\n".join([*board.render(), *folds, *_footer(report, board, marker)])
+        page = "\n".join([*board.render(), *folds, *footer])
     return page
 
 
@@ -654,10 +659,8 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
     return "\n".join(_details(title, body))
 
 
-def _footer(report: CiObservabilityReportV1, board: Board, marker: str) -> list[str]:
+def _footer(report: CiObservabilityReportV1, board: Board, snapshot: StickySnapshotV1, marker: str) -> list[str]:
     source = report.provenance
-    # Keep the JSON lossless while preventing gate names from closing the hidden comment.
-    snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
     facts = [
         *(["The full report replaces this when CI finishes."] if board.state is State.RUNNING else []),
         *([markdown.literal(source.workflow_name)] if source.workflow_name else []),
@@ -667,7 +670,7 @@ def _footer(report: CiObservabilityReportV1, board: Board, marker: str) -> list[
         f'<a href="{brand.CI_ESTA_DOCS_URL}">how to read this</a>',
         f'<a href="{brand.CI_ESTA_URL}">{brand.CI_ESTA}</a>: let proven work rest',
     ]
-    return ["", f"<sub>{' · '.join(facts)}</sub>", "", f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->", marker]
+    return ["", f"<sub>{' · '.join(facts)}</sub>", "", *snapshot.markers(), marker]
 
 
 def _critical_path(report: CiObservabilityReportV1) -> list[str]:

@@ -20,9 +20,12 @@ from enum import StrEnum
 from functools import cached_property
 from statistics import median
 
+from pydantic import ValidationError
+
 from ci_esta.ci_observability import brand
-from ci_esta.ci_observability.board_inputs import LaneDecision, LaneRecord, Prediction, lane_record, prediction
+from ci_esta.ci_observability.board_inputs import Prediction, prediction
 from ci_esta.ci_observability.efficiency import reused_lanes, staggered
+from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, LaneDecision, LaneRecord
 from ci_esta.ci_observability.markdown import literal
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
@@ -71,12 +74,14 @@ class State(StrEnum):
     RUNNING = "running"
     PASSED = "passed"
     FAILED = "failed"
+    #: Stopped, usually by a newer push, before anything failed.
+    CANCELLED = "cancelled"
     #: CI ended, and nothing proves a required check passed or failed.
     UNPROVEN = "unproven"
 
 
-MASCOTS = {State.RUNNING: "sun-run", State.UNPROVEN: "sun-run", State.PASSED: "sun-pass", State.FAILED: "sun-fail"}
-CLOCKS = {State.UNPROVEN: "clock-unknown", State.PASSED: "clock-pass", State.FAILED: "clock-fail"}
+MASCOTS = {State.RUNNING: "sun-run", State.UNPROVEN: "sun-run", State.CANCELLED: "sun-run", State.PASSED: "sun-pass", State.FAILED: "sun-fail"}
+CLOCKS = {State.UNPROVEN: "clock-unknown", State.CANCELLED: "clock-unknown", State.PASSED: "clock-pass", State.FAILED: "clock-fail"}
 
 
 def duration(seconds: float) -> str:
@@ -105,7 +110,8 @@ def count(number: int, noun: str) -> str:
 def short(name: str) -> str:
     """A reusable workflow's job repeats its caller's name, and a skipped matrix keeps its template: say neither."""
     caller, _, job = name.partition(" / ")
-    return re.sub(r"\$\{\{.*?\}\}", "…", job if job.startswith(caller) else name)
+    said = re.sub(r"\$\{\{.*?\}\}", "…", job if job.startswith(caller) else name)
+    return said if len(said) <= 120 else said[:119] + "…"
 
 
 def image(name: str, width: int | str, height: int | None = None, alt: str = "") -> str:
@@ -190,21 +196,25 @@ class LaneRow:
 
 
 class Board:
-    def __init__(self, report: CiObservabilityReportV1) -> None:
+    def __init__(self, report: CiObservabilityReportV1, *, planned: bool = False) -> None:
         self.report = report
+        #: Written before CI could have finished: this is the start or the plan page whatever has ended.
+        self.planned = planned
         self.prediction: Prediction = prediction(report.extensions)
-        self.record: LaneRecord | None = lane_record(report.extensions)
-        gates = report.required_gates
-        ends = [end for gate in gates if (end := self.gate_seconds(gate)) is not None]
-        done = bool(gates) and all(gate.conclusion is not None for gate in gates)
+        self.record: LaneRecord | None = self._lane_record()
         #: When the last required check ended; None until all of them have.
-        self.gates_end = max(ends) if done and ends else None
+        ends = [self.gate_seconds(gate) for gate in report.required_gates if gate.conclusion is not None]
+        self.gates_end = max((end for end in ends if end is not None), default=None) if len(ends) == len(report.required_gates) else None
         jobs = report.latest_attempt_jobs
-        #: A job queued after the last required check is a reporter, not work CI waits for.
-        self.open_jobs = [job for job in jobs if job.status != "completed" and (
-            self.gates_end is None or job.queued_offset_seconds is None or job.queued_offset_seconds < self.gates_end)]
         self.ran = [job for job in jobs if job.wall_seconds is not None and job.timing_status is TimingStatus.COMPLETE]
         self.skipped = [job for job in jobs if job.conclusion == "skipped"]
+
+    def _lane_record(self) -> LaneRecord | None:
+        value = self.report.extensions.get(LANES_EXTENSION)
+        try:
+            return None if value is None else LaneRecord.model_validate(value)
+        except ValidationError:
+            return None  # An unreadable optional record must never cost the reader the report.
 
     def gate_seconds(self, gate: ObservedGateV1) -> float | None:
         """When a required check finished, on this attempt's clock."""
@@ -213,10 +223,20 @@ class Board:
 
     @cached_property
     def state(self) -> State:
-        gates = self.report.required_gates
-        if any(gate.conclusion not in (None, "success") for gate in gates):
+        gates, jobs = self.report.required_gates, self.report.latest_attempt_jobs
+        broken = {gate.conclusion for gate in gates} - {None, "success"}
+        if broken - {"cancelled"}:
             return State.FAILED
-        if self.open_jobs or any(gate.matched and gate.conclusion is None for gate in gates):
+        if self.planned:
+            return State.RUNNING
+        pending = self.report.work_pending
+        # One cancelled job proves nothing while others run: a matrix stops its own shards.
+        stopped = not pending and gates and self.gates_end is None and any(job.conclusion == "cancelled" for job in jobs)
+        if broken or stopped or self.report.extensions.get("ci-esta.run-conclusion") == "cancelled":
+            return State.FAILED if self.first_failure else State.CANCELLED
+        if pending:
+            return State.RUNNING
+        if any(gate.matched and gate.conclusion is None for gate in gates):
             return State.RUNNING
         return State.PASSED if self.gates_end is not None else State.UNPROVEN
 
@@ -249,8 +269,8 @@ class Board:
         """Every recorded decision; without a record, only the reuse this report has proof of."""
         proven = {lane.lane: lane for lane in reused_lanes(self.report)}
         decisions = self.record.lanes if self.record is not None else [
-            LaneDecision.model_validate({"key": lane.lane, "job_name": lane.job, "decision": "reused", "source": {
-                "run_id": lane.source_run_id, "run_attempt": lane.source_attempt, "duration_seconds": lane.source_seconds,
+            LaneDecision.model_validate({"key": lane.lane, "job_name": lane.job, "decision": "reused", "reason_code": None, "source": {
+                "run_id": lane.source_run_id, "run_attempt": lane.source_attempt, "duration_seconds": lane.source_seconds, "completed_at": None,
                 "job_url": f"https://github.com/{self.report.provenance.repository}/actions/runs/{lane.source_run_id}"
                            f"/job/{lane.source_job_id}"}}) for lane in proven.values()]
         return [LaneRow(decision, self._lane_job(decision.job_name)) for decision in decisions]
@@ -388,8 +408,8 @@ class Board:
 
     @cached_property
     def first_failure(self) -> ObservedJobV1 | None:
-        failed = [job for job in self.ran if job.conclusion in FAILED and job.end_offset_seconds is not None]
-        return min(failed, key=lambda job: (job.end_offset_seconds or 0, job.name), default=None)
+        failed = [job for job in self.report.latest_attempt_jobs if job.conclusion in FAILED]
+        return min(failed, key=lambda job: (job.end_offset_seconds is None, job.end_offset_seconds, job.name), default=None)
 
     def link(self, job: ObservedJobV1) -> str:
         source = self.report.provenance
@@ -438,6 +458,8 @@ class Board:
                 return f"First job {verb} at {duration(first.end_offset_seconds)}"
             ended = self._gate_ending()
             return f"Required check {ended}" + (f" after {duration(seconds)}" if seconds is not None else "")
+        if self.state is State.CANCELLED:
+            return "CI was cancelled"
         if self.report.collection_status is CollectionStatus.UNAVAILABLE:
             return "No timing for this run"
         return "CI finished, but no required check proves a pass"
@@ -463,6 +485,8 @@ class Board:
         """The lines under the headline: what it rests on, then at most one thing worth knowing."""
         if self.state is State.FAILED:
             lines = [self._failure()]
+        elif self.state is State.CANCELLED:
+            lines = ["No job had failed by then. A newer push usually cancels the run before it."]
         elif self.state is State.UNPROVEN:
             missing = [gate.display_name for gate in self.report.required_gates if not gate.matched]
             lines = [f"Required check not found: {', '.join(literal(name) for name in missing)}."] if missing else (
@@ -478,7 +502,7 @@ class Board:
         else:
             lines = [f"No prediction yet{f': {literal(self.prediction.reason)}' if self.prediction.reason else ''}."]
         if self.state is State.PASSED and (first := self.first_failure):
-            others = sum(job.conclusion in FAILED for job in self.ran) - 1
+            others = sum(job.conclusion in FAILED for job in self.report.latest_attempt_jobs) - 1
             lines.insert(0, f"⚠️ {self.link(first)} failed, but it is not a required check." if not others else
                          f"⚠️ {self.link(first)} and {count(others, 'other job')} failed, but none is a required check.")
         noticed = self._noticed() if self.state in (State.PASSED, State.FAILED) else None
@@ -494,11 +518,11 @@ class Board:
         first, seconds = self.first_failure, self.seconds
         bad = [gate for gate in self.report.required_gates if gate.conclusion not in (None, "success")]
         names = ", ".join(literal(gate.display_name) for gate in bad)
-        if first is None or first.end_offset_seconds is None:
+        if first is None:
             return f"{names}. No failed job was recorded." if names else ""
         step = failed_step(first)
         line = self.link(first) + (f", at step <code>{literal(step)}</code>." if step else ".")
-        if seconds is None or any(gate.observed_job_id == first.job_id for gate in bad):
+        if seconds is None or first.end_offset_seconds is None or any(gate.observed_job_id == first.job_id for gate in bad):
             return line
         which = "Required check" if len(bad) == 1 else f"The last of {len(bad)} required checks"
         return f"{line} {which} {self._gate_ending()} {duration(max(0, seconds - first.end_offset_seconds))} later."
