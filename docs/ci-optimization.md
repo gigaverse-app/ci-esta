@@ -160,9 +160,9 @@ permission only if posting a PR comment. Producers must actually upload those
 artifacts. Missing full-suite references leave savings unmeasured. A report's
 gate elapsed time is unassessed without exact required-gate selectors.
 
-After selection works, consider [evidence reuse](evidence-reuse.md). Start with
-whole-tree identity; narrow inputs only after proving the full dependency
-contract. Put the completion receipt after tests and every required validator.
+After selection works, consider [evidence reuse](evidence-reuse.md). Use whole-tree
+identity and usually stop there; narrow inputs only when the saving is priced, worth
+the work, and a replay of past runs hides no failure. Put the completion receipt after tests and every required validator.
 Exercise a successful reuse, changed input, missing proof, failed prior run and
 manual rerun. Retain full runs to catch changing external dependencies.
 

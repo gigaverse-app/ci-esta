@@ -241,7 +241,9 @@ The 14-day removed-file grace is separate from artifact retention.
 ## 5. Reuse completed work only after admission is trustworthy
 
 Use [receipt-based reuse](../evidence-reuse.md) when repeating an already
-validated job is a measured cost. Start with whole-tree identity. Different
+validated job is a measured cost. Use whole-tree identity: it is the finished setup
+for most repositories, not a first step
+([why](../evidence-reuse.md#use-the-whole-tree-and-usually-stop-there)). Different
 runtime choices need different `execution-context` values.
 
 - [ ] Place the receipt after every required test and evidence validator.
@@ -249,6 +251,7 @@ runtime choices need different `execution-context` values.
 - [ ] Demonstrate execution after changed inputs, missing/stale proof, a newer
   contradictory failure, a fork, and an explicit full/rerun request.
 - [ ] Keep planner failure and unexpectedly skipped prerequisites fatal to the gate.
+- [ ] Resolve `path-list-gap`: a check must not be skipped by a list that forgot a file it runs.
 - [ ] Keep scheduled full runs for changing external state that Git cannot describe.
 
 **Done when:** both reuse and negative execution controls run through the real
