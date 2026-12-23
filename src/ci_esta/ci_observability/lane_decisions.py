@@ -74,7 +74,7 @@ def read_lane_record(
     workflow = re.sub(r"[^a-zA-Z0-9_.-]+", "-", run.name)
     name = f"ci-esta-lanes-{workflow}-{run.run_attempt}"
     try:
-        matches = [a for a in client.list_artifacts(None, run_id=run.id)
+        matches = [a for a in client.artifact_snapshot(run.id)
                    if a.name == name and a.from_same_repository and a.workflow_run and a.workflow_run.id == run.id]
         if len(matches) != 1:
             return None

@@ -498,6 +498,11 @@ class StickySnapshotV1(BaseModel):
     #: None reads legacy snapshots that did not identify their gate configuration.
     gate_identities: tuple[str, ...] | None = None
 
+    def markers(self) -> list[str]:
+        snapshot = self.model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
+        return [f"<!-- ci-observability-snapshot {snapshot} -->",
+                f"<!-- ci-observability-phase {self.phase} -->"]
+
     def supersedes(self, other: "StickySnapshotV1") -> bool:
         source, previous_source = (self.run_id, self.run_attempt), (other.run_id, other.run_attempt)
         if source != previous_source:

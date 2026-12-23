@@ -130,6 +130,12 @@ inputs:
   impact-comparisons-json:
     description: Optional benchmark pairs with exact run/attempt/head and gate, runner or step selectors. Values are collected from GitHub.
     default: '[]'
+  sticky-phase:
+    description: Optional start or plan publication only. Empty collects the full report.
+    default: ''
+  publisher-job:
+    description: Exact display name of an in-workflow reporting job to exclude from pending validation.
+    default: ''
   sticky-key:
     description: >
       Keys the sticky comment, for a repository that reports several workflows
@@ -212,6 +218,8 @@ runs:
         INPUT_LANE_SELECTION_ARTIFACT: ${{ inputs.lane-selection-artifact }}
         INPUT_WORK_SELECTION_ARTIFACT: ${{ inputs.work-selection-artifact }}
         INPUT_IMPACT_COMPARISONS_JSON: ${{ inputs.impact-comparisons-json }}
+        INPUT_STICKY_PHASE: ${{ inputs.sticky-phase }}
+        INPUT_PUBLISHER_JOB: ${{ inputs.publisher-job }}
         INPUT_STICKY_KEY: ${{ inputs.sticky-key }}
         INPUT_STICKY_WORKFLOW: ${{ inputs.sticky-workflow }}
         SHARED_ACTION_PATH: ${{ github.action_path }}

@@ -28,6 +28,7 @@ from ci_esta.ci_observability.models import (
     GitHubPullRequestV1,
     GitHubRunJobsV1,
     GitHubRunV1,
+    StickyPhase,
     StickySnapshotV1,
 )
 from ci_esta.ci_observability.workflow_graph import dependencies
@@ -105,6 +106,7 @@ class GitHubArtifactsPageV1(BaseModel):
 
 COMMENTS_ADAPTER = TypeAdapter(list[GitHubCommentV1])
 STATUSES_ADAPTER = TypeAdapter(list[GitHubCommitStatusV1])
+PHASE_PATTERN = re.compile(r"^<!-- ci-observability-phase (start|plan|finished) -->$", re.MULTILINE)
 SNAPSHOT_PATTERN = re.compile(r"<!-- ci-observability-snapshot (?P<snapshot>\{.*?\}) -->")
 
 
@@ -429,6 +431,10 @@ class GitHubActionsClient:
     def repository(self) -> str:
         return self._repository
 
+    def artifact_snapshot(self, run_id: int) -> list[GitHubArtifactV1]:
+        """Reuse the listing taken during measurement collection without a second request."""
+        return list(self._run_artifacts.get(run_id, ()))
+
     def list_artifacts(self, name: str | None, run_id: int | None = None,
                        *, recent_pages: int | None = None) -> list[GitHubArtifactV1]:
         """Unexpired artifacts called `name`, newest first: one run's, or the whole repository's."""
@@ -515,7 +521,19 @@ class GitHubActionsClient:
         marker: str,
         body: str,
         snapshot: StickySnapshotV1,
-    ) -> int:
+        *,
+        head_sha: str | None = None,
+    ) -> int | None:
+        """Call inside the PR publication concurrency group, including for the first POST."""
+        if head_sha is not None:
+            run = self.get_run(snapshot.run_id)
+            if (run.id, run.run_attempt, run.head_sha) != (snapshot.run_id, snapshot.run_attempt, head_sha):
+                return None
+            if self.pull_request(pull_request_number).head.sha != head_sha:
+                return None
+            if snapshot.phase != StickyPhase.FINISHED and run.status == "completed":
+                return None
+
         def matching(comments):
             return [comment for comment in comments
                     if marker in (comment.body or "").splitlines()
@@ -570,7 +588,10 @@ class GitHubActionsClient:
         match = SNAPSHOT_PATTERN.search(comment.body or "")
         if match:
             try:
-                return StickySnapshotV1.model_validate_json(match.group("snapshot"))
+                snapshot = StickySnapshotV1.model_validate_json(match.group("snapshot"))
+                if phase := PHASE_PATTERN.search(comment.body or ""):
+                    return snapshot.model_copy(update={"phase": StickyPhase(phase[1])})
+                return snapshot
             except ValidationError:
                 pass
         return None

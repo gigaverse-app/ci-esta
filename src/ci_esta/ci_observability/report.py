@@ -51,7 +51,6 @@ from ci_esta.timing import elapsed_seconds
 STICKY_MARKER = "<!-- ci-observability-v1 -->"
 #: The keyed sticky marker's prefix. A bare marker is never a substring of a keyed one.
 STICKY_KEY_MARKER_PREFIX = "<!-- ci-observability-v1 key="
-SNAPSHOT_MARKER_PREFIX = "<!-- ci-observability-snapshot "
 
 
 def _elapsed(start: datetime | None, end: datetime | None, *, allow_zero: bool = False) -> float | None:
@@ -672,12 +671,10 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 
 def _footer(report: CiObservabilityReportV1, marker: str = STICKY_MARKER) -> list[str]:
     run = report.provenance.run_id
-    # Keep the JSON lossless while preventing gate names from closing the hidden comment.
-    snapshot = sticky_snapshot(report).model_dump_json().replace("<", r"\u003c").replace(">", r"\u003e")
     return [
         "<sub>Savings across selection, reuse, and caching are not additive.</sub><br>",
         f"<sub>{brand.mark()} [{brand.CI_ESTA}]({brand.CI_ESTA_URL}) · {brand.TAGLINE}</sub><br>",
-        f"{SNAPSHOT_MARKER_PREFIX}{snapshot} -->",
+        *sticky_snapshot(report).markers(),
         marker,
         f"<sub>[Reading this report]({brand.CI_ESTA_DOCS_URL}) "
         f"· [run {run}](https://github.com/{report.provenance.repository}/actions/runs/{run}) "
