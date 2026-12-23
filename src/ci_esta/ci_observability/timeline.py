@@ -287,18 +287,27 @@ def render_waterfall(
 
         is_cp = job.job_id in chain_ids
         is_gate = job.job_id in gate_ids
+        role_tags: list[str] = []
         if job.conclusion in {"failure", "timed_out"}:
-            bar_kind, symbol, role = "fail", "✕", "failed"
+            bar_kind, symbol = "fail", "✕"
+            role_tags.append("failed")
         elif job.conclusion == "cancelled":
-            bar_kind, symbol, role = "warn", "⊘", "cancelled"
+            bar_kind, symbol = "warn", "⊘"
+            role_tags.append("cancelled")
         elif job.timing_status == TimingStatus.ACCRUED or job.status == "in_progress":
-            bar_kind, symbol, role = "warn", "◔", "running"
+            bar_kind, symbol = "warn", "◔"
+            role_tags.append("running")
         elif is_gate and job.conclusion == "success":
-            bar_kind, symbol, role = "pass", "✓", "gate"
+            bar_kind, symbol = "pass", "✓"
         elif is_cp:
-            bar_kind, symbol, role = "crit", "◆", "critical path"
+            bar_kind, symbol = "crit", "◆"
         else:
-            bar_kind, symbol, role = "run", "·", ""
+            bar_kind, symbol = "run", "·"
+        if is_gate:
+            role_tags.append("gate")
+        if is_cp:
+            role_tags.append("critical path")
+        role = " · ".join(role_tags)
 
         parts: list[tuple[str, float]] = []
         if pre >= total_span * 0.015:
@@ -357,53 +366,73 @@ def render_waterfall(
     return lines
 
 
+#: Maximum slow-step hotspot rows shown directly in the Checks fold.
+SLOW_STEPS_MAX_ROWS = 12
+
+
 def render_slow_steps(
     report: CiObservabilityReportV1,
     *,
     exclude_job_ids: set[int] | None = None,
+    max_steps: int = SLOW_STEPS_MAX_ROWS,
+    min_seconds: float = 1.0,
 ) -> list[str]:
-    """Render slowest timed step per non-skipped job for the Checks fold."""
+    """Render top slow and failing steps across active jobs for the Checks fold."""
     excluded = exclude_job_ids or set()
     considered = [job for job in report.latest_attempt_jobs if job.job_id not in excluded]
     if not considered:
         return []
     active = [job for job in considered if job.conclusion != "skipped"]
-    skipped = [job for job in considered if job.conclusion == "skipped"]
-    if not active and not skipped:
-        return []
+    skipped_count = len(considered) - len(active)
+
+    hotspots: list[tuple[bool, float, ObservedJobV1, str, float]] = []
+    jobs_without_step_timing = 0
+    for job in active:
+        timed_steps = [step for step in job.steps if step.wall_seconds is not None]
+        if not timed_steps:
+            jobs_without_step_timing += 1
+            continue
+        for step in timed_steps:
+            wall = step.wall_seconds
+            assert wall is not None
+            failed_step = step.conclusion in {"failure", "timed_out"}
+            if failed_step or wall >= min_seconds:
+                hotspots.append((failed_step, wall, job, step.name, wall))
+
+    hotspots.sort(key=lambda item: (not item[0], -item[1], item[2].name, item[3]))
+    shown = hotspots[:max_steps]
+    omitted_steps = max(0, len(hotspots) - len(shown))
 
     lines: list[str] = []
-    if active:
+    if shown:
         lines += [
-            "| Job | Result | Job time | Slowest timed step | Step time |",
-            "| :--- | :--- | ---: | :--- | ---: |",
+            "| Step | Job | Duration | Share of job |",
+            "| :--- | :--- | ---: | ---: |",
         ]
-        for job in sorted(active, key=lambda item: (item.wall_seconds or 0.0, item.name), reverse=True):
-            slowest = max(
-                (step for step in job.steps if step.wall_seconds is not None),
-                key=lambda step: (step.wall_seconds or 0.0, step.number),
-                default=None,
-            )
+        for failed_step, _, job, step_name, step_wall in shown:
             url = job_url(report.provenance.repository, report.provenance.run_id, job.job_id)
-            name_cell = f"[{markdown.cell(short_job_name(job.name))}]({url})"
-            result_cell = markdown.cell(job.conclusion or job.status)
-            job_wall = (
-                format_nb_seconds(job.wall_seconds)
-                if job.wall_seconds is not None
-                else "unavailable"
+            prefix = "✕ " if failed_step else ""
+            step_cell = f"{prefix}{markdown.cell(markdown.code(step_name))}"
+            job_cell = f"[{markdown.cell(short_job_name(job.name))}]({url})"
+            share = (
+                f"{min(100, round(step_wall / job.wall_seconds * 100))}%"
+                if job.wall_seconds and job.wall_seconds > 0
+                else "—"
             )
-            step_cell = markdown.cell(markdown.code(slowest.name)) if slowest is not None else "unavailable"
-            step_wall = format_nb_seconds(slowest.wall_seconds) if slowest is not None and slowest.wall_seconds is not None else "unavailable"
-            lines.append(f"| {name_cell} | {result_cell} | {job_wall} | {step_cell} | {step_wall} |")
-    if skipped:
-        lines += [
-            "",
-            f"<sub>{len(skipped)} skipped {'job' if len(skipped) == 1 else 'jobs'} not run. "
-            "Step times explain job time and are not added to runner usage; unavailable timestamps are never zero.</sub>",
-        ]
-    else:
-        lines += [
-            "",
-            "<sub>Step times explain job time and are not added to runner usage; unavailable timestamps are never zero.</sub>",
-        ]
+            lines.append(f"| {step_cell} | {job_cell} | **{format_nb_seconds(step_wall)}** | {share} |")
+
+    notes: list[str] = []
+    if omitted_steps:
+        notes.append(f"+{omitted_steps} additional timed {'step' if omitted_steps == 1 else 'steps'} omitted.")
+    if jobs_without_step_timing:
+        notes.append(
+            f"Step timing unavailable for {jobs_without_step_timing} active "
+            f"{'job' if jobs_without_step_timing == 1 else 'jobs'}."
+        )
+    if skipped_count:
+        notes.append(f"{skipped_count} skipped {'job' if skipped_count == 1 else 'jobs'} not run.")
+    notes.append("Step times explain job time and are not added to runner usage; unavailable timestamps are never zero.")
+    if lines:
+        lines.append("")
+    lines.append(f"<sub>{' '.join(notes)}</sub>")
     return lines

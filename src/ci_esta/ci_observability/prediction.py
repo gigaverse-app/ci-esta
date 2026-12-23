@@ -16,6 +16,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ci_esta.ci_observability.models import GitHubRunV1
+from ci_esta.ci_observability.sizing.engine import _quantile
+from ci_esta.timing import elapsed_seconds
 
 #: Maximum number of recent comparable finished runs included in the median.
 PREDICTION_WINDOW = 20
@@ -51,10 +53,8 @@ class CompletedRunTiming(BaseModel):
 
     @property
     def duration_seconds(self) -> float | None:
-        if self.finished_at is None:
-            return None
-        seconds = (self.finished_at - self.started_at).total_seconds()
-        return seconds if seconds > 0 else None
+        seconds = elapsed_seconds(self.started_at, self.finished_at)
+        return seconds if seconds is not None and seconds > 0 else None
 
 
 class Prediction(BaseModel):
@@ -163,11 +163,6 @@ def from_github_run(
     )
 
 
-def _percentile(sorted_values: Sequence[float], q: float) -> float:
-    idx = min(len(sorted_values) - 1, max(0, int(round(q * (len(sorted_values) - 1)))))
-    return sorted_values[idx]
-
-
 def _same_workflow(
     candidate: CompletedRunTiming,
     *,
@@ -231,12 +226,14 @@ def predict_duration(
 
     durations = sorted(item.duration_seconds for item in window if item.duration_seconds is not None)
     raw_median = statistics.median(durations)
+    p25 = _quantile(durations, 0.25)
+    p75 = _quantile(durations, 0.75)
     return Prediction(
         seconds=round_half_minute(raw_median),
         sample=sample,
         reason=None,
-        p25_seconds=round(_percentile(durations, 0.25), 1),
-        p75_seconds=round(_percentile(durations, 0.75), 1),
+        p25_seconds=round(p25, 1) if p25 is not None else None,
+        p75_seconds=round(p75, 1) if p75 is not None else None,
     )
 
 
@@ -298,13 +295,14 @@ def replay_predictions(
         )
 
     sorted_errs = sorted(abs_errors)
+    p90 = _quantile(sorted_errs, 0.90)
     return ReplayScore(
         total_targets=total,
         evaluated=evaluated,
         declined=declined,
         decline_rate=round(declined / total, 4),
         median_abs_error_seconds=round(statistics.median(sorted_errs), 1),
-        worst_tenth_abs_error_seconds=round(_percentile(sorted_errs, 0.90), 1),
+        worst_tenth_abs_error_seconds=round(p90, 1) if p90 is not None else None,
         iqr_coverage_rate=round(in_iqr / evaluated, 4),
         within_half_minute_rate=round(within_30 / evaluated, 4),
     )

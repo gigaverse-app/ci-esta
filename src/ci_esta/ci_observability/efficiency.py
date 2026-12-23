@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING
 from pydantic import TypeAdapter
 
 from ci_esta.ci_observability import brand, markdown
-from ci_esta.ci_observability._bars import format_nb_seconds, job_url, percent_bar, short_job_name
+from ci_esta.ci_observability._bars import format_nb_seconds, percent_bar
 from ci_esta.ci_observability.enrichment.primitives import format_bytes, format_seconds
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.job_names import job_family
 from ci_esta.ci_observability.models import CollectionStatus
 from ci_esta.ci_observability.pricing import PRICING_URL
-from ci_esta.ci_observability.providers import PLUGINS, read_job_evidence
+from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.ci_observability.runner_sizing import format_up_to_pct, meets_opportunity_threshold
 from ci_esta.ci_observability.workload import shard_pool_jobs
 from ci_esta.measurements import (
@@ -615,7 +615,19 @@ def _render_pool_bars(pool: ShardPoolMeasurement, *, assets_base_url: str | None
         )
         fail_note = f" ({failed_in} failed)" if failed_in else ""
         rows.append(f"| {markdown.code(f'{start_s:.0f}s–{end_s:.0f}s')} | {bar} | **{count}**{fail_note} |")
-    return [*rows, "", *_render_raw_shard_expander(pool)]
+    failed_shards = sorted(
+        (shard for shard in pool.shards if shard.exit_code != 0),
+        key=lambda item: (-item.seconds, item.index),
+    )
+    prefix: list[str] = []
+    if failed_shards:
+        listed = ", ".join(
+            f"shard {markdown.code(str(s.index))} (exit {s.exit_code}, {format_seconds(s.seconds)})"
+            for s in failed_shards[:5]
+        )
+        extra = f" (+{len(failed_shards) - 5} more)" if len(failed_shards) > 5 else ""
+        prefix = [f"Failed shards: {listed}{extra}.", ""]
+    return [*prefix, *rows, "", *_render_raw_shard_expander(pool)]
 
 
 def render_shard_diagnostics(
@@ -697,65 +709,51 @@ def render_shard_diagnostics(
     return lines
 
 
-def _format_money(value: Decimal) -> str:
-    return format(value, "f")
+def render_cost_diagnostics(
+    report: CiObservabilityReportV1,
+    *,
+    include_raw_ledger: bool = True,
+) -> list[str]:
+    """Render a compact per-SKU runner cost summary for the Runners fold.
 
-
-def render_cost_diagnostics(report: CiObservabilityReportV1) -> list[str]:
-    """Render concise per-SKU runner cost table plus nested per-job raw ledger for the Runners fold."""
+    Keeps the primary view concise with humanized billing units and delegates the
+    Level-2 raw per-job rate ledger to `report._cost_details` when requested.
+    """
     if report.collection_status == CollectionStatus.UNAVAILABLE:
         return ["<sub>Runner cost unavailable because run timing collection failed.</sub>"]
 
     cost = report.runner_cost
-    plugins = {
-        item.runner_label: PLUGINS[name]
-        for item in cost.by_sku
-        if (name := item.sku.partition(":")[0]) in PLUGINS and ":" in item.sku
-    }
-    lines: list[str] = []
-    if cost.estimated_cost_usd is not None:
-        total_line = f"**Estimated runner cost: ${_format_money(cost.estimated_cost_usd)}**"
-    else:
-        total_line = "**Estimated runner cost: withheld** (unpriced runner usage below)"
-    raw_min = format_seconds(cost.raw_runner_seconds)
-    lines.append(
-        f"{total_line} · {raw_min} elapsed runner time ({cost.estimated_rounded_runner_minutes} rounded min)"
+    headline = (
+        f"**Estimated runner cost: ${cost.estimated_cost_usd:f}**"
+        if cost.estimated_cost_usd is not None
+        else "**Estimated runner cost: withheld** (unpriced runner usage below)"
     )
-    lines.append("")
+    lines = [
+        f"{headline} · {format_seconds(cost.raw_runner_seconds)} elapsed runner time "
+        f"({cost.estimated_rounded_runner_minutes} rounded min)",
+        "",
+    ]
 
     if cost.by_sku:
         lines += [
             "| Runner | Billing | Usage | Rate | Est. cost |",
             "| :--- | :--- | ---: | ---: | ---: |",
         ]
-        skus_seen: list[str] = []
-        has_catalog = False
         for item in cost.by_sku:
             provider, sep, _ = item.sku.partition(":")
             if sep and provider in PLUGINS:
-                billing = f"{provider} per-second"
-                usage = format_nb_seconds(item.raw_runner_seconds)
+                billing, usage = f"{provider} per-second", format_nb_seconds(item.raw_runner_seconds)
             else:
-                billing = "GitHub per-minute"
-                usage = f"{item.estimated_rounded_runner_minutes}&nbsp;min"
-            if item.sku.startswith(("github_20261024_", "github_public_")):
-                has_catalog = True
-            skus_seen.append(item.sku)
+                billing, usage = "GitHub per-minute", f"{item.estimated_rounded_runner_minutes}&nbsp;min"
             lines.append(
                 f"| {markdown.cell(markdown.code(item.runner_label))} | {markdown.cell(billing)} | "
-                f"{usage} | ${_format_money(item.usd_per_minute)}/m | **${_format_money(item.estimated_cost_usd)}** |"
+                f"{usage} | ${item.usd_per_minute:f}/m | **${item.estimated_cost_usd:f}** |"
             )
-        lines.append("")
-        catalog_note = (
-            f" Hosted list rates: [GitHub pricing]({PRICING_URL}), verified 2026-10-24."
-            if has_catalog
-            else ""
-        )
-        sku_note = " SKUs: " + ", ".join(markdown.html_code(sku) for sku in skus_seen[:6]) + "."
-        lines.append(
-            f"<sub>Estimates apply each provider's list billing rules before allowances, credits, and discounts; "
-            f"not an invoice.{catalog_note}{sku_note}</sub>"
-        )
+        lines += [
+            "",
+            f"<sub>List-price estimates before allowances, credits, and discounts ([GitHub pricing]({PRICING_URL})); "
+            "not an invoice.</sub>",
+        ]
     if cost.unpriced_rounded_runner_minutes:
         lines += [
             "",
@@ -763,16 +761,11 @@ def render_cost_diagnostics(report: CiObservabilityReportV1) -> list[str]:
             "matching SKU or explicit rate (<code>runner-sku-rates-json</code>).</sub>",
         ]
     if len(cost.billed_attempts) > 1:
-        attempts = ", ".join(str(att) for att in cost.billed_attempts)
-        lines += ["", f"<sub>Includes workflow attempts: {attempts}.</sub>"]
+        lines += ["", f"<sub>Includes workflow attempts: {', '.join(str(att) for att in cost.billed_attempts)}.</sub>"]
 
     overlap = report.overlapping_prior_runner_cost
     if overlap.runs:
-        overlap_cost = (
-            f" (${_format_money(overlap.estimated_cost_usd)} est.)"
-            if overlap.estimated_cost_usd is not None
-            else ""
-        )
+        overlap_cost = f" (${overlap.estimated_cost_usd:f} est.)" if overlap.estimated_cost_usd is not None else ""
         lines += [
             "",
             f"<sub>Overlapping prior PR runs (not added to this run): {len(overlap.runs)} "
@@ -780,41 +773,8 @@ def render_cost_diagnostics(report: CiObservabilityReportV1) -> list[str]:
             f"({overlap.estimated_rounded_runner_minutes} rounded min){overlap_cost}.</sub>",
         ]
 
-    # Level-2 disclosure: per-job raw cost ledger
-    timed_billing = sorted(
-        (job for job in report.billing_jobs if job.wall_seconds is not None and job.rounded_minutes is not None),
-        key=lambda item: (item.rounded_minutes or 0, item.wall_seconds or 0.0, item.name),
-        reverse=True,
-    )
-    if timed_billing:
-        estimates = report.extensions.get("ci-esta.estimated-job-usd")
-        samples = read_job_evidence(report)
-        job_rows: list[str] = [
-            "| Job | Runner | Attempt | Wall | Est. cost |",
-            "| :--- | :--- | ---: | ---: | ---: |",
-        ]
-        for job in timed_billing:
-            name_text = markdown.cell(short_job_name(job.name))
-            if job.source_run_id:
-                name_text = f"[{name_text}]({job_url(report.provenance.repository, job.source_run_id, job.job_id)})"
-            labels = ", ".join(markdown.cell(markdown.code(lbl)) for lbl in job.runner_labels) or "—"
-            attempt = job.parent_run_attempt or job.run_attempt
-            wall = format_nb_seconds(job.wall_seconds or 0.0)
-            if sample := samples.get(job.job_id):
-                cost_cell = f"${_format_money(sample.billed_cost_usd)} (measured)"
-            elif isinstance(estimates, dict) and str(job.job_id) in estimates:
-                cost_cell = f"${markdown.cell(str(estimates[str(job.job_id)]))}"
-            elif plugins:
-                cost_cell = "unpriced"
-            else:
-                cost_cell = f"{job.rounded_minutes}&nbsp;min"
-            job_rows.append(f"| {name_text} | {labels} | {attempt} | {wall} | {cost_cell} |")
-        lines += [
-            "",
-            f"<details><summary>Per-job runner cost ({len(timed_billing)} timed jobs, raw)</summary>",
-            "",
-            *job_rows,
-            "",
-            "</details>",
-        ]
+    if include_raw_ledger and any(job.rounded_minutes is not None for job in report.billing_jobs):
+        from ci_esta.ci_observability.report import _cost_details
+
+        lines += ["", *_cost_details(report)]
     return lines

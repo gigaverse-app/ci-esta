@@ -199,6 +199,22 @@ def test_thirty_two_shard_pool_uses_histogram_and_nested_raw_timings() -> None:
     assert "<details><summary>All 32 shards (raw timings)</summary>" in rendered
     assert "Theoretical shard-wall ceiling" not in rendered
 
+    failing_pool = ShardPoolMeasurement(
+        run_id=500,
+        run_attempt=1,
+        head_sha=HEAD,
+        pool="test-runner:1-20",
+        configured_shards=20,
+        cpu_count=32,
+        shards=[
+            ShardInterval(index=i, start_seconds=0.0, end_seconds=120.0 if i == 17 else 25.0, exit_code=1 if i == 17 else 0)
+            for i in range(1, 21)
+        ],
+    )
+    failing_rendered = "\n".join(render_shard_diagnostics(_report(jobs=[], measurements=[failing_pool])))
+    assert "Failed shards: shard `17` (exit 1, 2m 0s)." in failing_rendered
+    assert "(1 failed)" in failing_rendered
+
 
 def test_incomplete_or_staggered_pool_withholds_rebalance_ceiling() -> None:
     incomplete = ShardPoolMeasurement(
@@ -400,17 +416,19 @@ def test_waterfall_identifies_failure_path_wait_in_text_and_escapes_hostile_name
     assert breakdown.handoff_seconds == 1.0
 
     wf = "\n".join(render_waterfall(report))
-    assert "✕" in wf and "failed" in wf
+    assert "✕" in wf and "failed · critical path" in wf
+    assert "failed · gate · critical path" in wf
     assert "◆" in wf and "critical path" in wf
     assert "7s&nbsp;wait" in wf
     assert "27s in runner queue + 1s handoff" in wf
     assert "<script>" not in wf
 
     steps = "\n".join(render_slow_steps(report))
+    assert "✕ ``Run \\| `pytest` <b>bad</b>``" in steps
+    assert "| **1m&nbsp;35s** | 95% |" in steps
+    assert "Step timing unavailable for 2 active jobs." in steps
     assert "1 skipped job not run." in steps
-    assert "``Run \\| `pytest` <b>bad</b>``" in steps
     assert "<script>" not in steps
-    assert "unavailable" in steps  # plan and gate have no timed steps
 
 
 def test_waterfall_bounds_large_matrix_well_under_github_limit() -> None:
