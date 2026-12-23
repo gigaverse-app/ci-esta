@@ -365,6 +365,8 @@ def _usual_time(client: GitHubActionsClient, config: ActionConfig, run: GitHubRu
     gates = tuple(gate.job_name for gate in config.gate_selectors if isinstance(gate, ActionsJobGateSelectorV1) and gate.job_name)
     if any(isinstance(gate, CommitStatusGateSelectorV1) for gate in config.gate_selectors):
         usual = Prediction(reason="a commit status is required, and its earlier times are not recorded")
+    elif len(gates) < len(config.gate_selectors):
+        usual = Prediction(reason="a required check is named by its runner, and earlier runs are not recorded that way")
     elif workflow is None:
         usual = Prediction(reason="workflow unknown")
     else:

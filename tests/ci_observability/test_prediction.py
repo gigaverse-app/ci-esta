@@ -64,13 +64,8 @@ def test_format_range_and_single_value_wording() -> None:
     assert half.summary_text() == "It usually takes 30s to 3m 30s."
     assert half.basis_text() == "Based on the last 12 passing PR runs, up to the required check."
 
-    collapsed_whole = Prediction(low_seconds=120, high_seconds=120, sample=8)
-    assert collapsed_whole.range_text() == "about 2 minutes"
-    assert collapsed_whole.summary_text() == "It usually takes about 2 minutes."
-
-    collapsed_half = Prediction(low_seconds=90, high_seconds=90, sample=8)
-    assert collapsed_half.range_text() == "about 1m 30s"
-    assert collapsed_half.summary_text() == "It usually takes about 1m 30s."
+    same = predict_duration([(T0 - timedelta(minutes=1), 60.0)] * 8, target_started_at=T0)
+    assert same.range_text() == "1m to 1m 30s"
 
 
 def test_declines_under_five_comparable_runs() -> None:
@@ -97,7 +92,7 @@ def test_excludes_runs_not_yet_finished_when_target_started() -> None:
     )
     assert pred.sample == 5
     assert pred.low_seconds == 120
-    assert pred.high_seconds == 120
+    assert pred.high_seconds == 150
 
 
 def test_outward_half_minute_rounding_and_window_cap() -> None:
@@ -376,7 +371,7 @@ def test_the_printed_range_holds_at_least_eight_in_ten_of_the_runs_it_names(dura
     assert sum(prediction.low_seconds <= seconds <= prediction.high_seconds for seconds in durations) >= 0.8 * len(durations)
 
 
-@pytest.mark.parametrize(("low", "high", "says"), [(0, 30, "under 1 minute"), (0, 60, "up to 1 minute"), (0, 150, "up to 2m 30s")])
+@pytest.mark.parametrize(("low", "high", "says"), [(0, 30, "up to 30s"), (0, 60, "up to 1 minute"), (0, 150, "up to 2m 30s")])
 def test_a_range_that_starts_at_nothing_names_only_its_upper_end(low: int, high: int, says: str) -> None:
     assert Prediction(low_seconds=low, high_seconds=high, sample=5).range_text() == says
 
@@ -388,3 +383,12 @@ def test_a_commit_status_check_has_no_prediction_yet() -> None:
     source = _history([65]).runs_created_between.return_value[0].model_copy(update={"workflow_id": 77})
     usual = Prediction.model_validate(_usual_time(Mock(), config, source))
     assert usual.basis_text() == "No prediction yet (a commit status is required, and its earlier times are not recorded)."
+
+
+def test_a_required_check_that_history_cannot_name_is_not_left_out_of_the_forecast_in_silence() -> None:
+    config = Mock(gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Tests"),
+                                  ActionsJobGateSelectorV1(kind="actions_job", runner_name="runner-b")])
+    client = _history([65] * 5, checks=["Tests"])
+    source = client.runs_created_between.return_value[0].model_copy(update={"workflow_id": 77, "created_at": T0, "id": 99})
+    usual = Prediction.model_validate(_usual_time(client, config, source))
+    assert not usual.available and "named by its runner" in usual.basis_text()

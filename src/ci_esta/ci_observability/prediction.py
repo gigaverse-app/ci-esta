@@ -41,7 +41,7 @@ class Prediction(BaseModel):
                 raise ValueError("a declined prediction must explain why")
             return self
         assert self.high_seconds is not None
-        if self.high_seconds < self.low_seconds or self.sample < PREDICTION_MIN_SAMPLE:
+        if self.high_seconds <= self.low_seconds or self.sample < PREDICTION_MIN_SAMPLE:
             raise ValueError("invalid prediction bounds or sample")
         return self
 
@@ -62,13 +62,7 @@ class Prediction(BaseModel):
             return None
         low, high = self.low_seconds, self.high_seconds
         if low == 0:
-            return "under 1 minute" if high < 60 else f"up to {'1 minute' if high == 60 else format_half_minute(high)}"
-        if low == high:
-            return (
-                f"about {low // 60} {'minute' if low == 60 else 'minutes'}"
-                if low % 60 == 0
-                else f"about {format_half_minute(low)}"
-            )
+            return f"up to {'1 minute' if high == 60 else format_half_minute(high)}"
         if low % 60 == 0 and high % 60 == 0:
             return f"{low // 60} to {high // 60} minutes"
         return f"{format_half_minute(low)} to {format_half_minute(high)}"
@@ -109,7 +103,8 @@ def predict_duration(completed: Sequence[tuple[datetime, float]], *, target_star
     durations = sorted(duration for _, duration in window)
     low = math.floor(durations[sample // 10] / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS
     high = math.ceil(durations[-1 - sample // 10] / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS
-    return Prediction(low_seconds=low, high_seconds=high, sample=sample)
+    # Runs that all took one round time still need a range: the page compares with exactly what it prints.
+    return Prediction(low_seconds=low, high_seconds=max(high, low + PREDICTION_ROUND_SECONDS), sample=sample)
 
 
 def _gate_completed_at(node: dict[str, Any] | None, gate_names: frozenset[str]) -> datetime | None:
