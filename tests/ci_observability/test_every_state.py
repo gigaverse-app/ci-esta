@@ -9,6 +9,7 @@ from itertools import product
 import pytest
 
 from ci_esta.ci_observability.board import Board
+from ci_esta.ci_observability.brand import GREEN, RED
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION
 from ci_esta.ci_observability.models import (
     ActionsJobGateSelectorV1,
@@ -73,12 +74,19 @@ def broken_rules(sticky, run, states, gates, status="failure"):
     failed, passed = [name for name in ended if ended[name] == "failure"], bool(gates) and set(required.values()) == {"success"}
     top = html.unescape(re.sub(r"<[^>]*>", " ", sticky.split("<table>")[0].replace("</h3>", ". ")))
     top = re.sub(r"\s+", " ", top).replace(" .", ".")
-    title = re.sub(r"<[^>]*>", "", sticky.splitlines()[0]).strip()
+    title = re.sub(r"<[^>]*>", "", next(line for line in sticky.splitlines() if line.startswith("<h3>"))).strip()
 
     # 1. Green says that everything known passed, that nothing required is unknown, and that the run did not end badly.
     green = passed and run in (None, "success") and set(ended.values()) <= {"success", "skipped"}
     if green != ("-pass.svg" in sticky) or green != title.startswith("Passed"):
         yield "1 green"
+    badges = dict(re.findall(r'alt="([^"]*)" src="https://img.shields.io/badge/[^"]*-([0-9A-F]{6})[?]', sticky))
+    if green != (GREEN in badges.values()) or green != any(alt.startswith("CI gates passed: ") or alt == "CI gates: passed" for alt in badges):
+        yield "1 green badge"
+    if ("-fail.svg" in sticky) != (RED in badges.values()):
+        yield "1 red badge"
+    if green and "Status" not in gates and all(name in clock for name in gates) and seconds(next(iter(badges)).partition(": ")[2]) != max(clock[name] for name in gates):
+        yield "3 badge time"
     if run == "failure" and not failed and "failure" not in required.values() and not re.search(r"CI failed|CI ended \(failure\)", top):
         yield "1 the run's failure is not mentioned"
     if ("-fail.svg" in sticky) != (not passed and (bool(failed) or "failure" in required.values() or run == "failure")):
