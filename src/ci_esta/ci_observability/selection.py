@@ -113,8 +113,8 @@ def _compared(section: SelectionSectionV1) -> str | None:
     seconds, baseline = section.pytest.total_test_seconds if section.pytest else None, section.baseline_test_seconds
     if section.explanation.full_suite or not baseline or seconds is None:
         return None
-    percent = round((seconds / baseline - 1) * 100)
-    change = f"{abs(percent)}% {'more' if percent > 0 else 'less'}" if percent else "the same"
+    percent = abs(round((seconds / baseline - 1) * 100))
+    change = "the same" if seconds == baseline else f"{f'{percent}%' if percent else 'less than 1%'} {'more' if seconds > baseline else 'less'}"
     return f"{change} summed test time ({format_seconds(seconds)} against {format_seconds(baseline)})"
 
 

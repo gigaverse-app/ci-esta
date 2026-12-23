@@ -272,8 +272,9 @@ def test_a_run_slower_than_the_full_suite_saved_nothing() -> None:
     slower = FULL_SUITE_TIMINGS.model_copy(update={"total_test_seconds": full_suite_seconds * 2})
 
     assert "100% more summed test time (51m 28s against 25m 44s)" in render(explanation(), slower, REFERENCES)
-    same = FULL_SUITE_TIMINGS.model_copy(update={"total_test_seconds": full_suite_seconds + 1})
-    assert "the same summed test time (25m 45s against 25m 44s)" in render(explanation(), same, REFERENCES)
+    for difference, says in ((1, "less than 1% more"), (0, "the same"), (-1, "less than 1% less")):
+        near = FULL_SUITE_TIMINGS.model_copy(update={"total_test_seconds": full_suite_seconds + difference})
+        assert f"{says} summed test time (" in render(explanation(), near, REFERENCES)
 
 
 def test_the_saving_is_against_the_median_of_recent_full_suite_runs() -> None:
