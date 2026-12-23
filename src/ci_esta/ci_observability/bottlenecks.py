@@ -295,6 +295,23 @@ class BottleneckFindingV1(BaseModel):
     summary: str
 
 
+class CriticalPathDelayBreakdown(BaseModel):
+    """Exact node-level execution, queue, and handoff breakdown along the observed critical path.
+
+    Sums every active node on `observed_path` (including waits below finding thresholds) and
+    leaves queue/handoff `None` whenever any active node on the path lacks queue timestamps.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    observed_elapsed_seconds: float = Field(ge=0)
+    execution_seconds: float = Field(ge=0)
+    total_delay_seconds: float = Field(ge=0)
+    queue_seconds: float | None = Field(default=None, ge=0)
+    handoff_seconds: float | None = Field(default=None, ge=0)
+    observed_path: list[str] = Field(default_factory=list)
+
+
 class RunDiagnosticsV1(BaseModel):
     """Provider-neutral run-level timing, overlap, per-phase CPU, and bottleneck attribution."""
 
@@ -1484,6 +1501,37 @@ def _determine_evidence_status(
     ):
         return EvidenceStatus.COMPLETE
     return EvidenceStatus.PARTIAL
+
+
+def critical_path_delay_breakdown(
+    report: CiObservabilityReportV1,
+) -> CriticalPathDelayBreakdown | None:
+    """Split observed critical-path delay into runner queue vs handoff using hydrated path nodes."""
+    cp = report.critical_path
+    if cp is None or cp.status != "complete" or cp.elapsed_seconds is None or cp.execution_seconds is None:
+        return None
+    queued_offsets = {job.name: job.queued_offset_seconds for job in report.latest_attempt_jobs}
+    nodes_by_name = {node.name: node for node in hydrate_observed_nodes(cp, queued_offsets)}
+    active_nodes = [
+        node
+        for name in cp.observed_path
+        if (node := nodes_by_name.get(name)) is not None and node.conclusion != "skipped"
+    ]
+    queue_total: float | None = None
+    handoff_total: float | None = None
+    if active_nodes and all(
+        node.queue_seconds is not None and node.handoff_delay_seconds is not None for node in active_nodes
+    ):
+        queue_total = round(sum(node.queue_seconds or 0.0 for node in active_nodes), 1)
+        handoff_total = round(sum(node.handoff_delay_seconds or 0.0 for node in active_nodes), 1)
+    return CriticalPathDelayBreakdown(
+        observed_elapsed_seconds=round(cp.elapsed_seconds, 1),
+        execution_seconds=round(cp.execution_seconds, 1),
+        total_delay_seconds=round(max(0.0, cp.elapsed_seconds - cp.execution_seconds), 1),
+        queue_seconds=queue_total,
+        handoff_seconds=handoff_total,
+        observed_path=list(cp.observed_path),
+    )
 
 
 def analyze_report(
