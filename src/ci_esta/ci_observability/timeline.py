@@ -19,6 +19,9 @@ import json
 import math
 from datetime import datetime, timedelta
 
+from ci_esta.ci_observability import markdown
+from ci_esta.ci_observability._bars import format_nb_seconds, job_url, percent_bar, short_job_name
+from ci_esta.ci_observability.bottlenecks import critical_path_delay_breakdown
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
 from ci_esta.ci_observability.job_names import job_family
 from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1, TimingStatus
@@ -221,3 +224,186 @@ def render_timeline(report: CiObservabilityReportV1) -> list[str]:
         "Bars are observed API timestamps."
     )
     return [*lines, "```", "", f"<sub>{footnote}</sub>", ""]
+
+
+#: Maximum rows rendered in the Checks waterfall before omitting non-critical parallel jobs.
+WATERFALL_MAX_JOBS = 40
+
+
+def render_waterfall(
+    report: CiObservabilityReportV1,
+    *,
+    assets_base_url: str | None = None,
+    exclude_job_ids: set[int] | None = None,
+    max_jobs: int = WATERFALL_MAX_JOBS,
+) -> list[str]:
+    """Render an inline SVG job waterfall for the Checks fold.
+
+    Every row identifies failure, critical path, gate role, and runner wait in text without
+    relying on color alone, and keeps large matrices within GitHub's comment size cap.
+    """
+    excluded = exclude_job_ids or set()
+    jobs = [job for job in _timed(report) if job.job_id not in excluded]
+    if not jobs:
+        return []
+
+    chain_ids, from_graph = _chain(report, jobs)
+    gate_ids = {gate.observed_job_id for gate in report.required_gates if gate.observed_job_id is not None}
+    total_span = max([*(job.end_offset_seconds or 0.0 for job in jobs), report.attempt_elapsed_seconds or 0.0, 1.0])
+
+    omitted = 0
+    if len(jobs) > max_jobs:
+        priority = [
+            job
+            for job in jobs
+            if job.job_id in chain_ids
+            or job.job_id in gate_ids
+            or job.conclusion in {"failure", "timed_out", "cancelled"}
+        ]
+        priority_ids = {job.job_id for job in priority}
+        rest = sorted(
+            (job for job in jobs if job.job_id not in priority_ids),
+            key=lambda item: (item.wall_seconds or 0.0, item.name),
+            reverse=True,
+        )
+        keep_budget = max(0, max_jobs - len(priority))
+        selected = [*priority, *rest[:keep_budget]]
+        omitted = len(jobs) - len(selected)
+        jobs = selected
+
+    ordered = sorted(jobs, key=lambda item: (_ready_at(item), item.start_offset_seconds or 0.0, item.name))
+    lines = [
+        f"| Job | Timeline (0s → {format_seconds(total_span)}) | Run / wait |",
+        "| :--- | :--- | ---: |",
+    ]
+    for job in ordered:
+        q_start = _ready_at(job)
+        s_off = job.start_offset_seconds or 0.0
+        e_off = job.end_offset_seconds or s_off
+        q_dur = max(0.0, s_off - q_start)
+        r_dur = max(0.0, e_off - s_off)
+        pre = max(0.0, q_start)
+        post = max(0.0, total_span - e_off)
+
+        is_cp = job.job_id in chain_ids
+        is_gate = job.job_id in gate_ids
+        if job.conclusion in {"failure", "timed_out"}:
+            bar_kind, symbol, role = "fail", "✕", "failed"
+        elif job.conclusion == "cancelled":
+            bar_kind, symbol, role = "warn", "⊘", "cancelled"
+        elif job.timing_status == TimingStatus.ACCRUED or job.status == "in_progress":
+            bar_kind, symbol, role = "warn", "◔", "running"
+        elif is_gate and job.conclusion == "success":
+            bar_kind, symbol, role = "pass", "✓", "gate"
+        elif is_cp:
+            bar_kind, symbol, role = "crit", "◆", "critical path"
+        else:
+            bar_kind, symbol, role = "run", "·", ""
+
+        parts: list[tuple[str, float]] = []
+        if pre >= total_span * 0.015:
+            parts.append(("track", pre))
+        if q_dur >= total_span * 0.015:
+            parts.append(("queue", q_dur))
+        parts.append((bar_kind, max(r_dur, total_span * 0.02)))
+        if post >= total_span * 0.015:
+            parts.append(("track", post))
+
+        wall = job.wall_seconds if job.wall_seconds is not None else r_dur
+        alt_bits = [f"wait {format_seconds(q_dur)}" if q_dur >= 1 else "", f"run {format_seconds(wall)}"]
+        if role:
+            alt_bits.append(role)
+        bar = percent_bar(
+            parts,
+            assets_base_url=assets_base_url,
+            alt=", ".join(bit for bit in alt_bits if bit),
+        )
+
+        display_name = short_job_name(job.name)
+        if len(display_name) > 42:
+            display_name = display_name[:41].rstrip() + "…"
+        url = job_url(report.provenance.repository, report.provenance.run_id, job.job_id)
+        escaped = markdown.cell(display_name)
+        linked = f"[**{escaped}**]({url})" if (is_cp or is_gate or bar_kind == "fail") else f"[{escaped}]({url})"
+        role_note = f"<br><sub>{role}</sub>" if role else ""
+        job_cell = f"{symbol} {linked}{role_note}"
+        wait_note = f"<br><sub>{format_nb_seconds(q_dur)}&nbsp;wait</sub>" if q_dur >= 1 else ""
+        time_cell = f"**{format_nb_seconds(wall)}**{wait_note}"
+        lines.append(f"| {job_cell} | {bar} | {time_cell} |")
+
+    lines.append("")
+    if omitted:
+        lines.append(f"<sub>+{omitted} additional parallel jobs omitted to keep the comment bounded.</sub>")
+    breakdown = critical_path_delay_breakdown(report)
+    if breakdown is not None:
+        if breakdown.queue_seconds is not None and breakdown.handoff_seconds is not None:
+            delay_detail = (
+                f"{format_seconds(breakdown.queue_seconds)} in runner queue + "
+                f"{format_seconds(breakdown.handoff_seconds)} handoff"
+            )
+        else:
+            delay_detail = f"{format_seconds(breakdown.total_delay_seconds)} waiting/scheduling"
+        path_text = " → ".join(markdown.html_code(short_job_name(name)) for name in breakdown.observed_path)
+        lines.append(
+            f"<sub><strong>Critical path ({format_seconds(breakdown.observed_elapsed_seconds)}):</strong> "
+            f"{format_seconds(breakdown.execution_seconds)} execution, {delay_detail} · {path_text}.</sub>"
+        )
+    else:
+        source = "workflow `needs` graph" if from_graph else "job timestamps"
+        lines.append(
+            f"<sub>Symbols: ✕ failed · ◆ critical path ({source}) · ✓ gate · · parallel. "
+            "Amber bar prefix shows runner wait; waiting is measured exposure, not a promised saving.</sub>"
+        )
+    return lines
+
+
+def render_slow_steps(
+    report: CiObservabilityReportV1,
+    *,
+    exclude_job_ids: set[int] | None = None,
+) -> list[str]:
+    """Render slowest timed step per non-skipped job for the Checks fold."""
+    excluded = exclude_job_ids or set()
+    considered = [job for job in report.latest_attempt_jobs if job.job_id not in excluded]
+    if not considered:
+        return []
+    active = [job for job in considered if job.conclusion != "skipped"]
+    skipped = [job for job in considered if job.conclusion == "skipped"]
+    if not active and not skipped:
+        return []
+
+    lines: list[str] = []
+    if active:
+        lines += [
+            "| Job | Result | Job time | Slowest timed step | Step time |",
+            "| :--- | :--- | ---: | :--- | ---: |",
+        ]
+        for job in sorted(active, key=lambda item: (item.wall_seconds or 0.0, item.name), reverse=True):
+            slowest = max(
+                (step for step in job.steps if step.wall_seconds is not None),
+                key=lambda step: (step.wall_seconds or 0.0, step.number),
+                default=None,
+            )
+            url = job_url(report.provenance.repository, report.provenance.run_id, job.job_id)
+            name_cell = f"[{markdown.cell(short_job_name(job.name))}]({url})"
+            result_cell = markdown.cell(job.conclusion or job.status)
+            job_wall = (
+                format_nb_seconds(job.wall_seconds)
+                if job.wall_seconds is not None
+                else "unavailable"
+            )
+            step_cell = markdown.cell(markdown.code(slowest.name)) if slowest is not None else "unavailable"
+            step_wall = format_nb_seconds(slowest.wall_seconds) if slowest is not None and slowest.wall_seconds is not None else "unavailable"
+            lines.append(f"| {name_cell} | {result_cell} | {job_wall} | {step_cell} | {step_wall} |")
+    if skipped:
+        lines += [
+            "",
+            f"<sub>{len(skipped)} skipped {'job' if len(skipped) == 1 else 'jobs'} not run. "
+            "Step times explain job time and are not added to runner usage; unavailable timestamps are never zero.</sub>",
+        ]
+    else:
+        lines += [
+            "",
+            "<sub>Step times explain job time and are not added to runner usage; unavailable timestamps are never zero.</sub>",
+        ]
+    return lines
