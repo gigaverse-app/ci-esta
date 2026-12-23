@@ -1,30 +1,37 @@
-"""Frozen pull-request duration prediction and historical replay scoring.
+"""Pull-request duration range prediction and GraphQL history fetch (Ruling 2).
 
-Implements Ruling 2: the median of the last 20 finished first-attempt passing
-pull-request runs of the same workflow that finished strictly before the target
-run started, rounded to the nearest half minute (30 seconds). With fewer than 5
-comparable finished runs, declines with "No prediction yet".
+Predicts the 10th to 90th percentile of up to the last 20 finished, first-attempt,
+passing pull-request runs of the same workflow that had strictly finished before the
+target run started, rounded outward to half minutes (30s). Declines with
+"No prediction yet" when fewer than 5 comparable finished runs exist.
 """
 
 from __future__ import annotations
 
-import statistics
+import math
 from collections.abc import Sequence
-from datetime import datetime
-from decimal import ROUND_HALF_UP, Decimal
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ci_esta.ci_observability.github import GitHubActionsClient, GitHubGraphQLError
+from ci_esta.ci_observability.github_limits import GitHubRateLimitError
 from ci_esta.ci_observability.models import GitHubRunV1
+from ci_esta.ci_observability.run_history import JOBS_QUERY
 from ci_esta.ci_observability.sizing.engine import _quantile
-from ci_esta.timing import elapsed_seconds
+from ci_esta.timing import elapsed_seconds, parse_iso_utc
 
-#: Maximum number of recent comparable finished runs included in the median.
+#: Maximum number of recent comparable finished runs included in the prediction window.
 PREDICTION_WINDOW = 20
 #: Minimum number of comparable finished runs required to emit a prediction.
 PREDICTION_MIN_SAMPLE = 5
-#: Predictions round to the nearest half minute to avoid false precision.
+#: Endpoints round outward to multiples of 30 seconds to avoid false precision.
 PREDICTION_ROUND_SECONDS = 30
+#: Number of recent passing PR runs inspected per fetch (fits inside one GraphQL batch).
+HISTORY_FETCH_LIMIT = 40
 
 
 class CompletedRunTiming(BaseModel):
@@ -58,78 +65,75 @@ class CompletedRunTiming(BaseModel):
 
 
 class Prediction(BaseModel):
-    """Static predicted total duration for a running pull-request workflow.
+    """Static predicted total duration range for a running pull-request workflow.
 
-    Carries either a half-minute-rounded total (`seconds`, `sample`) or an explicit
-    abstention (`seconds=None`, `reason`). Never carries elapsed time or time left.
+    Carries either an outward-rounded 10th-90th percentile range (`low_seconds`,
+    `high_seconds`, `sample`) or an explicit abstention (`reason`). Never carries
+    elapsed time or time left.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    seconds: int | None = Field(default=None, ge=PREDICTION_ROUND_SECONDS)
+    low_seconds: int | None = Field(default=None, ge=PREDICTION_ROUND_SECONDS)
+    high_seconds: int | None = Field(default=None, ge=PREDICTION_ROUND_SECONDS)
     sample: int = Field(default=0, ge=0, le=PREDICTION_WINDOW)
     reason: str | None = None
-    p25_seconds: float | None = Field(default=None, ge=0)
-    p75_seconds: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_contract(self) -> Prediction:
-        if self.seconds is None and not self.reason:
+        has_low = self.low_seconds is not None
+        has_high = self.high_seconds is not None
+        if has_low != has_high:
+            raise ValueError("low_seconds and high_seconds must both be set or both be None")
+        if not has_low and not self.reason:
             raise ValueError("a declined prediction must explain why")
-        if self.seconds is not None and self.sample < PREDICTION_MIN_SAMPLE:
-            raise ValueError("a prediction requires at least PREDICTION_MIN_SAMPLE runs")
+        if has_low and has_high:
+            assert self.low_seconds is not None and self.high_seconds is not None
+            if self.high_seconds < self.low_seconds:
+                raise ValueError("high_seconds must be >= low_seconds")
+            if self.sample < PREDICTION_MIN_SAMPLE:
+                raise ValueError("a prediction requires at least PREDICTION_MIN_SAMPLE runs")
         return self
 
     @property
     def available(self) -> bool:
-        return self.seconds is not None
+        return self.low_seconds is not None and self.high_seconds is not None
 
     def is_exceeded(self, *, run_started_at: datetime, observed_at: datetime) -> bool:
-        """True when a scheduled edit occurs after the predicted total has elapsed."""
-        if self.seconds is None:
+        """True only when a scheduled edit occurs strictly past the upper end of the range."""
+        if self.high_seconds is None:
             return False
         if run_started_at.tzinfo is None or observed_at.tzinfo is None:
             raise ValueError("timestamps must be timezone-aware")
-        return (observed_at - run_started_at).total_seconds() > self.seconds
+        return (observed_at - run_started_at).total_seconds() > self.high_seconds
+
+    def range_text(self) -> str | None:
+        """Human-readable range (`1 to 4 minutes`, `30s to 3m 30s`, `about 2 minutes`)."""
+        if self.low_seconds is None or self.high_seconds is None:
+            return None
+        low, high = self.low_seconds, self.high_seconds
+        if low == high:
+            if low % 60 == 0:
+                mins = low // 60
+                return f"about {mins} {'minute' if mins == 1 else 'minutes'}"
+            return f"about {format_half_minute(low)}"
+        if low % 60 == 0 and high % 60 == 0:
+            return f"{low // 60} to {high // 60} minutes"
+        return f"{format_half_minute(low)} to {format_half_minute(high)}"
 
     def summary_text(self, *, exceeded: bool = False) -> str:
         """Concise static headline text (never elapsed time or a countdown)."""
-        if self.seconds is None:
+        if not self.available:
             return "No prediction yet"
         if exceeded:
-            return "Taking longer than predicted"
-        return f"about {format_half_minute(self.seconds)}"
+            return "Longer than usual"
+        return f"It usually takes {self.range_text()}."
 
     def basis_text(self) -> str:
-        """Brief provenance statement for the prediction or abstention."""
-        if self.seconds is None:
+        """Brief provenance stating the target share (never a measured accuracy claim)."""
+        if not self.available:
             return f"No prediction yet ({self.reason})."
-        return f"Median of {self.sample} earlier passing PR runs."
-
-
-class ReplayScore(BaseModel):
-    """Chronological out-of-sample replay metrics for the frozen prediction rule."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    total_targets: int = Field(ge=0)
-    evaluated: int = Field(ge=0)
-    declined: int = Field(ge=0)
-    decline_rate: float = Field(ge=0, le=1)
-    median_abs_error_seconds: float | None = Field(default=None, ge=0)
-    worst_tenth_abs_error_seconds: float | None = Field(default=None, ge=0)
-    iqr_coverage_rate: float | None = Field(default=None, ge=0, le=1)
-    within_half_minute_rate: float | None = Field(default=None, ge=0, le=1)
-
-
-def round_half_minute(seconds: float) -> int:
-    """Round a positive duration to the nearest 30 seconds (minimum 30s)."""
-    if seconds <= 0:
-        raise ValueError("duration must be positive")
-    halves = (Decimal(str(seconds)) / Decimal(PREDICTION_ROUND_SECONDS)).quantize(
-        Decimal("1"), rounding=ROUND_HALF_UP
-    )
-    return max(PREDICTION_ROUND_SECONDS, int(halves) * PREDICTION_ROUND_SECONDS)
+        return f"8 in 10 of the last {self.sample} passing PR runs."
 
 
 def format_half_minute(seconds: int) -> str:
@@ -184,7 +188,7 @@ def predict_duration(
     workflow_name: str | None = None,
     exclude_run_id: int | None = None,
 ) -> Prediction:
-    """Predict total run duration using strictly Ruling 2 (zero future leakage).
+    """Predict total run duration range using strictly Ruling 2 (zero future leakage).
 
     Only completed, first-attempt, passing PR runs of the same workflow whose
     `finished_at` is strictly earlier than `target_started_at` are eligible.
@@ -219,90 +223,132 @@ def predict_duration(
     sample = len(window)
     if sample < PREDICTION_MIN_SAMPLE:
         return Prediction(
-            seconds=None,
             sample=sample,
             reason=f"only {sample} comparable finished runs (need {PREDICTION_MIN_SAMPLE})",
         )
 
-    durations = sorted(item.duration_seconds for item in window if item.duration_seconds is not None)
-    raw_median = statistics.median(durations)
-    p25 = _quantile(durations, 0.25)
-    p75 = _quantile(durations, 0.75)
-    return Prediction(
-        seconds=round_half_minute(raw_median),
-        sample=sample,
-        reason=None,
-        p25_seconds=round(p25, 1) if p25 is not None else None,
-        p75_seconds=round(p75, 1) if p75 is not None else None,
-    )
+    durations = [item.duration_seconds for item in window if item.duration_seconds is not None]
+    p10 = _quantile(durations, 0.10)
+    p90 = _quantile(durations, 0.90)
+    assert p10 is not None and p90 is not None
+    low = max(PREDICTION_ROUND_SECONDS, math.floor(p10 / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS)
+    high = max(low, math.ceil(p90 / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS)
+    return Prediction(low_seconds=low, high_seconds=high, sample=sample)
 
 
-def replay_predictions(
-    runs: Sequence[CompletedRunTiming],
+def _gate_completed_at(node: dict[str, Any] | None, required_gate_names: frozenset[str]) -> datetime | None:
+    checks = (((node or {}).get("checkSuite") or {}).get("checkRuns") or {}).get("nodes") or []
+    completed: list[datetime] = []
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        if check.get("name") not in required_gate_names or check.get("conclusion") != "SUCCESS":
+            continue
+        parsed = parse_iso_utc(check.get("completedAt"))
+        if parsed is not None:
+            completed.append(parsed)
+    return max(completed) if completed else None
+
+
+def _collect_prediction_history(
+    client: GitHubActionsClient,
     *,
-    target_conclusions: Sequence[str] = ("success",),
-    first_attempt_only: bool = True,
-) -> ReplayScore:
-    """Replay the frozen rule chronologically across saved history with zero leakage.
-
-    Every target run is scored using only runs from `runs` that had strictly finished
-    before that target run started (`candidate.finished_at < target.started_at`).
-    """
-    targets = [
+    workflow: int | str,
+    target_started_at: datetime,
+    required_gate_names: frozenset[str],
+    exclude_run_id: int | None,
+    lookback_days: int,
+) -> list[CompletedRunTiming]:
+    since = target_started_at - timedelta(days=lookback_days)
+    runs = client.runs_created_between(
+        since,
+        target_started_at,
+        workflow=str(workflow),
+        limit=HISTORY_FETCH_LIMIT,
+        event="pull_request",
+        status="success",
+    )
+    candidates = [
         run
         for run in runs
-        if run.status == "completed"
+        if run.run_attempt == 1
+        and run.status == "completed"
+        and run.conclusion == "success"
         and run.event == "pull_request"
-        and (not first_attempt_only or run.run_attempt == 1)
-        and run.conclusion in target_conclusions
-        and run.duration_seconds is not None
-    ]
-    targets.sort(key=lambda item: (item.started_at, item.run_id))
+        and run.id != exclude_run_id
+        and run.created_at < target_started_at
+        and run.node_id
+    ][:HISTORY_FETCH_LIMIT]
+    if len(candidates) < PREDICTION_MIN_SAMPLE:
+        return [from_github_run(run) for run in candidates]
+    if not required_gate_names:
+        return [from_github_run(run) for run in candidates]
 
-    abs_errors: list[float] = []
-    in_iqr = 0
-    within_30 = 0
-    declined = 0
+    # Single GraphQL batch reusing `ci-esta runs`'s JOBS_QUERY (1 point for <=40 runs).
+    data = client.graphql(JOBS_QUERY, {"ids": [run.node_id for run in candidates], "after": None})
+    nodes = data.get("nodes") or []
+    timings: list[CompletedRunTiming] = []
+    for run, node in zip(candidates, nodes, strict=False):
+        gate_done = _gate_completed_at(node, required_gate_names)
+        if gate_done is not None:
+            timings.append(from_github_run(run, gate_completed_at=gate_done))
+    return timings
 
-    for target in targets:
-        pred = predict_duration(
-            runs,
-            target_started_at=target.started_at,
-            workflow_id=target.workflow_id,
-            workflow_name=target.workflow_name,
-            exclude_run_id=target.run_id,
+
+def fetch_prediction(
+    client: GitHubActionsClient,
+    *,
+    workflow: int | str,
+    target_started_at: datetime,
+    required_gate_names: Sequence[str] = (),
+    workflow_id: int | None = None,
+    workflow_name: str | None = None,
+    exclude_run_id: int | None = None,
+    lookback_days: int = 30,
+    timeout_seconds: float = 10.0,
+) -> Prediction:
+    """Fetch recent passing PR runs with one GraphQL query and compute a range prediction.
+
+    Enforces a hard wall-clock time limit and fails open on any network, API, GraphQL,
+    or timeout error so a missing history never fails the report.
+    """
+    if target_started_at.tzinfo is None:
+        raise ValueError("target_started_at must be timezone-aware")
+    if timeout_seconds <= 0:
+        return Prediction(reason="history fetch timed out")
+
+    gate_set = frozenset(name for name in required_gate_names if name)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(
+            _collect_prediction_history,
+            client,
+            workflow=workflow,
+            target_started_at=target_started_at,
+            required_gate_names=gate_set,
+            exclude_run_id=exclude_run_id,
+            lookback_days=lookback_days,
         )
-        if pred.seconds is None:
-            declined += 1
-            continue
-        actual = target.duration_seconds
-        assert actual is not None
-        err = abs(actual - pred.seconds)
-        abs_errors.append(err)
-        if pred.p25_seconds is not None and pred.p75_seconds is not None and pred.p25_seconds <= actual <= pred.p75_seconds:
-            in_iqr += 1
-        if err <= PREDICTION_ROUND_SECONDS:
-            within_30 += 1
+        history = future.result(timeout=timeout_seconds)
+    except TimeoutError:
+        return Prediction(reason="history fetch timed out")
+    except (
+        httpx.HTTPError,
+        GitHubGraphQLError,
+        GitHubRateLimitError,
+        ValidationError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return Prediction(reason="history unavailable")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    total = len(targets)
-    evaluated = len(abs_errors)
-    if evaluated == 0:
-        return ReplayScore(
-            total_targets=total,
-            evaluated=0,
-            declined=declined,
-            decline_rate=round(declined / total, 4) if total else 0.0,
-        )
-
-    sorted_errs = sorted(abs_errors)
-    p90 = _quantile(sorted_errs, 0.90)
-    return ReplayScore(
-        total_targets=total,
-        evaluated=evaluated,
-        declined=declined,
-        decline_rate=round(declined / total, 4),
-        median_abs_error_seconds=round(statistics.median(sorted_errs), 1),
-        worst_tenth_abs_error_seconds=round(p90, 1) if p90 is not None else None,
-        iqr_coverage_rate=round(in_iqr / evaluated, 4),
-        within_half_minute_rate=round(within_30 / evaluated, 4),
+    return predict_duration(
+        history,
+        target_started_at=target_started_at,
+        workflow_id=workflow_id,
+        workflow_name=workflow_name,
+        exclude_run_id=exclude_run_id,
     )

@@ -285,15 +285,51 @@ def test_cpu_diagnostics_drops_empty_peak_explains_missing_once_and_omits_custom
         labels=["jog"],
         cpu=RunnerCpuAllocation(pool="jog", cores=2, occupied_seconds=11.0),
     )
-    rendered = "\n".join(render_cpu_diagnostics(_report(jobs=[measured_big, measured_small, unmeasured])))
+    failed_job = _job(
+        4,
+        "Lint OpenAPI compatibility",
+        wall_s=40.0,
+        labels=["jog"],
+        conclusion="failure",
+        cpu=RunnerCpuAllocation(
+            pool="jog",
+            cores=2,
+            occupied_seconds=40.0,
+            covered_seconds=38.0,
+            used_core_seconds=16.0,
+            source=CpuSource.JOB_COUNTER,
+            coverage_scope=CpuScope.JOB,
+        ),
+    )
+    sparse_job = _job(
+        5,
+        "Plan test paths",
+        wall_s=50.0,
+        labels=["jog"],
+        cpu=RunnerCpuAllocation(
+            pool="jog",
+            cores=2,
+            occupied_seconds=50.0,
+            covered_seconds=24.0,
+            used_core_seconds=10.0,
+            source=CpuSource.JOB_COUNTER,
+            coverage_scope=CpuScope.JOB,
+        ),
+    )
+    rendered = "\n".join(
+        render_cpu_diagnostics(_report(jobs=[measured_big, measured_small, unmeasured, failed_job, sparse_job]))
+    )
     assert "| Peak |" not in rendered
-    assert "Average only (no peak)" in rendered
+    assert "| Finding |" not in rendered
+    assert "Average only (no peak)" not in rendered
     assert "Well-utilized" not in rendered
     assert "Low avg CPU" not in rendered
     assert "CPU usage unknown" not in rendered
+    assert "**Lint OpenAPI compatibility** · failed" in rendered
+    assert "sampled 48% of the time" in rendered
     assert "Peak CPU omitted:" in rendered
     assert "1 job had no CPU probe: <code>Resolve backend check gate</code> (11s)." in rendered
-    assert "of 4m 15s occupied across 3 jobs" in rendered
+    assert "of 5m 45s occupied across 5 jobs" in rendered
 
 
 def test_cpu_diagnostics_with_zero_samples_renders_single_honest_note() -> None:

@@ -890,9 +890,9 @@ def render_cpu_diagnostics(
     has_peak = any(p.peak_cores is not None for p in measured)
     lines: list[str] = ["**Runner CPU utilization**", ""]
     if has_peak:
-        lines += ["| Job (pool) | Avg CPU utilization | Peak | Finding |", "| :--- | :--- | ---: | :--- |"]
+        lines += ["| Job (pool) | Avg CPU utilization | Peak |", "| :--- | :--- | ---: |"]
     else:
-        lines += ["| Job (pool) | Avg CPU utilization | Finding |", "| :--- | :--- | :--- |"]
+        lines += ["| Job (pool) | Avg CPU utilization |", "| :--- | :--- |"]
 
     used_equal_time = False
     ordered = sorted(
@@ -913,42 +913,57 @@ def render_cpu_diagnostics(
             for sibling in job_group
         )
 
-        # Purely factual findings only — never custom sizing grades when peaks are absent.
+        # Put row-specific exceptions beside the job name; never repeat missing-peak boilerplate.
+        inline_tags: list[str] = []
+        sub_parts: list[str] = []
+        if phase.pool:
+            sub_parts.append(markdown.html_code(phase.pool))
         if is_failed:
-            bar_kind, finding = "fail", "Job failed (sizing withheld)"
+            bar_kind = "fail"
+            inline_tags.append("failed")
         elif kills > 0:
-            bar_kind, finding = "fail", f"{kills} OOM {'kill' if kills == 1 else 'kills'} (sizing withheld)"
+            bar_kind = "fail"
+            inline_tags.append(f"{kills} OOM {'kill' if kills == 1 else 'kills'}")
         elif is_eligible and opp is not None:
             if opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
                 used_equal_time = True
-            finding = _phase_finding(
-                phase,
-                opp,
-                eligible=True,
-                is_failed=False,
-                memory_kills=0,
-                has_other_low_phase=has_other_low_phase,
-            )
             bar_kind = "warn"
+            sub_parts.append(
+                markdown.plain_cell(
+                    _phase_finding(
+                        phase,
+                        opp,
+                        eligible=True,
+                        is_failed=False,
+                        memory_kills=0,
+                        has_other_low_phase=has_other_low_phase,
+                    )
+                )
+            )
         elif ratio is not None and ratio < MIN_COMPLETE_COVERAGE_RATIO:
-            bar_kind, finding = "warn", f"Sparse samples ({ratio:.0%} coverage)"
-        elif phase.peak_cores is None:
-            bar_kind, finding = "run", "Average only (no peak)"
+            bar_kind = "warn"
+        elif phase.peak_cores is not None and phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO:
+            bar_kind = "warn"
+            inline_tags.append("near CPU limit")
         else:
-            finding = _factual_finding(phase, suppressed_opportunity=opp is not None and not is_eligible)
-            bar_kind = "warn" if phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO else "run"
+            bar_kind = "run"
 
-        util = (phase.avg_cores / phase.reserved_cores) if phase.avg_cores is not None else 0.0
-        cov_text = f" · {ratio:.0%} sampled" if ratio is not None else ""
-        pool_tag = f"{markdown.html_code(phase.pool)}{cov_text}" if phase.pool else cov_text.lstrip(" ·")
+        if ratio is not None:
+            if ratio < MIN_COMPLETE_COVERAGE_RATIO:
+                sub_parts.append(f"sampled {ratio:.0%} of the time")
+            else:
+                sub_parts.append(f"{ratio:.0%} sampled")
+
         label_name = short_job_name(phase.job_name)
         if phase.phase:
             label_name = f"{label_name} · {phase.phase}"
-        job_cell = f"**{markdown.plain_cell(label_name)}**" + (f"<br><sub>{pool_tag}</sub>" if pool_tag else "")
+        tag_suffix = " · " + " · ".join(inline_tags) if inline_tags else ""
+        sub_line = f"<br><sub>{' · '.join(sub_parts)}</sub>" if sub_parts else ""
+        job_cell = f"**{markdown.plain_cell(label_name)}**{tag_suffix}{sub_line}"
 
         reserved_text = _format_cores(phase.reserved_cores)
         if phase.avg_cores is not None:
-            alt = f"{phase.avg_cores:.1f} of {reserved_text} CPUs ({util:.0%})"
+            alt = f"{phase.avg_cores:.1f} of {reserved_text} CPUs ({util:.0%})" if (util := phase.avg_cores / phase.reserved_cores) >= 0 else ""
             bar = percent_bar(
                 [(bar_kind, min(util, 1.0)), ("track", max(0.0, 1.0 - min(util, 1.0)))],
                 assets_base_url=assets_base_url,
@@ -960,9 +975,9 @@ def render_cpu_diagnostics(
 
         if has_peak:
             pk = f"{phase.peak_cores:.1f}" if phase.peak_cores is not None else "—"
-            lines.append(f"| {job_cell} | {util_cell} | {pk} | {markdown.plain_cell(finding)} |")
+            lines.append(f"| {job_cell} | {util_cell} | {pk} |")
         else:
-            lines.append(f"| {job_cell} | {util_cell} | {markdown.plain_cell(finding)} |")
+            lines.append(f"| {job_cell} | {util_cell} |")
 
     # Explain every missing reading ONCE with explicit coverage denominator.
     notes: list[str] = []
