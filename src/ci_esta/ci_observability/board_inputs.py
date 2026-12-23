@@ -41,10 +41,11 @@ class LaneRecord(BaseModel):
 
 
 class Prediction(BaseModel):
-    """How long this run was predicted to take in total, or why there is no prediction."""
+    """How long eight in ten recent passing runs took, or why that is unknown."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
-    seconds: float | None = Field(default=None, gt=0)
+    low_seconds: float | None = Field(default=None, ge=0)
+    high_seconds: float | None = Field(default=None, gt=0)
     sample: int = Field(default=0, ge=0)
     reason: str | None = None
 

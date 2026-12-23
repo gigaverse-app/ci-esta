@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ci_esta.ci_observability.board import rounded_minutes
+from ci_esta.ci_observability.board import minutes
 from ci_esta.ci_observability.board_inputs import LANES_EXTENSION, PREDICTION_EXTENSION
 from ci_esta.ci_observability.critical_path import analyze
 from ci_esta.ci_observability.models import (
@@ -73,7 +73,7 @@ TESTS = job("Tests", 60, 70, 170)
 GATE_JOB = job(GATE, 170, 180, 194)
 NEEDS = {"Plan": [], "Tests": ["Plan"], GATE: ["Tests"]}
 PASSED = [PLAN, TESTS, GATE_JOB]
-PREDICTED = {"seconds": 180, "sample": 14}
+PREDICTED = {"low_seconds": 60, "high_seconds": 180, "sample": 14}
 
 
 def shards(*seconds, failed=()):
@@ -97,10 +97,18 @@ def test_the_reporter_itself_does_not_keep_a_finished_run_open() -> None:
     assert headline(page([*PASSED, job("Publish report", 194, 200)])) == "Passed in 3m 14s"
 
 
-def test_the_start_page_holds_the_predicted_total_and_nothing_that_goes_stale() -> None:
+@pytest.mark.parametrize(("ending", "says"), [("success", "Passed in 3m 14s"), ("failure", "First job failed at 3m 14s")])
+def test_a_report_posted_from_inside_the_run_is_a_finished_page(ending, says) -> None:
+    """The job that posts the comment is always unfinished, and older workflows do not name it."""
+    sticky = page([PLAN, TESTS, job(GATE, 170, 180, 194, conclusion=ending), job("Report", 194, 200)], now=230)
+    assert headline(sticky) == says
+    assert "<summary>Checks: 3 jobs ran" in sticky
+
+
+def test_the_start_page_holds_the_usual_time_and_nothing_that_goes_stale() -> None:
     sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=47)
-    assert headline(sticky) == "CI is running, predicted to take about 3 minutes in total"
-    assert "the median of the last 14 passing pull request runs" in sticky
+    assert headline(sticky) == "CI is running. It usually takes 1 to 3 minutes."
+    assert "8 in 10 of the last 14 passing PR runs." in sticky
     assert "still being decided" in sticky
     assert "<details>" not in sticky and "<table>" not in sticky
     assert not re.search(r"\b(47|27)s\b", sticky), "neither the time passed nor a job's time so far"
@@ -113,22 +121,32 @@ def test_a_running_page_does_not_change_as_time_passes() -> None:
     assert len(set(pages)) == 1
 
 
-def test_a_run_past_its_prediction_says_so_without_a_duration() -> None:
+def test_a_run_past_its_usual_time_says_so_without_a_duration() -> None:
     sticky = page([job("Plan", 0, 20)], prediction=PREDICTED, now=181)
-    assert headline(sticky) == "CI is taking longer than predicted"
+    assert headline(sticky) == "CI is taking longer than usual"
     assert "3 minutes" not in sticky
+    assert "Longer than 9 in 10 of the last 14 passing PR runs." in sticky
 
 
 def test_no_prediction_gives_its_reason() -> None:
-    sticky = page([job("Plan", 0, 20)], prediction={"seconds": None, "sample": 3, "reason": "only 3 finished runs"})
+    sticky = page([job("Plan", 0, 20)], prediction={"sample": 3, "reason": "only 3 finished runs"})
     assert headline(sticky) == "CI is running"
     assert "No prediction yet: only 3 finished runs." in sticky
 
 
-@pytest.mark.parametrize(("seconds", "says"), [
-    (30, "half a minute"), (60, "1 minute"), (90, "1½ minutes"), (180, "3 minutes"), (210, "3½ minutes")])
-def test_a_prediction_reads_in_half_minutes(seconds, says) -> None:
-    assert rounded_minutes(seconds) == says
+@pytest.mark.parametrize(("low", "high", "says"), [
+    (60, 240, "1 to 4 minutes"), (150, 210, "2½ to 3½ minutes"), (30, 60, "half a minute to 1 minute"),
+    (0, 30, "up to half a minute"), (0, 90, "up to 1½ minutes"), (180, 180, "about 3 minutes"), (60, 60, "about 1 minute")])
+def test_the_usual_time_reads_in_half_minutes(low, high, says) -> None:
+    assert minutes(low, high) == says
+
+
+@pytest.mark.parametrize(("low", "high", "says"), [
+    (60, 180, "Slower than usual."), (60, 210, "The usual time."), (210, 240, "Faster than usual.")])
+def test_a_pass_is_compared_with_the_usual_range(low, high, says) -> None:
+    sticky = page(PASSED, needs=NEEDS, prediction={"low_seconds": low, "high_seconds": high, "sample": 20})
+    assert f"<b>{says}</b> 8 in 10 of the last 20 passing PR runs took {minutes(low, high)}." in sticky
+    assert "/usual.svg" in sticky
 
 
 def test_the_plan_says_of_each_lane_what_was_decided_and_why() -> None:
@@ -149,11 +167,10 @@ def test_the_plan_says_of_each_lane_what_was_decided_and_why() -> None:
 # ---- when CI passed
 
 
-def test_a_pass_shows_its_time_its_prediction_and_the_jobs_that_set_it() -> None:
+def test_a_pass_shows_its_time_the_usual_time_and_the_jobs_that_set_it() -> None:
     sticky = page([*PASSED, job("Lint", 60, 65, 80)], needs={**NEEDS, "Lint": []}, prediction=PREDICTED)
     assert headline(sticky) == "Passed in 3m 14s"
     text = visible(sticky)
-    assert "<b>Predicted: about 3 minutes</b>" in text
     assert "<b>What set the finish time.</b> Each job waited for the one above. 1 other job ran alongside." in text
     assert "<b>Tests</b> · <b>1m 40s</b>, waited 10s" in text
     assert "Lint" not in text
@@ -236,7 +253,7 @@ def test_a_failure_leads_with_the_first_failed_job_its_step_and_when_the_require
     assert re.search(r'/actions/runs/431/job/\d+">Tests</a>, at step <code>Run the shards</code>\.', lead)
     assert "Required check failed 18s later." in lead
     # A failure is not compared with runs that passed.
-    assert "Predicted" not in visible(sticky)
+    assert "usual" not in sticky.split("<!--")[0]
 
 
 def test_a_failed_shard_is_named_and_compared_with_the_ones_that_passed() -> None:
@@ -354,8 +371,3 @@ def test_a_pass_with_a_failed_optional_job_names_it_at_the_top() -> None:
     sticky = visible(page([*PASSED, job("Docs", 60, 70, 80, conclusion="failure")]))
     top = sticky.split("<table>")[0]
     assert "Passed in 3m 14s" in top and ">Docs</a> failed, but it is not a required check" in top
-
-
-def test_a_late_run_says_what_it_is_longer_than() -> None:
-    assert "longer than the median of the last 14 passing pull request runs" in page(
-        [job("Plan", 0, 20)], prediction=PREDICTED, now=181)

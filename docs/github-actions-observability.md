@@ -113,7 +113,7 @@ workflow · run, attempt, commit
 
 | Moment | Headline | Body |
 | --- | --- | --- |
-| CI started | "CI is running, predicted to take about 3 minutes in total" | the basis of the prediction |
+| CI started | "CI is running. It usually takes 1 to 4 minutes." | which earlier runs that comes from |
 | Plan known | the same | the selected test files and what each lane will do |
 | Passed | "Passed in 4m 42s" | the board and the folds |
 | Failed | "First job failed at 3m 22s" | the failing job and step, then the board |
