@@ -299,6 +299,13 @@ def test_a_lane_that_helped_set_the_finish_time_is_named_not_skipped_over() -> N
     assert "<b>What set the finish time.</b> The lane Contract, below, was part of it." in text
 
 
+def test_a_skipped_job_at_the_head_of_the_chain_does_not_break_it() -> None:
+    skipped = job("Admit", 0, conclusion="skipped")
+    text = visible(page([skipped, job("Plan", 1, 20, 60), TESTS, GATE_JOB],
+                        needs={"Admit": [], "Plan": ["Admit"], "Tests": ["Plan"], GATE: ["Tests"]}))
+    assert "Each job waited for the one above." in text
+
+
 def test_a_failure_that_withdrew_a_pass_is_not_said_to_have_had_the_same_inputs() -> None:
     """The resolver lets any later failure of the job withdraw its earlier pass, whatever the inputs were."""
     text = visible(page(PASSED, lanes=[lane("tests", "Tests", "contradicted_pr_evidence")]))

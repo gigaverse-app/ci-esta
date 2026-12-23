@@ -437,7 +437,7 @@ class Board:
         if below:
             names = " and ".join(literal(short(job.name)) for job in below)
             chain = f" The lane{'s' if len(below) > 1 else ''} {names}, below, {'were' if len(below) > 1 else 'was'} part of it."
-        elif self.path and {job.name for job in shown} == set(self.path):
+        elif self.path and {job.job_id for job in shown} == {job.job_id for job in self.ran if job.name in self.path}:
             chain = " Each job waited for the one above."
         more = f" {count(len(rest), 'other job')} ran alongside{f', {broken} of them failed' if broken else ''}." if rest else ""
         return [table_row(f"<b>{title}</b>{chain}{more}"), *(
