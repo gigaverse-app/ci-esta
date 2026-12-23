@@ -51,7 +51,7 @@ output; the same command then continues from the cache.
 
 ## Read the timeline before changing parallelism
 
-The report's job Gantt shows when jobs actually ran. The step table identifies
+The job chart in the report's Checks fold shows when jobs actually ran. The step table identifies
 whether the time went to checkout, dependencies, services or tests. Runner time
 is summed work; elapsed time includes waiting and overlap.
 

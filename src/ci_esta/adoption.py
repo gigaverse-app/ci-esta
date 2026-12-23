@@ -68,6 +68,7 @@ class _Job(_Step):
     name: str = ""
     runs_on: Scalar | list[Scalar] | dict[str, Scalar] = Field(default=None, alias="runs-on")
     needs: list[str] | str = Field(default_factory=list)
+    concurrency: Scalar | dict[str, Scalar] = None
     condition: Scalar = Field(default=None, alias="if")
     strategy: _Strategy | None = None
     steps: list[_Step] = Field(default_factory=list)
@@ -301,6 +302,15 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
             runner_providers=providers,
         ))
+    reporters = {job_id: job.concurrency for job_id, job in parsed.jobs.items()
+                 if any(step.uses.split("@", 1)[0].endswith("actions/ci-observability") for step in job.steps)}
+    groups = {str(group.get("group") if isinstance(group, dict) else group) for group in reporters.values()}
+    if any(step.inputs.get("sticky-phase") for job in parsed.jobs.values() for step in job.steps) and (len(groups) > 1 or groups == {"None"}):
+        provider_findings.append(Suggestion(
+            id="sticky-concurrency", evidence=[source], guide=REUSE_GUIDE,
+            advice=f"{source}: {', '.join(reporters)} edit one pull request comment in stages without sharing one `concurrency` "
+                   "group, so an older page can replace a newer one. Give every job that writes the comment, the completed-run "
+                   "observer included, the same group with `cancel-in-progress: false`."))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=_triggers(raw), jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])

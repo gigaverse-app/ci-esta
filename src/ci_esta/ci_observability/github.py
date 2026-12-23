@@ -568,6 +568,11 @@ class GitHubActionsClient:
                 json={"body": body},
             )
             response.raise_for_status()
+            # Two uncoordinated writers can cross. Look once: an older page never stays on top of this one.
+            left = self._client.get(f"/repos/{self._repository}/issues/comments/{keeper.id}")
+            shown = self._comment_snapshot(GitHubCommentV1.model_validate_json(left.content)) if left.is_success else None
+            if shown is not None and snapshot.supersedes(shown):
+                self._client.patch(f"/repos/{self._repository}/issues/comments/{keeper.id}", json={"body": body}).raise_for_status()
 
         for duplicate in comments:
             if (duplicate.id != keeper.id and duplicate.user is not None

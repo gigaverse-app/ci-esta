@@ -1,4 +1,4 @@
-"""The sticky's gantt: one row per job, its wait, its run, and the chain the merge waited on."""
+"""The chain the merge waited on, inferred from timestamps when there is no `needs` graph."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from ci_esta.ci_observability.critical_path import CriticalPathResult
 from ci_esta.ci_observability.models import CiObservabilityReportV1, GitHubJobV1, GitHubRunV1
 from ci_esta.ci_observability.report import _observe_job, build_report
-from ci_esta.ci_observability.timeline import critical_chain, render_timeline
+from ci_esta.ci_observability.timeline import critical_chain, render_waterfall
 
 CREATED = datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc)
 OBSERVED = CREATED + timedelta(minutes=10)
@@ -83,57 +83,17 @@ def _report() -> CiObservabilityReportV1:
     return report
 
 
-def _gantt() -> str:
-    return "\n".join(render_timeline(_report()))
-
-
-def test_each_job_is_one_row_labeled_with_its_run_and_its_wait() -> None:
-    gantt = _gantt()
-
-    # The bar is the run, labeled with its wait for a runner; a wait under five seconds is noise.
-    assert "    section tests · 3.11, ubuntu-latest\n    23s · ⏳ 48s :done, j" in gantt
-    assert "    section tests · 3.11, windows-latest\n    2m 39s :done, j" in gantt
-    assert "    section quality\n    16s · ⏳ 20s :done, j" in gantt
-    assert ":active" not in gantt
-    # A reusable workflow's caller prefix is dropped, and a long name keeps its distinguishing end.
-    assert "    section Contract suite ·…application · 1\n" in gantt
-    assert "Contracts /" not in gantt
-    # Rows run in the order jobs became runnable.
-    assert gantt.index("section quality") < gantt.index("section tests · 3.11, ubuntu-latest")
-
-
-def test_bars_are_dates_github_parses_and_end_clear_of_its_controls() -> None:
-    gantt = "\n".join(render_timeline(_report().model_copy(update={"merge_ready_from_creation_seconds": 221.0})))
-
-    # GitHub's Mermaid drew every `dateFormat X` bar from the axis origin; dates parse everywhere.
-    assert "    dateFormat YYYY-MM-DD HH:mm:ss\n    axisFormat %M:%S\n" in gantt
-    assert "2m 49s · ⏳ 13s :crit, j4, 2000-01-01 00:00:52, 2000-01-01 00:03:41\n" in gantt
-    # GitHub ignores rightPadding: the CI gates passed bar extends the axis past the last job instead,
-    # so GitHub's zoom and pan buttons cover it rather than the jobs.
-    assert "    section ✅ CI gates passed 3m 41s\n    ✅ :active, m, 2000-01-01 00:03:41, 2000-01-01 00:04:48\n" in gantt
-
-
-def test_the_theme_reads_on_both_github_themes_and_never_draws_a_today_line() -> None:
-    gantt = _gantt()
-
-    assert '"theme": "base"' in gantt
-    assert '"critBkgColor": "#EA580C"' in gantt
-    assert "    todayMarker off\n" in gantt
+def _marked(critical_path: CriticalPathResult) -> list[str]:
+    """The jobs the waterfall calls critical, in words."""
+    rows = render_waterfall(_report().model_copy(update={"critical_path": critical_path}))
+    return [job.name for job in JOBS if any(f"/job/{job.id})" in row and "critical path</sub>" in row for row in rows)]
 
 
 def test_the_needs_graph_path_overrides_the_timestamp_inference() -> None:
     graph = CriticalPathResult(status="complete", observed_path=["quality", "tests (3.11, windows-latest)"])
-    gantt = "\n".join(render_timeline(_report().model_copy(update={"critical_path": graph})))
-
-    assert "    section quality\n    16s · ⏳ 20s :crit, " in gantt
-    assert "    section tests · 3.11, windows-latest\n    2m 39s :crit, " in gantt
-    assert "    section select-tests\n    14s · ⏳ 24s :done, " in gantt
-    assert "the critical path through the workflow's `needs` graph" in gantt
+    assert _marked(graph) == ["quality", "tests (3.11, windows-latest)"]
 
 
 def test_an_unavailable_graph_falls_back_to_the_inferred_chain() -> None:
     graph = CriticalPathResult(status="unavailable", reason="no gates")
-    gantt = "\n".join(render_timeline(_report().model_copy(update={"critical_path": graph})))
-
-    assert "    section select-tests\n    14s · ⏳ 24s :crit, " in gantt
-    assert "inferred from when each job was created" in gantt
+    assert _marked(graph) == ["select-tests", "tests (3.14, windows-latest)"]

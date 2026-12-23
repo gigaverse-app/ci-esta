@@ -818,7 +818,7 @@ def render_jog_section(measured: list[tuple[ObservedJobV1, JogJobTelemetryV1]], 
                 else "unknown"
             )
             details.append(
-                f"| {markdown.cell(job.name)} ({job.run_attempt}) | {markdown.code(t.size)} | "
+                f"| {markdown.literal(job.name)} ({job.run_attempt}) | {markdown.code(t.size)} | "
                 f"{format_seconds(t.billed_seconds)} (${t.billed_cost_usd:.6f}) | {peak_cpu} | "
                 f"{_format_memory(t)} | {format_bytes(t.disk_peak_bytes)} | {io_wait} | {net} |"
             )
@@ -846,7 +846,7 @@ def render_jog_section(measured: list[tuple[ObservedJobV1, JogJobTelemetryV1]], 
                 label = step.step_name or f"step #{step.step_number}"
                 io_wait = format_seconds(step.io_stall_seconds) if step.io_stall_seconds is not None else "—"
                 details.append(
-                    f"| {markdown.cell(job.name)} | {markdown.cell(label)} | {format_seconds(step.measured_seconds)} | "
+                    f"| {markdown.literal(job.name)} | {markdown.literal(label)} | {format_seconds(step.measured_seconds)} | "
                     f"{step.avg_cores:.2f} | {format_bytes(step.memory_peak_bytes)} | {io_wait} |"
                 )
             details.append("")
@@ -861,8 +861,8 @@ def render_jog_section(measured: list[tuple[ObservedJobV1, JogJobTelemetryV1]], 
         for item in actionable[:15]:
             suggested = markdown.code(item.recommended_size) if item.recommended_size else "—"
             details.append(
-                f"| {markdown.cell(item.job_name)} | {markdown.code(item.kind)} | "
-                f"{markdown.code(item.size)} | {suggested} | {markdown.cell(item.title)} |"
+                f"| {markdown.literal(item.job_name)} | {markdown.code(item.kind)} | "
+                f"{markdown.code(item.size)} | {suggested} | {markdown.literal(item.title)} |"
             )
         details += [
             "",

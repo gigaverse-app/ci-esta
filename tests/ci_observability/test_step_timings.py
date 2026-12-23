@@ -107,12 +107,12 @@ def test_slowest_step_view_escapes_names_and_leaves_absent_timings_unknown() -> 
         ]
     )
     markdown = render_markdown(report)
-    assert "Slowest step in each job" in markdown
+    assert "<summary>Slowest steps</summary>" in markdown
     assert "`Install \\| <script> packages`" in markdown
-    assert "100s" in markdown
+    assert "**1m&nbsp;40s**" in markdown
     assert "https://github.com/example/project/actions/runs/20/job/10" in markdown
     unknown = render_markdown(report_with_steps([]))
-    assert "| unavailable | unavailable |" in unknown
+    assert "Step timing unavailable for 1 active job." in unknown
 
 
 def test_old_report_without_steps_still_loads() -> None:
@@ -130,5 +130,5 @@ def test_skipped_job_timings_are_not_applicable() -> None:
     })
     report = report.model_copy(update={"latest_attempt_jobs": [job]})
     markdown = render_markdown(report)
-    assert "| skipped | not run | not run | not run |" in markdown
-    assert "| skipped | unavailable |" not in markdown
+    assert "1 skipped job not run." in markdown
+    assert "Step timing unavailable" not in markdown

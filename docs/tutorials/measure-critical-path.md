@@ -1,6 +1,6 @@
 ---
 title: Find the GitHub Actions job actually delaying your PR
-description: Measure a workflow's dependency critical path, read its Gantt chart, and verify an optimization against real runs and retained test inventories.
+description: Measure a workflow's dependency critical path, read its job chart, and verify an optimization against real runs and retained test inventories.
 ---
 
 # Find the GitHub Actions job actually delaying your PR
@@ -49,7 +49,7 @@ edges solely from overlapping timestamps.
 | Slack | How much could a parallel branch change without extending that execution path? |
 | Runner-seconds | How much total runner execution did all included jobs consume? |
 
-The Gantt chart highlights the observed chain. Gaps can include runner admission,
+The job chart in the Checks fold marks the observed chain. Gaps can include runner admission,
 scheduling, approvals and resource contention; timestamps alone do not identify
 which cause applies. A later rerun starts at that attempt's start, excluding the
 human wait before clicking rerun. [Definitions and reusable workflow handling](../critical-path.md).

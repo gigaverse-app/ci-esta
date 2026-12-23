@@ -44,6 +44,7 @@ from ci_esta.ci_observability.providers import EXTENSION
 from ci_esta.ci_observability.providers.jog_api import JogEvidence, JogJobTelemetryV1, JogStepResourcesV1
 from ci_esta.ci_observability.report import build_report, build_unavailable_report, render_markdown
 from ci_esta.measurements import CacheOperationMeasurement, ShardInterval, ShardPoolMeasurement
+from tests.ci_observability.run_history_fixtures import usual_run_time  # noqa: F401  (autouse)
 
 HEAD_SHA = "a" * 40
 ORIGIN = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)

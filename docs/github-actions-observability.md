@@ -92,71 +92,80 @@ results inside CI time and cost. Bun execution artifacts show structured counts,
 wall time and fallback reasons without installing pytest-selective. Timeline and
 critical-path diagnostics are always collapsed, including reports with no tests.
 
+The visible part is one board. It keeps the same shape from the first comment to the last:
+
 ```text
-[CI-esta banner: dark or light, following the reader's GitHub theme]
-[merge-ready 2m 9s] [selected 93 / 1,293 files] [reused 2 lanes] [runner 17 min]
-[Required checks passed] CI · `17f3325` · attempt 1 · complete snapshot
---------------------------------------------------------------------
-> Test selection
-  93 / 1,293 files selected
-  Plan before evidence reuse
---------------------------------------------------------------------
-> What else avoided work?
-  2 proven lanes reused · about 1m 33s runner time avoided (estimated)
-  Environment cache hits and verified image reuse, when measured
---------------------------------------------------------------------
-> Shard balance · 🟢 Even finish
-  3 shards on 8 CPUs · 31s elapsed · 2.3s between first and last finish
---------------------------------------------------------------------
-> Runner sizing · 🟡 Pytest · up to 24% lower cost
-  Tests averaged 3.2 of 8 CPUs · setup peaked at 7.9
---------------------------------------------------------------------
-> CI time and cost
-  merge-ready in 2m 9s · 17 rounded runner-min
-   closed Timeline and critical path: one row per job labeled with its run and ⏳ wait, orange
-   for the critical path, a green bar from merge-ready on
---------------------------------------------------------------------
-Savings across selection, reuse, and caching are not additive.
-[mark] CI-esta · Let proven work rest. Measure the rest.
-Reading this report · run · schema
+[icon] First job failed at 3m 22s
+Test unit behavior · runner, at step `Run the planned shards`. Required check failed 18s later.
++------------------------------------------------------------------+
+| [===== the run's clock, with a minute ruler under it =====]      |
+| How the 3m 40s were spent.                                       |
+|   one row per job that set the finish time: dots waited, bar ran |
+| Tests: 26 of 1,252 files selected, 4 shards ran, shard 4 failed. |
+| Lanes: 0 of 2 rested.                                            |
+|   one row per lane: ran and why, rested and on whose pass        |
++------------------------------------------------------------------+
+> Checks      every job on one clock, its wait and run, the slowest steps, the critical path
+> Test plan   why these tests and lanes, and the receipts behind them
+> Runners     shard durations, measured CPU, estimated cost
+workflow · run, attempt, commit
 ```
 
-The example above is illustrative. The badge line answers "can I merge, what was selected,
-what evidence was reused, what did it cost" before any
-detail, colored with GitHub's status palette; each badge's alt text carries its
-figure. Each closed section keeps a bold title and separate metric lines visible;
-opening it reveals the existing explanations and diagnostic tables. The status
-pill describes observed required gates, independently of snapshot completeness:
-a complete snapshot can still contain failed or running checks. Missing gates
-never earn a passed status. Readiness appears only when required gates are configured.
+| Moment | Headline | Body |
+| --- | --- | --- |
+| CI started | "CI is running. It usually takes 1 to 4 minutes." | which earlier runs that comes from |
+| Plan known | the same | the selected test files and what each lane will do |
+| Passed | "Passed in 4m 42s" | the board and the folds |
+| Failed | "First job failed at 3m 22s" | the failing job and step, then the board |
+| Jobs still open | "Required check passed at 2m 1s" | which jobs had not finished when this was written |
+| Not provable | "CI finished, but no required check proves a pass" | which required check was not found |
+
+While CI runs the sticky never shows elapsed time, progress or running counts: they would be
+wrong between two edits. Only the start and plan pages say that CI is running, because a later
+page replaces them. Any other page may be the last one, so it states only what stays true.
+
+A **lane** is a check that can rest: when matching inputs passed it earlier, that result counts.
+A rested lane has no bar, because its time was not spent in this run; its row links the earlier
+pass and says how long that took. A job GitHub skipped without such a pass is "not run". The
+reason a lane ran comes from the plan's recorded decision, and an unrecorded reason is not guessed.
+
+Waiting is time from a job being ready to a runner starting it. Every bar and dot is drawn on
+one scale, and each picture has a sentence saying the same thing for readers without images.
+Comments over GitHub's limit replace whole folds by a line saying so, and then count most lane names instead of listing them.
 Enable `analyze-critical-path` to read the source workflow topology at its
 verified revision and compute dependency paths and execution slack. Timing
 adjacency alone is not a dependency edge; unsupported topology stays unavailable. A pull request keeps one sticky per `sticky-key`; each
 new run updates it in place. The publisher compares source run, attempt, completed
 gates and observation time before replacing a report.
 
-### Shared headlines and publication ownership
+### What the comment says
 
-Python and Bun use the same headline fields, in the same order: readiness,
-selected, executed, reused, runner minutes, and estimated cost. Both lead with
-the same **Selection and execution** section; provider-specific explanations
-stay inside it. Missing evidence is never converted to zero. Uninstrumented
-sharding sections are omitted, with collection instructions in the avoided-work
-section; missing headline evidence remains explicit.
+One comment follows a run from start to finish, and one renderer
+([`board.py`](../src/ci_esta/ci_observability/board.py)) draws every moment of it.
 
-Python's `selected` count describes the plan before evidence reuse, not the
-files that actually ran. Bun's full/none modes establish selected-file counts
-(all files for full, always-run contracts for none);
-native scoped selection does not expose a separate plan inventory and remains
-unavailable. `executed` uses the observed file inventory when supplied, then
-measured shard processes, then started GitHub jobs in the current attempt.
-The unit is always shown. Jobs include setup, checks and reporting; neither
-job nor shard counts establish a test count or passing tests. A failed
-full run can select every file while executing only some. A reused plan without
-an execution inventory does not invent one. Multiple work inventories are not
-summed because they can overlap. Reuse retains its evidence's units (lanes or
-work units), never file counts inferred from skipped jobs. None of these counts
-implies time saved or passing checks.
+| Moment | Headline | Below it |
+|---|---|---|
+| CI starts | CI is running, and how long it usually takes | The plan is not ready yet |
+| Plan known | The same | Selected tests, and why each lane rests or runs |
+| Passed | Passed in 3m 14s | How that compares with the usual time, the run's clock, tests, lanes, then three folds |
+| Failed | First job failed at 3m 22s | The job, its failing step and when the required check failed, then the same page |
+| Required checks passed, but not the whole run | Required check passed at 2m 1s | The jobs that failed, were cancelled or had not finished, then the same page in neutral colors |
+| Failed, and no listed job says why | CI failed | That no listed job explains it |
+| Cancelled | CI was cancelled, or Required check was cancelled at 1m 30s | The same page. If a job had already failed, that failure leads instead |
+
+Rules the page keeps:
+
+- While CI runs it never shows time passed, time left or counts of finished jobs: they would be wrong before the next edit.
+- It turns green only when every required check passed, no other job failed, was cancelled or is unfinished, and
+  GitHub does not say that the run ended badly. The one exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
+- A lane is **rested** only with proof of the earlier pass. A lane GitHub skipped without that proof is **not run**, with no cause given.
+- A failed job leads the page even when no required check was named.
+- Failed, cancelled and passed are said only of a job, a required check or a run that GitHub says ended that way, and
+  a time only beside the one it belongs to. [`test_every_state.py`](../tests/ci_observability/test_every_state.py) checks this for every combination of a small run.
+- A missing value is called unknown, never zero. A reuse receipt that could not be checked is counted as that, not as "none rested".
+- The usual time is the range that held at least 8 in 10 of up to 20 earlier passing PR runs, from the run's creation to its last
+  required check. A run counts only if it had ended before this one started and passed every required check. Under 5 such
+  runs, or with a required check that is a commit status or is named by its runner, there is no prediction.
 
 ### Optional runner pricing plugins
 
@@ -247,6 +256,11 @@ The reusable workflow serializes report jobs per PR without cancelling an active
 publisher. Consumers do not need to copy its concurrency block. Direct action
 callers use the same publication code; they should serialize overlapping jobs
 if they need strict ordering, since GitHub's comment API has no atomic upsert.
+The publisher reads its edit back once and repairs an older page that landed on
+top of it. An edit that lands later is not seen, so `sticky-phase` needs the shared
+group described in [evidence reuse](evidence-reuse.md#explain-the-plan-on-a-pull-request).
+`ci-esta adoption` reports a workflow whose reporting jobs do not share one. It checks one
+workflow at a time: give writers in different workflows the same group yourself.
 The publisher also repairs matching owned duplicates, including a concurrent first
 create: it keeps the oldest permalink, saves the newest snapshot there, then
 removes redundant comments from the same bot or authenticated user. Other people's comments, other keys and
@@ -263,9 +277,8 @@ Install these inputs only after the release containing them is available at
 `@v1`. Automatic `workflow_run` observers load their definition from the default
 branch; changing a PR branch does not update that observer until merge.
 
-The banner and mark live in [`docs/assets`](assets/). Change both banners
-through [`scripts/render_sticky_banners.py`](../scripts/render_sticky_banners.py)
-rather than editing one theme by hand.
+The board's drawings live in [`docs/assets/board`](assets/board/). Comments already posted
+load them from `main`, so give a changed drawing a new name and leave the old file in place.
 
 ### Execution measurements
 

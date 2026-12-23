@@ -3,13 +3,19 @@ import threading
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
+import pytest
 
-from ci_esta.ci_observability.action import ActionConfig, publish_progress
+from ci_esta.ci_observability.action import ActionConfig, _usual_time, publish_progress
 from ci_esta.ci_observability.github import GitHubActionsClient
-from ci_esta.ci_observability.models import ActionsJobGateSelectorV1, GitHubRunV1, StickyPhase
+from ci_esta.ci_observability.models import (
+    ActionsJobGateSelectorV1,
+    CommitStatusGateSelectorV1,
+    GitHubRunV1,
+    StickyPhase,
+)
 from ci_esta.ci_observability.prediction import (
     PREDICTION_MIN_SAMPLE,
     PREDICTION_WINDOW,
@@ -51,20 +57,15 @@ def test_format_range_and_single_value_wording() -> None:
     whole = Prediction(low_seconds=60, high_seconds=240, sample=20)
     assert whole.range_text() == "1 to 4 minutes"
     assert whole.summary_text() == "It usually takes 1 to 4 minutes."
-    assert whole.basis_text() == "8 in 10 of the last 20 passing PR runs."
+    assert whole.basis_text() == "Based on the last 20 passing PR runs, up to the required check."
 
     half = Prediction(low_seconds=30, high_seconds=210, sample=12)
     assert half.range_text() == "30s to 3m 30s"
     assert half.summary_text() == "It usually takes 30s to 3m 30s."
-    assert half.basis_text() == "8 in 10 of the last 12 passing PR runs."
+    assert half.basis_text() == "Based on the last 12 passing PR runs, up to the required check."
 
-    collapsed_whole = Prediction(low_seconds=120, high_seconds=120, sample=8)
-    assert collapsed_whole.range_text() == "about 2 minutes"
-    assert collapsed_whole.summary_text() == "It usually takes about 2 minutes."
-
-    collapsed_half = Prediction(low_seconds=90, high_seconds=90, sample=8)
-    assert collapsed_half.range_text() == "about 1m 30s"
-    assert collapsed_half.summary_text() == "It usually takes about 1m 30s."
+    same = predict_duration([(T0 - timedelta(minutes=1), 60.0)] * 8, target_started_at=T0)
+    assert same.range_text() == "1m to 1m 30s"
 
 
 def test_declines_under_five_comparable_runs() -> None:
@@ -91,11 +92,11 @@ def test_excludes_runs_not_yet_finished_when_target_started() -> None:
     )
     assert pred.sample == 5
     assert pred.low_seconds == 120
-    assert pred.high_seconds == 120
+    assert pred.high_seconds == 150
 
 
 def test_outward_half_minute_rounding_and_window_cap() -> None:
-    # Oldest 5 take 900s (outside the last-20 window); newest 20 span 65..255s -> p10=75 -> 60, p90=235 -> 240.
+    # Oldest 5 take 900s (outside the last-20 window); newest 20 span 65..255s -> without 2 at each end, 85..235 -> 60..240.
     old_slow = [_pair(i * 1000, 900) for i in range(1, 6)]
     recent = [_pair(10_000 + i * 400, 65 + i * 10) for i in range(20)]
     non_positive = [(T0 + timedelta(seconds=9000), 0.0), (T0 + timedelta(seconds=9010), -5.0)]
@@ -104,7 +105,7 @@ def test_outward_half_minute_rounding_and_window_cap() -> None:
     assert pred.low_seconds == 60
     assert pred.high_seconds == 240
     assert pred.summary_text() == "It usually takes 1 to 4 minutes."
-    assert pred.basis_text() == "8 in 10 of the last 20 passing PR runs."
+    assert pred.basis_text() == "Based on the last 20 passing PR runs, up to the required check."
 
 
 def test_exceeded_applies_only_past_upper_end_and_omits_duration() -> None:
@@ -267,7 +268,7 @@ def test_fetch_prediction_fails_open_and_timeout_uses_daemon_thread() -> None:
         slow_client.close()
 
 
-def test_publish_progress_hands_prediction_to_render_update(tmp_path: Path) -> None:
+def test_the_page_shows_the_prediction_until_the_run_outlasts_it(tmp_path: Path) -> None:
     source = GitHubRunV1(
         id=900,
         name="CI",
@@ -319,12 +320,75 @@ def test_publish_progress_hands_prediction_to_render_update(tmp_path: Path) -> N
             )
             body = upsert.call_args.args[2]
             assert "It usually takes 1 to 4 minutes." in body
-            assert "8 in 10 of the last 20 passing PR runs." in body
+            assert "Based on the last 20 passing PR runs, up to the required check." in body
 
-            # Scheduled edit strictly past the upper end switches to "Longer than usual." with no duration.
+            # Scheduled edit strictly past the upper end says it is longer than usual, with no duration.
             publish_progress(client, config, T0 + timedelta(seconds=300))
             late_body = upsert.call_args.args[2]
-            assert "Longer than usual." in late_body
+            assert "CI is taking longer than usual" in late_body
             assert "1 to 4 minutes" not in late_body
     finally:
         client.close()
+
+
+def _history(durations: Sequence[float], *, checks: Sequence[str] = ("Tests", "Final"), finished: datetime | None = None):
+    """GitHub's answer for past passing runs, each with every check in `checks` done after its duration."""
+    client = Mock()
+    client.runs_created_between.return_value = [GitHubRunV1(
+        id=index, node_id=str(index), run_attempt=1, name="CI", head_sha="a" * 40, status="completed", conclusion="success",
+        event="pull_request", created_at=T0 - timedelta(minutes=10 + index), updated_at=finished or T0 - timedelta(minutes=1),
+    ) for index in range(1, len(durations) + 1)]
+    client.graphql.return_value = {"nodes": [{"checkSuite": {"checkRuns": {"nodes": [
+        {"name": name, "conclusion": "SUCCESS", "completedAt": (run.created_at + timedelta(seconds=seconds)).isoformat()}
+        for name in checks]}}} for run, seconds in zip(client.runs_created_between.return_value, durations, strict=True)]}
+    return client
+
+
+def _predict(client, gates=("Tests", "Final")) -> Prediction:
+    return fetch_prediction(client, workflow=77, target_started_at=T0, required_gate_names=gates)
+
+
+@pytest.mark.parametrize("count", [0, 1, 4])
+def test_a_refusal_states_how_many_runs_there_really_were(count: int) -> None:
+    assert _predict(_history([65] * count)).reason == f"only {count} comparable finished runs (need 5)"
+
+
+def test_a_run_without_every_required_check_is_not_evidence_of_how_long_they_take() -> None:
+    assert _predict(_history([65] * 5)).available
+    assert _predict(_history([65] * 5, checks=["Tests"])).sample == 0
+
+
+def test_a_run_that_ended_after_this_one_started_is_not_history_yet() -> None:
+    assert _predict(_history([65] * 5, finished=T0 + timedelta(seconds=15))).sample == 0
+
+
+@pytest.mark.parametrize("durations", [
+    [10, 11, 12, 13, 14], [60] * 5, [31, 32, 33, 34, 35], [20, 400, 500, 600, 5000], [29, 31] * 10,
+    [30 * step + 7 for step in range(1, 21)], [30 * step for step in range(1, 20)], [10, *[70] * 8, 900]])
+def test_the_printed_range_holds_at_least_eight_in_ten_of_the_runs_it_names(durations: list[int]) -> None:
+    prediction = predict_duration([(T0 - timedelta(minutes=1), seconds) for seconds in durations], target_started_at=T0)
+    assert prediction.low_seconds is not None and prediction.high_seconds is not None
+    assert sum(prediction.low_seconds <= seconds <= prediction.high_seconds for seconds in durations) >= 0.8 * len(durations)
+
+
+@pytest.mark.parametrize(("low", "high", "says"), [(0, 30, "up to 30s"), (0, 60, "up to 1 minute"), (0, 150, "up to 2m 30s")])
+def test_a_range_that_starts_at_nothing_names_only_its_upper_end(low: int, high: int, says: str) -> None:
+    assert Prediction(low_seconds=low, high_seconds=high, sample=5).range_text() == says
+
+
+def test_a_commit_status_check_has_no_prediction_yet() -> None:
+    """History holds job times only: a forecast to the other checks would be shown as one to them all."""
+    config = Mock(gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Tests"),
+                                  CommitStatusGateSelectorV1(kind="commit_status", context="ci/type-check")])
+    source = _history([65]).runs_created_between.return_value[0].model_copy(update={"workflow_id": 77})
+    usual = Prediction.model_validate(_usual_time(Mock(), config, source))
+    assert usual.basis_text() == "No prediction yet (a commit status is required, and its earlier times are not recorded)."
+
+
+def test_a_required_check_that_history_cannot_name_is_not_left_out_of_the_forecast_in_silence() -> None:
+    config = Mock(gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Tests"),
+                                  ActionsJobGateSelectorV1(kind="actions_job", runner_name="runner-b")])
+    client = _history([65] * 5, checks=["Tests"])
+    source = client.runs_created_between.return_value[0].model_copy(update={"workflow_id": 77, "created_at": T0, "id": 99})
+    usual = Prediction.model_validate(_usual_time(client, config, source))
+    assert not usual.available and "named by its runner" in usual.basis_text()

@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ci_esta.ci_observability import brand, markdown
+from ci_esta.ci_observability import markdown
 
 
 def execution_is_complete(mode: str, executed_files: list[str] | None, total_files: int,
@@ -88,23 +88,6 @@ class WorkSelectionV1(BaseModel):
         return self
 
 
-def badges(plan: WorkSelectionV1) -> list[brand.Badge]:
-    selected, executed = brand.unavailable("selected"), brand.unavailable("executed")
-    # Inventories from different work units may overlap. Do not sum their files.
-    if len(plan.decisions) == 1:
-        execution = plan.decisions[0].execution
-        if execution is not None:
-            # Full/none modes establish admission independently of success. Native
-            # scoped selection has no separate selected-file inventory to report.
-            if execution.mode in ("full", "none"):
-                selected = brand.quantity("selected", execution.total_files if execution.mode == "full"
-                                          else len(execution.always_run_files),
-                                          execution.total_files, "files")
-            if execution.executed_files is not None:
-                executed = brand.quantity("executed", len(execution.executed_files), execution.total_files, "files")
-    return [selected, executed]
-
-
 def render_work_selection(plan: WorkSelectionV1) -> str:
     labels = {"run": "Run requested", "unaffected": "Unaffected", "reused": "Prior validation reused"}
     lines = ["#### CI work decisions", "", f"Provider: {markdown.code(plan.provider)}.", "",
@@ -149,7 +132,7 @@ def _render_execution(name: str, execution: WorkExecutionV1) -> list[str]:
     lines = [f"#### {markdown.inline(name)}: {execution.mode}", "",
              "| Result | Files executed / full inventory | Test wall time | Runtime |",
              "| :-- | --: | --: | :-- |",
-             f"| {execution.status.replace('_', ' ')} | {count} | {wall} | {markdown.cell(execution.runtime)} |", ""]
+             f"| {execution.status.replace('_', ' ')} | {count} | {wall} | {markdown.literal(execution.runtime)} |", ""]
     if files is not None and execution.status == "passed" and len(files) < execution.total_files:
         lines += [f"**{execution.total_files - len(files)} test files avoided.** "
                   "File-count reduction is not a measured time saving.", ""]

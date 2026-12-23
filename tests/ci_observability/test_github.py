@@ -344,6 +344,8 @@ def test_client_updates_existing_marker_comment() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.url.path.endswith(f"/comments/{COMMENT_ID}"):
+            return httpx.Response(200, json=updated.model_dump(mode="json"))
         if request.method == "GET":
             comments = first_page if request.url.params["page"] == "1" else [existing]
             return httpx.Response(
@@ -371,8 +373,8 @@ def test_client_updates_existing_marker_comment() -> None:
     finally:
         client.close()
 
-    assert [request.method for request in requests] == ["GET", "GET", "PATCH"]
-    assert requests[-1].url.path.endswith(f"/issues/comments/{COMMENT_ID}")
+    assert [request.method for request in requests] == ["GET", "GET", "PATCH", "GET"]
+    assert requests[-2].url.path.endswith(f"/issues/comments/{COMMENT_ID}")
 
 
 def test_client_creates_marker_comment_when_absent() -> None:

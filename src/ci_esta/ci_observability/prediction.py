@@ -12,9 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ci_esta.ci_observability.github import GitHubActionsClient
 from ci_esta.ci_observability.run_history import JOBS_QUERY
-from ci_esta.ci_observability.sizing.engine import _quantile
 from ci_esta.timing import elapsed_seconds, parse_iso_utc
 
+#: Where a report keeps the usual time it was compared with.
+PREDICTION_EXTENSION = "ci-esta.prediction"
 PREDICTION_WINDOW = 20
 PREDICTION_MIN_SAMPLE = 5
 PREDICTION_ROUND_SECONDS = 30
@@ -22,11 +23,11 @@ HISTORY_FETCH_LIMIT = 40
 
 
 class Prediction(BaseModel):
-    """Outward-rounded 10th-90th percentile duration range, or an explicit abstention reason."""
+    """A range holding at least 8 in 10 of the sampled runs, rounded outward, or why there is none."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    low_seconds: int | None = Field(default=None, ge=PREDICTION_ROUND_SECONDS)
+    low_seconds: int | None = Field(default=None, ge=0)
     high_seconds: int | None = Field(default=None, ge=PREDICTION_ROUND_SECONDS)
     sample: int = Field(default=0, ge=0, le=PREDICTION_WINDOW)
     reason: str | None = None
@@ -40,7 +41,7 @@ class Prediction(BaseModel):
                 raise ValueError("a declined prediction must explain why")
             return self
         assert self.high_seconds is not None
-        if self.high_seconds < self.low_seconds or self.sample < PREDICTION_MIN_SAMPLE:
+        if self.high_seconds <= self.low_seconds or self.sample < PREDICTION_MIN_SAMPLE:
             raise ValueError("invalid prediction bounds or sample")
         return self
 
@@ -60,12 +61,8 @@ class Prediction(BaseModel):
         if self.low_seconds is None or self.high_seconds is None:
             return None
         low, high = self.low_seconds, self.high_seconds
-        if low == high:
-            return (
-                f"about {low // 60} {'minute' if low == 60 else 'minutes'}"
-                if low % 60 == 0
-                else f"about {format_half_minute(low)}"
-            )
+        if low == 0:
+            return f"up to {'1 minute' if high == 60 else format_half_minute(high)}"
         if low % 60 == 0 and high % 60 == 0:
             return f"{low // 60} to {high // 60} minutes"
         return f"{format_half_minute(low)} to {format_half_minute(high)}"
@@ -78,7 +75,7 @@ class Prediction(BaseModel):
     def basis_text(self) -> str:
         if not self.available:
             return f"No prediction yet ({self.reason})."
-        return f"8 in 10 of the last {self.sample} passing PR runs."
+        return f"Based on the last {self.sample} passing PR runs, up to the required check."
 
 
 def format_half_minute(seconds: int) -> str:
@@ -89,7 +86,7 @@ def format_half_minute(seconds: int) -> str:
 
 
 def predict_duration(completed: Sequence[tuple[datetime, float]], *, target_started_at: datetime) -> Prediction:
-    """Predict the 10th-90th percentile duration range from `(finished_at, duration)` pairs."""
+    """The range of `(finished_at, duration)` pairs without a tenth at each end: observed times, never interpolated."""
     if target_started_at.tzinfo is None:
         raise ValueError("target_started_at must be timezone-aware")
     eligible: list[tuple[datetime, float]] = []
@@ -103,23 +100,23 @@ def predict_duration(completed: Sequence[tuple[datetime, float]], *, target_star
     sample = len(window)
     if sample < PREDICTION_MIN_SAMPLE:
         return Prediction(sample=sample, reason=f"only {sample} comparable finished runs (need {PREDICTION_MIN_SAMPLE})")
-    durations = [duration for _, duration in window]
-    p10, p90 = _quantile(durations, 0.10), _quantile(durations, 0.90)
-    assert p10 is not None and p90 is not None
-    low = max(PREDICTION_ROUND_SECONDS, math.floor(p10 / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS)
-    high = max(low, math.ceil(p90 / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS)
-    return Prediction(low_seconds=low, high_seconds=high, sample=sample)
+    durations = sorted(duration for _, duration in window)
+    low = math.floor(durations[sample // 10] / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS
+    high = math.ceil(durations[-1 - sample // 10] / PREDICTION_ROUND_SECONDS) * PREDICTION_ROUND_SECONDS
+    # Runs that all took one round time still need a range: the page compares with exactly what it prints.
+    return Prediction(low_seconds=low, high_seconds=max(high, low + PREDICTION_ROUND_SECONDS), sample=sample)
 
 
 def _gate_completed_at(node: dict[str, Any] | None, gate_names: frozenset[str]) -> datetime | None:
+    """When the last required check passed; None unless every one of them did."""
     checks = (((node or {}).get("checkSuite") or {}).get("checkRuns") or {}).get("nodes") or []
-    done = [
-        parsed
+    done = {
+        check["name"]: parsed
         for check in checks
         if isinstance(check, dict) and check.get("name") in gate_names and check.get("conclusion") == "SUCCESS"
         and (parsed := parse_iso_utc(check.get("completedAt"))) is not None
-    ]
-    return max(done) if done else None
+    }
+    return max(done.values()) if done.keys() == gate_names else None
 
 
 def fetch_prediction(
@@ -150,9 +147,9 @@ def fetch_prediction(
                 run for run in runs
                 if run.run_attempt == 1 and run.status == "completed" and run.conclusion == "success"
                 and run.event == "pull_request" and run.id != exclude_run_id
-                and run.created_at < target_started_at and run.node_id
+                and (run.updated_at or run.created_at) < target_started_at and run.node_id
             ][:HISTORY_FETCH_LIMIT]
-            if len(candidates) < PREDICTION_MIN_SAMPLE:
+            if not candidates:
                 result.append([])
                 return
             data = client.graphql(JOBS_QUERY, {"ids": [run.node_id for run in candidates], "after": None})

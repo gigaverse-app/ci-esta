@@ -15,25 +15,21 @@ from tests.ci_observability.efficiency_builders import pool, report
 def test_observed_intervals_define_occupancy_and_all_the_detail_sections_survive():
     measured = report().model_copy(update={"measurements": [pool()]})
     sticky = render_markdown(measured)
-    assert "Shard balance · ⚪ Finish times" in sticky
-    assert "2 shards on 16 CPUs · 10s elapsed · 5s between first and last finish" in sticky
-    assert "| 75% |" in sticky
-    assert "| 75% | 5s |" in sticky
-    assert "CPU utilization" in sticky
+    assert "(2 shards on 16 CPUs)" in sticky
+    assert "Wall **10s** · slot occupancy **75%**" in sticky and "finish spread **5s**" in sticky
+    assert "it is not CPU utilization" in sticky
     assert "What else avoided work?" in sticky
-    assert "Timeline and critical path" in sticky
+    assert "<summary>Checks: " in sticky
     assert "Runner minutes and cost by runner and job" in sticky
-    assert "<picture>" in sticky
-    assert "gantt" in sticky
+    assert "| Job | Timeline (0s → " in sticky
 
 
 def test_junit_aggregate_cannot_claim_pool_occupancy():
     measured = report().model_copy(update={"extensions": {
         "pytest": {"shard_count": 4, "wall_seconds": 10, "total_test_seconds": 30}}})
     sticky = render_markdown(measured)
-    assert "Shard balance · ⚪ Intervals not recorded" in sticky
-    assert "4 shards · 10s wall" in sticky
-    assert "cannot establish finish spread or pool occupancy" in sticky
+    assert "Shard process intervals were not recorded" in sticky
+    assert "4 shards, 10s longest-shard wall" in sticky
     assert "75%" not in sticky
 
 
@@ -152,10 +148,3 @@ def test_collector_binds_reuse_to_this_attempt_and_reads_actual_source_duration(
     else:
         assert lanes == []
         assert bool(errors) is (variant in {"foreign", "bad-source", "aggregate-no-source-receipt"})
-
-
-def test_overlapping_pool_indices_withhold_global_occupancy():
-    second = pool().model_copy(update={"pool": "second"})
-    sticky = render_markdown(report().model_copy(update={"measurements": [pool(), second]}))
-    assert "Overall occupancy unavailable (incomplete or overlapping pools)" in sticky
-    assert "75%</strong> slot occupancy" not in sticky

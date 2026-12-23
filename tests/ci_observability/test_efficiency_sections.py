@@ -13,7 +13,6 @@ from ci_esta.ci_observability.models import (
     GateKind,
     GitHubJobV1,
     GitHubRunV1,
-    GitHubStepV1,
     RunnerCpuAllocation,
     RunnerSkuRateV1,
 )
@@ -29,7 +28,7 @@ from ci_esta.ci_observability.runner_sizing import (
     equal_time_price_saving_pct,
     meets_opportunity_threshold,
 )
-from ci_esta.measurements import ShardInterval, ShardPoolMeasurement, WorkloadActivity
+from ci_esta.measurements import ShardInterval, ShardPoolMeasurement
 
 HEAD_SHA = "a" * 40
 BASE_TIME = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -128,202 +127,18 @@ def _make_report(
     return built.model_copy(update=updates) if updates else built
 
 
-def _details_block(sticky: str, title_prefix: str) -> str:
-    sections = [chunk.strip() for chunk in sticky.split("\n---\n\n")]
-    matches = [
-        chunk
-        for chunk in sections
-        if chunk.startswith("<details>") and f"<strong>{title_prefix}" in chunk
-    ]
-    assert len(matches) == 1, f"Expected exactly 1 details block for {title_prefix!r}, found {len(matches)}"
-    return matches[0]
+def _cpu(sticky: str) -> str:
+    """The processor block of the Runners fold: one row per measured job, then its notes."""
+    assert sticky.count("**Runner CPU utilization**") + sticky.count("Runner CPU:</strong>") == 1
+    start = sticky.index("Runner CPU")
+    return sticky[start:sticky.index("**Estimated runner cost", start)]
 
 
-def build_sanitized_example_reports() -> dict[str, object]:
-    """Sanitized public example reports for realistic sticky rendering and screenshot capture."""
-    pytest_job = _make_job(10, "Pytest", seconds=60.0)
-    typecheck_job = _make_job(11, "Type check", seconds=45.0)
-    shard_pool = ShardPoolMeasurement(
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pool="pytest:1-3",
-        configured_shards=3,
-        cpu_count=EIGHT_CORES,
-        shards=[
-            ShardInterval(index=1, start_seconds=0.0, end_seconds=28.7, exit_code=0),
-            ShardInterval(index=2, start_seconds=0.0, end_seconds=30.1, exit_code=0),
-            ShardInterval(index=3, start_seconds=0.0, end_seconds=31.0, exit_code=0),
-        ],
-    )
-    sizing = RunnerSizingEvidenceV1(
-        phases=[
-            PhaseCpuSummaryV1(
-                job_id=10,
-                job_name="Pytest",
-                phase="setup",
-                pool="jog-8vcpu",
-                reserved_cores=EIGHT_CORES,
-                avg_cores=4.1,
-                peak_cores=7.9,
-                covered_seconds=20.0,
-                occupied_seconds=20.0,
-            ),
-            PhaseCpuSummaryV1(
-                job_id=10,
-                job_name="Pytest",
-                phase="execution",
-                subject="Tests",
-                pool="jog-8vcpu",
-                reserved_cores=EIGHT_CORES,
-                avg_cores=3.2,
-                peak_cores=4.0,
-                covered_seconds=40.0,
-                occupied_seconds=40.0,
-            ),
-            PhaseCpuSummaryV1(
-                job_id=11,
-                job_name="Type check",
-                pool="jog-8vcpu",
-                reserved_cores=EIGHT_CORES,
-                avg_cores=6.1,
-                peak_cores=7.7,
-                covered_seconds=45.0,
-                occupied_seconds=45.0,
-            ),
-        ],
-        opportunities=[
-            SizingOpportunityV1(
-                job_id=10,
-                job_name="Pytest",
-                current_pool="jog-8vcpu",
-                recommended_pool="jog-4vcpu",
-                estimated_net_gain_pct=Decimal("24.5"),
-                supported_cost_saving_pct=Decimal("24.5"),
-                basis=SavingsBasis.MODELED,
-            )
-        ],
-    )
-    realistic = _make_report(
-        [pytest_job, typecheck_job],
-        allocations={
-            10: RunnerCpuAllocation(
-                pool="jog-8vcpu",
-                cores=EIGHT_CORES,
-                occupied_seconds=60.0,
-                covered_seconds=60.0,
-                used_core_seconds=210.0,
-                peak_sampled_cores=7.9,
-            ),
-            11: RunnerCpuAllocation(
-                pool="jog-8vcpu",
-                cores=EIGHT_CORES,
-                occupied_seconds=45.0,
-                covered_seconds=45.0,
-                used_core_seconds=274.5,
-                peak_sampled_cores=7.7,
-            ),
-        },
-        measurements=[shard_pool],
-        extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")},
-        gate_job="Pytest",
-    )
-    equal_time_sizing = RunnerSizingEvidenceV1(
-        phases=[
-            PhaseCpuSummaryV1(
-                job_id=12,
-                job_name="Build container",
-                pool="jog-8vcpu",
-                reserved_cores=EIGHT_CORES,
-                avg_cores=2.4,
-                peak_cores=3.8,
-                covered_seconds=90.0,
-                occupied_seconds=90.0,
-            )
-        ],
-        opportunities=[
-            SizingOpportunityV1(
-                job_id=12,
-                job_name="Build container",
-                current_pool="jog-8vcpu",
-                recommended_pool="jog-4vcpu",
-                estimated_net_gain_pct=EXPECTED_8_TO_4_SAVING_PCT,
-                supported_cost_saving_pct=EXPECTED_8_TO_4_SAVING_PCT,
-                basis=SavingsBasis.EQUAL_TIME_PRICE,
-            )
-        ],
-    )
-    equal_time = _make_report(
-        [_make_job(12, "Build container", seconds=90.0)],
-        allocations={
-            12: RunnerCpuAllocation(
-                pool="jog-8vcpu",
-                cores=EIGHT_CORES,
-                occupied_seconds=90.0,
-                covered_seconds=90.0,
-                used_core_seconds=216.0,
-                peak_sampled_cores=3.8,
-            )
-        },
-        extensions={RUNNER_SIZING_EXTENSION: equal_time_sizing.model_dump(mode="json")},
-        gate_job="Build container",
-    )
-    no_telemetry = _make_report(
-        [_make_job(13, "Compile", seconds=40.0)],
-        allocations={13: RunnerCpuAllocation(pool="jog-8vcpu", cores=EIGHT_CORES, occupied_seconds=40.0)},
-        gate_job="Compile",
-    )
-    return {
-        "realistic": realistic,
-        "equal_time_8_to_4": equal_time,
-        "no_telemetry": no_telemetry,
-    }
-
-
-def render_sanitized_examples() -> dict[str, str]:
-    """Render each sanitized example report through production ``render_markdown``."""
-    return {name: render_markdown(item) for name, item in build_sanitized_example_reports().items()}
-
-
-def test_realistic_sticky_renders_approved_efficiency_sections_and_keeps_other_sections_unchanged() -> None:
-    sticky = render_sanitized_examples()["realistic"]
-
-    # Sticky top and unrelated sections remain intact and all details remain closed.
-    assert "<details open" not in sticky
-    assert "![CI gates passed: 1m 0s]" in sticky
-    assert "✓ Required checks passed" in sticky
-    assert "<strong>Selection and execution</strong>" in sticky
-    assert "<strong>What else avoided work?</strong>" in sticky
-    assert "<strong>CI time and cost</strong>" in sticky
-    assert "Sharding &amp; runner efficiency" not in sticky
-    assert "Runner CPU allocation" not in sticky
-
-    # Shard balance and Runner sizing stay together in approved order right before CI time and cost.
-    assert (
-        sticky.index("<strong>What else avoided work?</strong>")
-        < sticky.index("<strong>Shard balance")
-        < sticky.index("<strong>Runner sizing")
-        < sticky.index("<strong>CI time and cost</strong>")
-    )
-    # Shard balance section matches approved summary and retains shard evidence.
-    shard_section = _details_block(sticky, "Shard balance")
-    assert "<strong>Shard balance · 🟢 Even finish</strong>" in shard_section
-    assert "3 shards on 8 CPUs · 31s elapsed · 2.3s between first and last finish" in shard_section
-    assert "| Pool | Shards | CPUs | Elapsed | Finish spread | Slot occupancy | Idle slot-time | Tail / median |" in shard_section
-    assert "| `pytest:1-3` / 1 | 0.00s | 28.70s | 28.70s | 0 |" in shard_section
-    assert "Rebalancing" not in shard_section
-
-    # Runner sizing section matches approved summary and compact phase table without double reporting.
-    sizing_section = _details_block(sticky, "Runner sizing")
-    assert "<strong>Runner sizing · 🟡 Pytest · up to 24% lower cost</strong>" in sizing_section
-    assert "Tests averaged 3.2 of 8 CPUs · setup peaked at 7.9" in sizing_section
-    assert "| Job phase | Avg / reserved | Peak | Finding |" in sizing_section
-    assert "| Pytest setup | 4.1 / 8 | 7.9 | Peak near limit |" in sizing_section
-    assert "| Pytest execution | 3.2 / 8 | 4.0 | up to 24% lower cost (jog-8vcpu → jog-4vcpu, est. after overhead) |" in sizing_section
-    assert "| Type check | 6.1 / 8 | 7.7 | Well-utilized |" in sizing_section
-    # Pytest is represented once via its phases, not duplicated as a whole-job row.
-    assert "| Pytest |" not in sizing_section
-    assert sizing_section.count("| Type check |") == 1
+def _row(section: str, label: str) -> str:
+    """The one row of this job or phase."""
+    rows = [line for line in section.splitlines() if line.startswith(f"| **{label}**")]
+    assert len(rows) == 1, section
+    return rows[0]
 
 
 @pytest.mark.parametrize(
@@ -357,7 +172,7 @@ def test_opportunity_threshold_invariant_is_inclusive_unrounded_at_10_percent(va
     ],
     ids=["below-9.99", "exact-10", "above-10.01"],
 )
-def test_runner_sizing_enforces_p10_gate_in_both_summary_and_expanded_table(
+def test_runner_sizing_enforces_p10_gate(
     pct: Decimal,
     expected_opportunity: bool,
 ) -> None:
@@ -387,79 +202,13 @@ def test_runner_sizing_enforces_p10_gate_in_both_summary_and_expanded_table(
         ],
     )
     report = _make_report([job], extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")})
-    section = _details_block(render_markdown(report), "Runner sizing")
+    section = _cpu(render_markdown(report))
 
     if expected_opportunity:
-        assert "<strong>Runner sizing · 🟡 Pytest · up to 10% lower cost</strong>" in section
-        assert "up to 10% lower cost" in section.split("</summary>", 1)[1]
+        assert "up to 10% lower cost (jog-8vcpu → jog-4vcpu, est. after overhead)" in _row(section, "Pytest · execution")
     else:
-        assert "<strong>Runner sizing · ⚪ Measured</strong>" in section
-        assert "🟡" not in section
-        assert "lower cost" not in section
-        assert "up to " not in section
-        assert "| Pytest execution | 3.2 / 8 | 4.0 | Measured |" in section
-
-
-@pytest.mark.parametrize(
-    ("short_shard_end", "expected_opportunity"),
-    [
-        # 100s job = 50s overhead + 50s shard pool:
-        # [50.0, 30.02] -> ideal 40.01 -> saving 9.99s -> 9.99% of job time (< 10%)
-        (30.02, False),
-        # [50.0, 30.00] -> ideal 40.00 -> saving 10.00s -> 10.00% of job time (== 10%)
-        (30.00, True),
-        # [50.0, 29.98] -> ideal 39.99 -> saving 10.01s -> 10.01% of job time (> 10%)
-        (29.98, True),
-    ],
-    ids=["below-9.99", "exact-10", "above-10.01"],
-)
-def test_shard_balance_enforces_p10_gate_after_job_overhead(
-    short_shard_end: float,
-    expected_opportunity: bool,
-) -> None:
-    job = _make_job(30, "Pytest", seconds=100.0)
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pool="pytest:1-2",
-        configured_shards=2,
-        cpu_count=EIGHT_CORES,
-        shards=[
-            ShardInterval(index=1, start_seconds=0.0, end_seconds=50.0, exit_code=0),
-            ShardInterval(index=2, start_seconds=0.0, end_seconds=short_shard_end, exit_code=0),
-        ],
-    )
-    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
-
-    if expected_opportunity:
-        assert "<strong>Shard balance · 🟡 Uneven finish · up to 10% faster</strong>" in section
-        assert "Rebalancing `pytest:1-2` could save up to 10% of job time" in section
-    else:
-        assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
-        assert "🟡" not in section
-        assert "Rebalancing" not in section
-        assert "up to " not in section
-
-
-def test_overhead_prevents_pool_only_imbalance_from_triggering_job_opportunity() -> None:
-    # 50s vs 30s is 20% of the 50s pool, but only 5% of a 200s job (150s overhead).
-    job = _make_job(31, "Pytest", seconds=200.0)
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pool="pytest:1-2",
-        configured_shards=2,
-        cpu_count=EIGHT_CORES,
-        shards=[
-            ShardInterval(index=1, start_seconds=0.0, end_seconds=50.0, exit_code=0),
-            ShardInterval(index=2, start_seconds=0.0, end_seconds=30.0, exit_code=0),
-        ],
-    )
-    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
-    assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
-    assert "Rebalancing" not in section
+        assert "up to " not in section and "lower cost" not in section
+        assert "**3.2 / 8 CPUs** (40%)" in _row(section, "Pytest · execution")
 
 
 def test_sixty_percent_spare_cpu_is_not_sixty_percent_cost_savings_and_8_to_4_is_labeled_equal_time() -> None:
@@ -482,13 +231,9 @@ def test_sixty_percent_spare_cpu_is_not_sixty_percent_cost_savings_and_8_to_4_is
             )
         },
     )
-    fallback_section = _details_block(render_markdown(factual_fallback), "Runner sizing")
-    assert "<strong>Runner sizing · ⚪ Measured</strong>" in fallback_section
-    assert "| Pytest | 3.2 / 8 | 3.8 | Measured |" in fallback_section
-    assert "Healthy" not in fallback_section
-    assert "60%" not in fallback_section
-    assert "lower cost" not in fallback_section
-    assert "🟡" not in fallback_section
+    fallback_section = _cpu(render_markdown(factual_fallback))
+    assert "**3.2 / 8 CPUs** (40%)" in _row(fallback_section, "Pytest")
+    assert "60%" not in fallback_section and "lower cost" not in fallback_section
 
     # Equal-time 8 -> 4 scenario supplied by sizing owner saves 45.45% (not 60%) and is explicitly labeled.
     equal_time_sizing = RunnerSizingEvidenceV1(
@@ -520,9 +265,8 @@ def test_sixty_percent_spare_cpu_is_not_sixty_percent_cost_savings_and_8_to_4_is
         [low_cpu_job],
         extensions={RUNNER_SIZING_EXTENSION: equal_time_sizing.model_dump(mode="json")},
     )
-    fitting_section = _details_block(render_markdown(equal_time_report), "Runner sizing")
-    assert "<strong>Runner sizing · 🟡 Pytest · up to 45% lower cost (equal-time)</strong>" in fitting_section
-    assert "equal-time price scenario" in fitting_section
+    fitting_section = _cpu(render_markdown(equal_time_report))
+    assert "up to 45% lower cost (jog-8vcpu → jog-4vcpu, equal-time price scenario)" in _row(fitting_section, "Pytest")
     assert "Equal-time price scenarios compare list rates at unchanged runtime" in fitting_section
     assert "60%" not in fitting_section
 
@@ -563,23 +307,23 @@ def test_disagreeing_job_ids_and_matrix_entries_never_cross_match_by_name() -> N
             ),
         ],
     )
-    section = _details_block(
+    section = _cpu(
         render_markdown(
             _make_report(
                 [matrix_a, matrix_b],
                 extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")},
             )
-        ),
-        "Runner sizing",
-    )
+        ))
     # Job 41 failed and must NOT receive job 42's opportunity; job 42 succeeded and must NOT inherit job 41's failure.
-    assert "| Build compile | 2.0 / 8 | 3.0 | Job failed (sizing withheld) |" in section
-    assert "| Build compile | 2.5 / 8 | 3.5 | up to 25% lower cost (jog-8vcpu → jog-4vcpu, est. after overhead) |" in section
-    assert "<strong>Runner sizing · 🟡 Build · up to 25% lower cost</strong>" in section
+    failed, passed = [line for line in section.splitlines() if line.startswith("| **Build · compile**")]
+    if "2.5 / 8" in failed:
+        failed, passed = passed, failed
+    assert "· failed" in failed and "2.0 / 8" in failed and "lower cost" not in failed
+    assert "2.5 / 8" in passed and "up to 25% lower cost (jog-8vcpu → jog-4vcpu, est. after overhead)" in passed
 
     # A second matrix job with billing_jobs allocation is NOT hidden by a seam phase covering a different job_id.
     only_a_seam = RunnerSizingEvidenceV1(phases=[sizing.phases[0]])
-    partial_section = _details_block(
+    partial_section = _cpu(
         render_markdown(
             _make_report(
                 [matrix_a, matrix_b],
@@ -589,14 +333,12 @@ def test_disagreeing_job_ids_and_matrix_entries_never_cross_match_by_name() -> N
                 },
                 extensions={RUNNER_SIZING_EXTENSION: only_a_seam.model_dump(mode="json")},
             )
-        ),
-        "Runner sizing",
-    )
-    assert "| Build compile | 2.0 / 8 | 3.0 | Job failed (sizing withheld) |" in partial_section
-    assert "| Build | 6.0 / 8 | 7.4 | Well-utilized |" in partial_section
+        ))
+    assert "· failed" in _row(partial_section, "Build · compile")
+    assert "**6.0 / 8 CPUs**" in _row(partial_section, "Build")
 
 
-def test_supported_opportunity_without_cost_pct_uses_concise_measurement_in_title() -> None:
+def test_supported_opportunity_without_cost_pct_never_claims_a_lower_cost() -> None:
     job = _make_job(43, "Pytest", seconds=60.0, labels=["custom-8"], runner_name="self-hosted-1")
     sizing = RunnerSizingEvidenceV1(
         phases=[
@@ -620,19 +362,17 @@ def test_supported_opportunity_without_cost_pct_uses_concise_measurement_in_titl
             )
         ],
     )
-    section = _details_block(
-        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")})),
-        "Runner sizing",
-    )
-    assert "<strong>Runner sizing · 🟡 Pytest · 3.2 / 8 avg CPUs</strong>" in section
+    section = _cpu(
+        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")})))
+    assert "up to 18% net gain" in _row(section, "Pytest · execution")
     assert "lower cost" not in section
 
 
 def test_no_telemetry_sparse_coverage_and_corrupted_seam_stay_unobtrusive() -> None:
     # No CPU allocation and no shards -> both efficiency sections omitted.
     bare_sticky = render_markdown(_make_report([_make_job(50, "Lint")]))
-    assert "Runner sizing" not in bare_sticky
-    assert "Shard balance" not in bare_sticky
+    assert "Runner CPU" not in bare_sticky
+    assert "Shard pool" not in bare_sticky
 
     # Reservations with zero CPU samples -> unobtrusive unknown telemetry, no false precision or savings.
     job = _make_job(51, "Tests", seconds=60.0)
@@ -641,16 +381,16 @@ def test_no_telemetry_sparse_coverage_and_corrupted_seam_stay_unobtrusive() -> N
         allocations={51: RunnerCpuAllocation(pool="jog-8vcpu", cores=EIGHT_CORES, occupied_seconds=60.0)},
         extensions={RUNNER_SIZING_EXTENSION: {"schema_version": "invalid"}},
     )
-    no_samples_section = _details_block(render_markdown(no_samples), "Runner sizing")
-    assert "<strong>Runner sizing · ⚪ No CPU telemetry</strong>" in no_samples_section
-    assert "| Tests | unknown / 8 | unknown | CPU usage unknown |" in no_samples_section
+    no_samples_section = _cpu(render_markdown(no_samples))
+    assert "No CPU samples recorded across 1 job (<code>jog-8vcpu</code>)" in no_samples_section
+    assert "0%" not in no_samples_section and "| **Tests**" not in no_samples_section
     assert "lower cost" not in no_samples_section
 
     # Sparse coverage (<50%), missing peak, or bursty setup peaking near limit withholds equal-time advice
     # and never labels sparse/partial evidence as "Healthy".
     for covered, peak, expected_finding in (
-        (10.0, 2.0, "Sparse samples (17% coverage)"),
-        (60.0, None, "Partial CPU data"),
+        (10.0, 2.0, "sampled 17% of the time"),
+        (60.0, None, "Peak CPU omitted"),
     ):
         sparse_seam = RunnerSizingEvidenceV1(
             phases=[
@@ -681,10 +421,8 @@ def test_no_telemetry_sparse_coverage_and_corrupted_seam_stay_unobtrusive() -> N
             [job],
             extensions={RUNNER_SIZING_EXTENSION: sparse_seam.model_dump(mode="json")},
         )
-        sparse_section = _details_block(render_markdown(sparse), "Runner sizing")
-        assert "🟡" not in sparse_section
+        sparse_section = _cpu(render_markdown(sparse))
         assert "lower cost" not in sparse_section
-        assert "Healthy" not in sparse_section
         assert expected_finding in sparse_section
 
     # Equal-time scenario is also withheld when a setup phase peaks near ceiling (7.9 / 8).
@@ -725,11 +463,9 @@ def test_no_telemetry_sparse_coverage_and_corrupted_seam_stay_unobtrusive() -> N
             )
         ],
     )
-    bursty_section = _details_block(
-        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: bursty_setup_seam.model_dump(mode="json")})),
-        "Runner sizing",
-    )
-    assert "🟡" not in bursty_section
+    bursty_section = _cpu(
+        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: bursty_setup_seam.model_dump(mode="json")})))
+    assert "· near CPU limit" in _row(bursty_section, "Tests · setup")
     assert "lower cost" not in bursty_section
 
     # Unmeasured coverage stays unknown (never reported as 100% coverage).
@@ -745,29 +481,9 @@ def test_no_telemetry_sparse_coverage_and_corrupted_seam_stay_unobtrusive() -> N
             )
         ]
     )
-    no_cov_section = _details_block(
-        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: no_cov_seam.model_dump(mode="json")})),
-        "Runner sizing",
-    )
-    assert "CPU sample coverage" not in no_cov_section
-
-    # Partial shard pool (only 2 of 4 configured shards recorded) suppresses balance claims.
-    partial_pool = ShardPoolMeasurement(
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pool="tests:1-4",
-        configured_shards=4,
-        cpu_count=EIGHT_CORES,
-        shards=[
-            ShardInterval(index=1, start_seconds=0.0, end_seconds=50.0, exit_code=0),
-            ShardInterval(index=2, start_seconds=0.0, end_seconds=10.0, exit_code=0),
-        ],
-    )
-    partial_shards = _details_block(render_markdown(_make_report([job], measurements=[partial_pool])), "Shard balance")
-    assert "<strong>Shard balance · ⚪ Partial shard data</strong>" in partial_shards
-    assert "2 of 4 shards recorded on 8 CPUs · 50s elapsed" in partial_shards
-    assert "Rebalancing" not in partial_shards
+    no_cov_section = _cpu(
+        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: no_cov_seam.model_dump(mode="json")})))
+    assert "sampled" not in no_cov_section and "Sample coverage" not in no_cov_section
 
 
 def test_failures_and_oom_kills_withhold_opportunities_across_both_sections() -> None:
@@ -814,13 +530,11 @@ def test_failures_and_oom_kills_withhold_opportunities_across_both_sections() ->
             extensions={RUNNER_SIZING_EXTENSION: seam.model_dump(mode="json")},
         )
     )
-    shard_section = _details_block(failed_sticky, "Shard balance")
-    assert "<strong>Shard balance · 🔴 1 shard failed</strong>" in shard_section
-    assert "Rebalancing" not in shard_section
+    assert "**1 shard failed**" in failed_sticky
+    assert "ceiling withheld on failed shard pool" in failed_sticky
 
-    sizing_section = _details_block(failed_sticky, "Runner sizing")
-    assert "<strong>Runner sizing · ⚪ Failed run</strong>" in sizing_section
-    assert "Job failed (sizing withheld)" in sizing_section
+    sizing_section = _cpu(failed_sticky)
+    assert "· failed" in _row(sizing_section, "Pytest")
     assert "lower cost" not in sizing_section
 
     # OOM kill in JogEvidence suppresses downsizing even on a green job with low CPU.
@@ -854,16 +568,15 @@ def test_failures_and_oom_kills_withhold_opportunities_across_both_sections() ->
             extensions={PROVIDER_EXTENSION: {"jog": jog_evidence.model_dump(mode="json")}},
         )
     )
-    oom_sizing = _details_block(oom_sticky, "Runner sizing")
-    assert "<strong>Runner sizing · 🔴 OOM observed</strong>" in oom_sizing
-    assert "1 OOM kill (sizing withheld)" in oom_sizing
+    oom_sizing = _cpu(oom_sticky)
+    assert "· 1 OOM kill" in _row(oom_sizing, "Pytest")
     assert "lower cost" not in oom_sizing
     # Provider telemetry section remains intact without duplicated memory/disk/network tables in Runner sizing.
     assert "Jog runner telemetry" in oom_sticky
     assert "Disk peak" not in oom_sizing
 
 
-def test_multi_pools_and_multi_attempts_prevent_double_reporting() -> None:
+def test_an_earlier_attempt_is_never_drawn_as_a_second_row() -> None:
     attempt1_job = _make_job(70, "Pytest", seconds=60.0, attempt=1, conclusion="failure")
     attempt2_pytest = _make_job(71, "Pytest", seconds=60.0, attempt=2, conclusion="success")
     attempt2_lint = _make_job(72, "Lint", seconds=30.0, labels=["jog-4vcpu"], attempt=2, conclusion="success")
@@ -927,20 +640,11 @@ def test_multi_pools_and_multi_attempts_prevent_double_reporting() -> None:
         )
     )
 
-    sizing_section = _details_block(sticky, "Runner sizing")
-    assert "<strong>Runner sizing · 🟢 Well-utilized</strong>" in sizing_section
-    assert sizing_section.count("| Pytest |") == 1
-    assert "| Pytest | 6.0 / 8 | 7.6 | Well-utilized |" in sizing_section
-    assert "| Lint | 3.0 / 4 | 3.5 | Well-utilized |" in sizing_section
-    assert "Pools: `jog-4vcpu` (4 CPUs), `jog-8vcpu` (8 CPUs)" in sizing_section
-    assert "Earlier attempts excluded from sizing summary: `Pytest` (attempt 1, 1.5 / 8 avg)." in sizing_section
-
-    # Shard balance section matches approved summary and retains shard evidence.
-    shard_section = _details_block(sticky, "Shard balance")
-    assert "<strong>Shard balance · 🟢 Even finish</strong>" in shard_section
-    assert "4 shards across 2 pools · longest pool 30s · up to 2s between first and last finish" in shard_section
-    assert "Overall occupancy unavailable (incomplete or overlapping pools)." in shard_section
-    assert "Pool clocks are independent" in shard_section
+    sizing_section = _cpu(sticky)
+    assert "**6.0 / 8 CPUs**" in _row(sizing_section, "Pytest")
+    assert "**3.0 / 4 CPUs**" in _row(sizing_section, "Lint")
+    assert "1.5 / 8" not in sizing_section
+    assert sticky.count("**Shard pool ") == 2
 
 
 def test_hostile_names_cannot_escape_closed_details_or_tables() -> None:
@@ -971,16 +675,13 @@ def test_hostile_names_cannot_escape_closed_details_or_tables() -> None:
             measurements=[pool],
         )
     )
-    sizing_section = _details_block(sticky, "Runner sizing")
-    # Shard balance section matches approved summary and retains shard evidence.
-    shard_section = _details_block(sticky, "Shard balance")
-    for section in (sizing_section, shard_section):
-        outside_code = re.sub(r"`[^`]*`", "", section)
-        assert "<details open>" not in outside_code
-        assert outside_code.count("<details>") == outside_code.count("</details>") == 1
-        assert outside_code.count("<summary>") == outside_code.count("</summary>") == 1
-    assert r"bad\|name" in sizing_section
-    assert "&lt;details open&gt;" in sizing_section
+    fold = sticky[sticky.index("<summary>Runners"):]
+    outside_code = re.sub(r"`[^`]*`", "", fold)
+    assert "<details open>" not in outside_code
+    assert "&lt;details open&gt;" in _cpu(sticky)
+    plain = re.sub(r"`[^`]*`", "", sticky)
+    assert plain.count("<details>") == plain.count("</details>")
+    assert plain.count("<summary>") == plain.count("</summary>")
 
 
 def test_arbitrary_non_test_jobs_retain_literal_step_names_without_name_based_advice() -> None:
@@ -1016,7 +717,7 @@ def test_arbitrary_non_test_jobs_retain_literal_step_names_without_name_based_ad
             ),
         ],
     )
-    section = _details_block(
+    section = _cpu(
         render_markdown(
             _make_report(
                 [docker_job],
@@ -1024,25 +725,13 @@ def test_arbitrary_non_test_jobs_retain_literal_step_names_without_name_based_ad
                 pricing_plugins=(),
                 extensions={RUNNER_SIZING_EXTENSION: sizing.model_dump(mode="json")},
             )
-        ),
-        "Runner sizing",
-    )
+        ))
     # Regression: generic phase "execution" on a Docker build must NEVER be rewritten to "Tests".
-    assert "Tests averaged" not in section
-    assert "Docker build execution averaged 1.2 of 8 CPUs · setup peaked at 7.1" in section
-    assert "| Docker build setup | 3.5 / 8 | 7.1 | Peak near limit |" in section
-    assert "| Docker build execution | 1.2 / 8 | 2.0 | Measured |" in section
-    assert "Healthy" not in section
-    assert "| Docker build Run cargo build --release | 4.0 / 8 | 6.0 | Well-utilized |" in section
+    assert "Tests" not in section
+    assert "· near CPU limit" not in _row(section, "Docker build · execution")
+    assert "**1.2 / 8 CPUs**" in _row(section, "Docker build · execution")
+    assert "**4.0 / 8 CPUs**" in _row(section, "Docker build · Run cargo build --release")
     assert "lower cost" not in section
-    assert "🟡" not in section
-
-
-def test_sanitized_examples_helper_renders_all_scenarios() -> None:
-    rendered = render_sanitized_examples()
-    assert set(rendered) == {"realistic", "equal_time_8_to_4", "no_telemetry"}
-    assert "Runner sizing · 🟡 Build container · up to 45% lower cost (equal-time)" in rendered["equal_time_8_to_4"]
-    assert "Runner sizing · ⚪ No CPU telemetry" in rendered["no_telemetry"]
 
 
 def test_equal_time_opportunity_withheld_when_phase_evidence_or_coverage_is_absent() -> None:
@@ -1071,11 +760,8 @@ def test_equal_time_opportunity_withheld_when_phase_evidence_or_coverage_is_abse
             )
         ],
     )
-    section = _details_block(
-        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: unmeasured_cov.model_dump(mode="json")})),
-        "Runner sizing",
-    )
-    assert "🟡" not in section
+    section = _cpu(
+        render_markdown(_make_report([job], extensions={RUNNER_SIZING_EXTENSION: unmeasured_cov.model_dump(mode="json")})))
     assert "lower cost" not in section
 
     # 2. Equal-time opportunity with NO matching phase rows (empty job_phases) must be withheld.
@@ -1105,13 +791,10 @@ def test_equal_time_opportunity_withheld_when_phase_evidence_or_coverage_is_abse
             )
         ],
     )
-    orphan_section = _details_block(
+    orphan_section = _cpu(
         render_markdown(
             _make_report([job, other_job], extensions={RUNNER_SIZING_EXTENSION: orphan_equal_time.model_dump(mode="json")})
-        ),
-        "Runner sizing",
-    )
-    assert "🟡" not in orphan_section
+        ))
     assert "lower cost" not in orphan_section
 
 
@@ -1154,63 +837,14 @@ def test_ambiguous_job_name_without_job_id_withholds_opportunity_on_matrix_failu
             )
         ],
     )
-    section = _details_block(
+    section = _cpu(
         render_markdown(
             _make_report(
                 [failed_matrix, passed_matrix],
                 extensions={RUNNER_SIZING_EXTENSION: seam.model_dump(mode="json")},
             )
-        ),
-        "Runner sizing",
-    )
-    assert "🟡" not in section
+        ))
     assert "lower cost" not in section
-
-
-def test_shard_balance_withholds_opportunity_when_job_wall_time_is_missing() -> None:
-    # Even with a 50s vs 10s shard pool, missing job wall time means overhead is unknown.
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pool="pytest:1-2",
-        configured_shards=2,
-        cpu_count=EIGHT_CORES,
-        shards=[
-            ShardInterval(index=1, start_seconds=0.0, end_seconds=50.0, exit_code=0),
-            ShardInterval(index=2, start_seconds=0.0, end_seconds=10.0, exit_code=0),
-        ],
-    )
-    section = _details_block(render_markdown(_make_report([], measurements=[pool])), "Shard balance")
-    assert "<strong>Shard balance · ⚪ Finish times</strong>" in section
-    assert "Rebalancing" not in section
-    assert "🟡" not in section
-
-def test_late_start_is_not_a_distribution_problem() -> None:
-    job = _make_job(12, "Build", seconds=50)
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="build:1-2", configured_shards=2,
-        shards=[
-            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0),
-            ShardInterval(index=2, start_seconds=25, end_seconds=45, exit_code=0),
-        ],
-    )
-    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
-    assert "Staggered starts" in section
-    assert "Rebalancing" not in section and "faster" not in section
-
-
-def test_unrelated_only_job_is_not_evidence_of_the_pool_cost() -> None:
-    job = _make_job(12, "Deploy", seconds=50)
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="unit:1-2", configured_shards=2,
-        shards=[
-            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0),
-            ShardInterval(index=2, start_seconds=0, end_seconds=45, exit_code=0),
-        ],
-    )
-    section = _details_block(render_markdown(_make_report([job], measurements=[pool])), "Shard balance")
-    assert "Even finish" not in section and "Rebalancing" not in section
 
 
 def test_gate_name_cannot_end_snapshot_comment() -> None:
@@ -1223,50 +857,3 @@ def test_gate_name_cannot_end_snapshot_comment() -> None:
     assert match and "-->" not in match["snapshot"]
     snapshot = sticky_snapshot(report)
     assert type(snapshot).model_validate_json(match["snapshot"]) == snapshot
-
-@pytest.mark.parametrize("attempt", [1, 2])
-def test_native_step_rows_require_matching_attempt_and_use_real_names(attempt: int) -> None:
-    from ci_esta.ci_observability.providers.jog_api import JogStepResourcesV1
-
-    job = _make_job(42, "Build").model_copy(update={"steps": [
-        GitHubStepV1(number=1, name="Fetch sources", status="completed", conclusion="success",
-                     started_at=BASE_TIME, completed_at=BASE_TIME + timedelta(seconds=10)),
-        GitHubStepV1(number=2, name="Compile", status="completed", conclusion="success",
-                     started_at=BASE_TIME + timedelta(seconds=10), completed_at=BASE_TIME + timedelta(seconds=60)),
-    ]})
-    observation = JogJobTelemetryV1(
-        job_id=42, run_attempt=attempt, size="jog-8vcpu", billed_seconds=60, billed_cost_usd=Decimal("0.0044"),
-        steps=[
-            JogStepResourcesV1(step_number=1, measured_seconds=10, avg_cores=4, peak_cores=7.9),
-            JogStepResourcesV1(step_number=2, measured_seconds=40, avg_cores=3, peak_cores=4),
-        ],
-    )
-    report = _make_report(
-        [job],
-        allocations={42: RunnerCpuAllocation(pool="jog-8vcpu", cores=8, occupied_seconds=60, covered_seconds=50,
-                                            used_core_seconds=160, peak_sampled_cores=7.9)},
-        extensions={PROVIDER_EXTENSION: {"jog": JogEvidence(jobs={42: observation}).model_dump(mode="json")}},
-    )
-    section = _details_block(render_markdown(report), "Runner sizing")
-    assert ("| Build Fetch sources | 4.0 / 8 | 7.9 |" in section) is (attempt == 1)
-    assert ("| Build Compile | 3.0 / 8 | 4.0 |" in section) is (attempt == 1)
-    assert "83% CPU sample coverage" in section
-    assert "Tests averaged" not in section and "lower cost" not in section
-
-    # A wrapper may run pytest. Only the matching VM can qualify the step or establish job overhead.
-    pool = ShardPoolMeasurement(
-        run_id=RUN_ID, run_attempt=RUN_ATTEMPT, head_sha=HEAD_SHA, pool="test:1-2", job="test",
-        runner_name=job.runner_name, started_at=BASE_TIME + timedelta(seconds=12),
-        completed_at=BASE_TIME + timedelta(seconds=57), configured_shards=2, activity=WorkloadActivity.PYTEST,
-        shards=[
-            ShardInterval(index=1, start_seconds=0, end_seconds=20, exit_code=0, pytest_seconds=15),
-            ShardInterval(index=2, start_seconds=0, end_seconds=45, exit_code=0, pytest_seconds=40),
-        ],
-    )
-    proven = render_markdown(report.model_copy(update={"measurements": [pool]}))
-    assert ("Compile (includes pytest)" in proven) is (attempt == 1)
-    assert "up to 20% faster" in _details_block(proven, "Shard balance")
-    wrong_runner = pool.model_copy(update={"runner_name": "someone-else", "pool": "Build:1-2"})
-    mismatch = render_markdown(report.model_copy(update={"measurements": [wrong_runner]}))
-    assert "includes pytest" not in mismatch
-    assert "faster" not in _details_block(mismatch, "Shard balance")

@@ -1,7 +1,8 @@
 """Explanations from the planner. Only verified reuse measurements establish proof."""
 
 import re
-from typing import TYPE_CHECKING, Annotated, Literal, Self
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeVar
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
@@ -10,9 +11,10 @@ from ci_esta.measurements import ReuseMeasurement
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.github import GitHubActionsClient
-    from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1
+    from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1, ObservedJobV1
     from ci_esta.measurements import ExecutionMeasurement
 
+Job = TypeVar("Job", "GitHubJobV1", "ObservedJobV1")
 LANES_EXTENSION = "ci-esta/lanes/v1"
 Code = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,79}$")]
 Name = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[^\r\n]+$")]
@@ -67,6 +69,12 @@ class LaneRecord(BaseModel):
         return self
 
 
+def lane_jobs(name: str, jobs: Sequence[Job]) -> list[Job]:
+    """The jobs that carry a planned lane. A skipped reusable workflow never expands: GitHub lists only its caller."""
+    return [job for job in jobs if job.name == name] or [
+        job for job in jobs if job.conclusion == "skipped" and name.startswith(f"{job.name} / ")]
+
+
 def read_lane_record(
     client: "GitHubActionsClient", run: "GitHubRunV1", jobs: list["GitHubJobV1"],
     measurements: list["ExecutionMeasurement"],
@@ -92,7 +100,7 @@ def read_lane_record(
         accepted = []
         for lane in record.lanes:
             # While planning, future jobs may not yet appear in GitHub's list.
-            if run.status == "completed" and job_family(lane.job_name) not in known_jobs:
+            if run.status == "completed" and job_family(lane.job_name) not in known_jobs and not lane_jobs(lane.job_name, jobs):
                 continue
             related = [p for p in proof if p.lane == lane.key or job_family(p.job) == job_family(lane.job_name)]
             if not lane.source:

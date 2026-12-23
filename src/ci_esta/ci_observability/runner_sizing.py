@@ -4,8 +4,7 @@ Concurrent telemetry, phase-extraction, and sizing engines supply structured evi
 via ``report.extensions["ci-esta.runner-sizing"]`` (``RunnerSizingEvidenceV1``).
 This module owns sticky presentation ONLY: it stays independent of runner-provider
 catalogs and pricing engines, enforces the P=10% unrounded net-gain gate and
-failure/OOM guards, and renders a pure factual fallback from generic ``cpu_allocation``
-observations when no sizing-owner opportunity is available.
+failure/OOM guards, and draws plain ``cpu_allocation`` measurements when there is no advice.
 """
 
 from __future__ import annotations
@@ -21,13 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ci_esta.ci_observability import markdown
 from ci_esta.ci_observability._bars import percent_bar, short_job_name
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
-from ci_esta.ci_observability.providers import evidence_jobs, read_evidence
-from ci_esta.ci_observability.workload import JobWorkload, workload_jobs
-from ci_esta.measurements import WorkloadActivity
+from ci_esta.ci_observability.providers import read_evidence
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.models import CiObservabilityReportV1, ObservedJobV1
-    from ci_esta.ci_observability.providers import JobEvidence
 
 RUNNER_SIZING_EXTENSION = "ci-esta.runner-sizing"
 
@@ -42,24 +38,15 @@ MIN_COMPLETE_COVERAGE_RATIO = 0.5
 #: Peak-to-reserved ratio at or above which a phase/job is near its CPU ceiling.
 NEAR_LIMIT_PEAK_RATIO = 0.85
 
-#: Sustained average-to-reserved ratio at or above which a job/phase is clearly well-utilized
-#: even when its peak is also near the ceiling.
-HIGH_AVG_UTILIZATION_RATIO = 0.65
-
-#: Average-to-reserved ratio at or above which a job/phase is well-utilized.
-WELL_UTILIZED_AVG_RATIO = 0.5
-
 JobIdentity = tuple[Literal["id"], int] | tuple[Literal["name"], str]
 
 
 @dataclass(frozen=True)
 class _CollectedSizingInputs:
     phases: list[PhaseCpuSummaryV1]
-    earlier_jobs: list[ObservedJobV1]
     latest_jobs: list[ObservedJobV1]
     opportunities: list[SizingOpportunityV1]
     kills_by_job: dict[int, int]
-    provider_jobs: dict[int, JobEvidence]
     ambiguous: set[str]
 
 
@@ -190,55 +177,6 @@ def _format_cores(value: float) -> str:
     return f"{value:g}"
 
 
-def _format_cpu_ratio(avg: float | None, reserved: float) -> str:
-    reserved_text = _format_cores(reserved)
-    return f"{avg:.1f} / {reserved_text}" if avg is not None else f"unknown / {reserved_text}"
-
-
-def _format_peak(peak: float | None) -> str:
-    return f"{peak:.1f}" if peak is not None else "unknown"
-
-
-def _native_rows(job: ObservedJobV1, evidence: JobEvidence, workload: JobWorkload | None) -> list[PhaseCpuSummaryV1]:
-    """Show the longest measured step and peak CPU step without guessing their purpose."""
-    allocation = job.cpu_allocation
-    if (
-        allocation is None
-        or evidence.job_id != job.job_id
-        or evidence.run_attempt != job.run_attempt
-        or evidence.source_run_id != job.source_run_id
-    ):
-        return []
-    steps = {step.number: step for step in job.steps if step.conclusion == "success" and step.wall_seconds}
-    measured = [row for row in evidence.step_resources() if row.step_number in steps and row.measured_seconds > 0]
-    if not measured:
-        return []
-    longest = max(measured, key=lambda row: row.measured_seconds)
-    busiest = max(measured, key=lambda row: row.peak_cores or 0.0)
-    if longest is busiest or busiest.peak_cores is None:
-        return []
-    # CPU describes the whole step, even if a proven operation filled only part of it.
-    labels = {step.number: step.name[:120] or f"Step {step.number}" for step in steps.values()}
-    if workload is not None and workload.run_attempt == job.run_attempt:
-        for step in workload.steps:
-            if step.step_number not in labels or step.activity in (None, WorkloadActivity.SHARD_PROCESSES):
-                continue
-            name = labels[step.step_number]
-            activity = step.activity.value.replace("_", " ")
-            if activity not in name.casefold():
-                labels[step.step_number] = f"{name[:90]} (includes {activity})"
-    return [
-        PhaseCpuSummaryV1(
-            job_id=job.job_id, job_name=job.name, run_attempt=_effective_attempt(job),
-            phase=labels[row.step_number],
-            pool=allocation.pool, reserved_cores=allocation.cores,
-            avg_cores=row.avg_cores, peak_cores=row.peak_cores,
-            covered_seconds=row.measured_seconds, occupied_seconds=steps[row.step_number].wall_seconds,
-        )
-        for row in (longest, busiest)
-    ]
-
-
 def _ambiguous_names(jobs: list[ObservedJobV1], phases: list[PhaseCpuSummaryV1]) -> set[str]:
     """Job names shared by 2+ distinct job IDs (e.g. matrix entries or retries) cannot match by name."""
     ids_by_name: dict[str, set[int]] = {}
@@ -341,27 +279,8 @@ def _is_eligible_opportunity(
     return True
 
 
-def _factual_finding(phase: PhaseCpuSummaryV1, *, suppressed_opportunity: bool = False) -> str:
-    if phase.failed:
-        return "Job failed (sizing withheld)"
-    if phase.avg_cores is None and phase.peak_cores is None:
-        return "CPU usage unknown"
-    ratio = _coverage_ratio(phase)
-    if ratio is not None and ratio < MIN_COMPLETE_COVERAGE_RATIO:
-        return f"Sparse samples ({ratio:.0%} coverage)"
-    if phase.avg_cores is None or phase.peak_cores is None:
-        return "Partial CPU data"
-    if phase.note and not suppressed_opportunity:
-        return phase.note
-    if phase.peak_cores > phase.reserved_cores:
-        return "Burst above reservation"
-    if phase.avg_cores >= phase.reserved_cores * HIGH_AVG_UTILIZATION_RATIO:
-        return "Well-utilized"
-    if phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO:
-        return "Peak near limit"
-    if phase.avg_cores >= phase.reserved_cores * WELL_UTILIZED_AVG_RATIO:
-        return "Well-utilized"
-    return "Measured"
+def _near_limit(phase: PhaseCpuSummaryV1) -> bool:
+    return phase.peak_cores is not None and phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO
 
 
 def _opportunity_finding(opp: SizingOpportunityV1) -> str:
@@ -382,79 +301,6 @@ def _opportunity_finding(opp: SizingOpportunityV1) -> str:
     return f"{format_up_to_pct(opp.estimated_net_gain_pct)} net gain ({qualifier})"
 
 
-def _phase_finding(
-    phase: PhaseCpuSummaryV1,
-    opp: SizingOpportunityV1 | None,
-    *,
-    eligible: bool,
-    is_failed: bool,
-    memory_kills: int,
-    has_other_low_phase: bool,
-) -> str:
-    if is_failed:
-        return "Job failed (sizing withheld)"
-    if memory_kills > 0:
-        return f"{memory_kills} OOM {'kill' if memory_kills == 1 else 'kills'} (sizing withheld)"
-    if phase.avg_cores is None and phase.peak_cores is None:
-        return "CPU usage unknown"
-    if opp is not None and eligible:
-        # In multi-phase jobs (e.g. setup peaking near ceiling alongside a low-CPU phase),
-        # keep the high-peak phase factual while attaching the opportunity to the low phase.
-        if (
-            has_other_low_phase
-            and phase.peak_cores is not None
-            and phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO
-        ):
-            return phase.note or "Peak near limit"
-        return _opportunity_finding(opp)
-    return _factual_finding(phase, suppressed_opportunity=opp is not None and not eligible)
-
-
-def _concise_measurement_for_job(phases: list[PhaseCpuSummaryV1]) -> str:
-    """Summarize measured CPU for one job using only explicit subjects or literal phase labels."""
-    measured = [item for item in phases if item.avg_cores is not None or item.peak_cores is not None]
-    if not measured:
-        return ""
-    if len(measured) == 1:
-        row = measured[0]
-        reserved = _format_cores(row.reserved_cores)
-        subject = row.subject or row.label
-        if row.avg_cores is not None and row.peak_cores is not None:
-            return f"{subject} averaged {row.avg_cores:.1f} of {reserved} CPUs · peaked at {row.peak_cores:.1f}"
-        if row.avg_cores is not None:
-            return f"{subject} averaged {row.avg_cores:.1f} of {reserved} CPUs"
-        assert row.peak_cores is not None
-        return f"{subject} peaked at {row.peak_cores:.1f} of {reserved} CPUs"
-    with_avg = [item for item in measured if item.avg_cores is not None]
-    primary = min(with_avg, key=lambda item: (item.avg_cores or 0.0, item.label)) if with_avg else measured[0]
-    with_peak = [item for item in measured if item.peak_cores is not None]
-    peak_phase = max(with_peak, key=lambda item: (item.peak_cores or 0.0, item.label)) if with_peak else None
-    reserved = _format_cores(primary.reserved_cores)
-    parts: list[str] = []
-    if primary.avg_cores is not None:
-        subject = primary.subject or primary.label
-        parts.append(f"{subject} averaged {primary.avg_cores:.1f} of {reserved} CPUs")
-    if peak_phase is not None and peak_phase.peak_cores is not None:
-        if peak_phase is not primary and peak_phase.phase:
-            parts.append(f"{peak_phase.phase} peaked at {peak_phase.peak_cores:.1f}")
-        else:
-            parts.append(f"peaked at {peak_phase.peak_cores:.1f}")
-    return " · ".join(parts)
-
-
-def _concise_title_metric(opp: SizingOpportunityV1, job_phases: list[PhaseCpuSummaryV1]) -> str:
-    if opp.supported_cost_saving_pct is not None and meets_opportunity_threshold(opp.supported_cost_saving_pct):
-        base = f"{format_up_to_pct(opp.supported_cost_saving_pct)} lower cost"
-        return f"{base} (equal-time)" if opp.basis == SavingsBasis.EQUAL_TIME_PRICE else base
-    with_avg = [item for item in job_phases if item.avg_cores is not None]
-    if with_avg:
-        low = min(with_avg, key=lambda item: (item.avg_cores or 0.0, item.label))
-        assert low.avg_cores is not None
-        return f"{low.avg_cores:.1f} / {_format_cores(low.reserved_cores)} avg CPUs"
-    assert opp.estimated_net_gain_pct is not None
-    return f"{format_up_to_pct(opp.estimated_net_gain_pct)} net gain"
-
-
 def _collect_inputs(
     jobs: list[ObservedJobV1],
     report: CiObservabilityReportV1 | None,
@@ -468,7 +314,6 @@ def _collect_inputs(
     )
     latest_jobs = [job for job in jobs if _effective_attempt(job) == latest_attempt]
     latest_allocated = [job for job in allocated if _effective_attempt(job) == latest_attempt]
-    earlier_allocated = [job for job in allocated if _effective_attempt(job) != latest_attempt]
 
     latest_job_ids = {job.job_id for job in latest_jobs}
     providers = read_evidence(report) if report else []
@@ -541,11 +386,9 @@ def _collect_inputs(
 
     return _CollectedSizingInputs(
         phases=phases,
-        earlier_jobs=earlier_allocated,
         latest_jobs=latest_jobs,
         opportunities=opportunities,
         kills_by_job=kills_by_job,
-        provider_jobs=evidence_jobs(providers),
         ambiguous=ambiguous,
     )
 
@@ -568,157 +411,6 @@ def _phases_for_opportunity(
         ]
         return matches[0] if len(matches) == 1 else []
     return phases_by_identity.get(("name", lowered), [])
-
-
-def _summarize_headline(
-    phases: list[PhaseCpuSummaryV1],
-    phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]],
-    eligible_opps: list[SizingOpportunityV1],
-    failed_phase_identities: set[JobIdentity],
-    ambiguous: set[str],
-    total_ooms: int,
-    seam: RunnerSizingEvidenceV1 | None,
-) -> tuple[str, str]:
-    measured_phases = [item for item in phases if item.avg_cores is not None or item.peak_cores is not None]
-    if eligible_opps:
-        top = eligible_opps[0]
-        top_phases = _phases_for_opportunity(top, phases_by_identity, ambiguous)
-        subject = f"{top.job_name} (+{len(eligible_opps) - 1} more)" if len(eligible_opps) > 1 else top.job_name
-        title = f"Runner sizing · 🟡 {subject} · {_concise_title_metric(top, top_phases)}"
-        subtitle = (
-            (seam.headline_detail if seam and seam.headline_detail else None)
-            or top.summary_measurement
-            or _concise_measurement_for_job(top_phases)
-            or f"{top.job_name} sizing opportunity"
-        )
-        return title, subtitle
-    if total_ooms > 0:
-        return (
-            "Runner sizing · 🔴 OOM observed",
-            f"{total_ooms} OOM {'kill' if total_ooms == 1 else 'kills'} observed · downsizing withheld",
-        )
-    if not measured_phases:
-        unique_jobs = len({phase.identity for phase in phases})
-        pools = sorted({phase.pool for phase in phases if phase.pool})
-        pool_text = f" ({', '.join(pools[:3])})" if pools else ""
-        return (
-            "Runner sizing · ⚪ No CPU telemetry",
-            f"Reserved across {unique_jobs} {'job' if unique_jobs == 1 else 'jobs'}{pool_text} · CPU usage unknown",
-        )
-    if all(phase.identity in failed_phase_identities for phase in measured_phases):
-        first = measured_phases[0]
-        lead = _concise_measurement_for_job(phases_by_identity.get(first.identity, [first]))
-        subtitle = f"{lead} · sizing withheld on failure" if lead else "Sizing withheld on failed run"
-        return "Runner sizing · ⚪ Failed run", subtitle
-
-    well_utilized = not failed_phase_identities and all(
-        (coverage := _coverage_ratio(item)) is not None and coverage >= MIN_COMPLETE_COVERAGE_RATIO
-        and item.avg_cores is not None
-        and item.avg_cores >= item.reserved_cores * WELL_UTILIZED_AVG_RATIO
-        for item in phases
-    )
-    title = "Runner sizing · 🟢 Well-utilized" if well_utilized else "Runner sizing · ⚪ Measured"
-    if seam and seam.headline_detail:
-        return title, seam.headline_detail
-    lead = max(measured_phases, key=lambda item: (item.avg_cores or 0.0, item.peak_cores or 0.0, item.label))
-    return title, _concise_measurement_for_job(phases_by_identity.get(lead.identity, [lead]))
-
-
-def _render_diagnostics(
-    phases: list[PhaseCpuSummaryV1],
-    earlier_jobs: list[ObservedJobV1],
-    *,
-    used_equal_time: bool,
-) -> list[str]:
-    notes: list[str] = []
-    pools_seen: dict[str, set[str]] = {}
-    for phase in phases:
-        if phase.pool:
-            pools_seen.setdefault(phase.pool, set()).add(_format_cores(phase.reserved_cores))
-    all_have_coverage = bool(phases) and all(
-        phase.occupied_seconds is not None and phase.covered_seconds is not None for phase in phases
-    )
-    diag_parts: list[str] = []
-    if pools_seen:
-        formatted = [
-            f"{markdown.code(pool)} ({'/'.join(sorted(cores))} CPUs)"
-            for pool, cores in sorted(pools_seen.items())
-        ]
-        diag_parts.append("Pools: " + ", ".join(formatted))
-    if all_have_coverage:
-        occupied_total = sum(phase.occupied_seconds or 0.0 for phase in phases)
-        covered_total = sum(
-            min(phase.covered_seconds or 0.0, phase.occupied_seconds or 0.0) for phase in phases
-        )
-        if occupied_total > 0:
-            diag_parts.append(f"{covered_total / occupied_total:.0%} CPU sample coverage")
-    elif any(phase.covered_seconds is not None or phase.occupied_seconds is not None for phase in phases):
-        diag_parts.append("CPU sample coverage partial")
-    if diag_parts:
-        notes.append(" · ".join(diag_parts) + ".")
-    if used_equal_time:
-        notes.append(
-            "Equal-time price scenarios compare list rates at unchanged runtime; "
-            "actual savings depend on runtime changes and memory headroom."
-        )
-    if earlier_jobs:
-        earlier_items = []
-        for job in earlier_jobs[:5]:
-            alloc = job.cpu_allocation
-            assert alloc is not None
-            avg = (
-                f"{alloc.used_core_seconds / alloc.covered_seconds:.1f} / {_format_cores(alloc.cores)}"
-                if alloc.covered_seconds > 0 and alloc.used_core_seconds is not None
-                else f"unknown / {_format_cores(alloc.cores)}"
-            )
-            earlier_items.append(f"{markdown.code(job.name)} (attempt {_effective_attempt(job)}, {avg} avg)")
-        extra = f" (+{len(earlier_jobs) - 5} more)" if len(earlier_jobs) > 5 else ""
-        notes.append("Earlier attempts excluded from sizing summary: " + ", ".join(earlier_items) + extra + ".")
-    return ["", *notes] if notes else []
-
-
-def _render_phase_rows(
-    phases: list[PhaseCpuSummaryV1],
-    phases_by_identity: dict[JobIdentity, list[PhaseCpuSummaryV1]],
-    opp_by_id: dict[int, SizingOpportunityV1],
-    opp_by_name_only: dict[str, SizingOpportunityV1],
-    eligible_identities: set[JobIdentity],
-    failed_phase_identities: set[JobIdentity],
-    kills_by_job: dict[int, int],
-    kills_unambiguous_names: dict[str, int],
-    ambiguous: set[str],
-) -> tuple[list[str], bool]:
-    rows: list[str] = [
-        "| Job phase | Avg / reserved | Peak | Finding |",
-        "| --- | ---: | ---: | --- |",
-    ]
-    used_equal_time = False
-    for phase in phases:
-        opp = _match_opportunity(phase, opp_by_id, opp_by_name_only, ambiguous)
-        is_eligible = opp is not None and opp.identity in eligible_identities
-        is_failed = phase.identity in failed_phase_identities
-        job_group = phases_by_identity.get(phase.identity, [phase])
-        has_other_low_phase = any(
-            sibling is not phase
-            and (sibling.peak_cores is None or sibling.peak_cores < sibling.reserved_cores * NEAR_LIMIT_PEAK_RATIO)
-            for sibling in job_group
-        )
-        kills = _phase_memory_kills(phase, kills_by_job, kills_unambiguous_names, ambiguous)
-        finding = _phase_finding(
-            phase,
-            opp,
-            eligible=is_eligible,
-            is_failed=is_failed,
-            memory_kills=kills,
-            has_other_low_phase=has_other_low_phase,
-        )
-        if is_eligible and opp is not None and opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
-            used_equal_time = True
-        rows.append(
-            f"| {markdown.plain_cell(phase.label)} | {_format_cpu_ratio(phase.avg_cores, phase.reserved_cores)} | "
-            f"{_format_peak(phase.peak_cores)} | {markdown.plain_cell(finding)} |"
-        )
-    return rows, used_equal_time
 
 
 @dataclass(frozen=True)
@@ -805,60 +497,6 @@ def _evaluate_sizing(
     )
 
 
-def render_runner_sizing(
-    jobs: list[ObservedJobV1],
-    *,
-    report: CiObservabilityReportV1 | None = None,
-    sizing: RunnerSizingEvidenceV1 | None = None,
-) -> list[str]:
-    """Render the closed ``Runner sizing`` details section when CPU evidence exists."""
-    seam = sizing if sizing is not None else (read_runner_sizing_evidence(report) if report is not None else None)
-    state = _evaluate_sizing(jobs, report, seam)
-    collected = state.collected
-    if not collected.phases and not collected.earlier_jobs:
-        return []
-
-    title, subtitle = _summarize_headline(
-        collected.phases,
-        state.phases_by_identity,
-        state.eligible_opps,
-        state.failed_phase_identities,
-        collected.ambiguous,
-        sum(collected.kills_by_job.values()),
-        seam,
-    )
-    # Select detail rows only after sizing. Two highlighted steps must never
-    # replace a job's full duration in coverage or savings calculations.
-    jobs_by_id = {job.job_id: job for job in collected.latest_jobs}
-    workloads = workload_jobs(report) if report is not None and collected.provider_jobs else {}
-    display_rows = []
-    for phase in collected.phases:
-        job_id = phase.job_id
-        if (
-            phase.phase is None and job_id is not None and job_id in jobs_by_id and job_id in collected.provider_jobs
-            and phase.identity not in state.failed_phase_identities and job_id not in collected.kills_by_job
-            and not _match_opportunity(phase, state.opp_by_id, state.opp_by_name_only, collected.ambiguous)
-        ):
-            native = _native_rows(jobs_by_id[job_id], collected.provider_jobs[job_id], workloads.get(job_id))
-            if native:
-                display_rows.extend(native)
-                continue
-        display_rows.append(phase)
-    details, used_equal_time = _render_phase_rows(
-        display_rows,
-        state.phases_by_identity,
-        state.opp_by_id,
-        state.opp_by_name_only,
-        state.eligible_identities,
-        state.failed_phase_identities,
-        collected.kills_by_job,
-        state.kills_unambiguous_names,
-        collected.ambiguous,
-    )
-    details += _render_diagnostics(collected.phases, collected.earlier_jobs, used_equal_time=used_equal_time)
-    return [markdown.report_section(title, [subtitle], details)]
-
-
 def render_cpu_diagnostics(
     report: CiObservabilityReportV1,
     *,
@@ -873,7 +511,7 @@ def render_cpu_diagnostics(
     seam = sizing if sizing is not None else read_runner_sizing_evidence(report)
     state = _evaluate_sizing(report.billing_jobs, report, seam)
     collected = state.collected
-    if not collected.phases and not collected.earlier_jobs:
+    if not collected.phases:
         return []
 
     measured = [p for p in collected.phases if p.avg_cores is not None or p.peak_cores is not None]
@@ -906,12 +544,10 @@ def render_cpu_diagnostics(
         is_failed = phase.identity in state.failed_phase_identities
         kills = _phase_memory_kills(phase, collected.kills_by_job, state.kills_unambiguous_names, collected.ambiguous)
         ratio = _coverage_ratio(phase)
-        job_group = state.phases_by_identity.get(phase.identity, [phase])
-        has_other_low_phase = any(
-            sibling is not phase
-            and (sibling.peak_cores is None or sibling.peak_cores < sibling.reserved_cores * NEAR_LIMIT_PEAK_RATIO)
-            for sibling in job_group
-        )
+        near_limit = _near_limit(phase)
+        # Advice about a job goes to its quiet phase, never to the setup that filled the machine.
+        advised = is_eligible and not (
+            near_limit and any(not _near_limit(other) for other in state.phases_by_identity[phase.identity]))
 
         # Put row-specific exceptions beside the job name; never repeat missing-peak boilerplate.
         inline_tags: list[str] = []
@@ -924,25 +560,14 @@ def render_cpu_diagnostics(
         elif kills > 0:
             bar_kind = "fail"
             inline_tags.append(f"{kills} OOM {'kill' if kills == 1 else 'kills'}")
-        elif is_eligible and opp is not None:
+        elif advised and opp is not None:
             if opp.basis == SavingsBasis.EQUAL_TIME_PRICE:
                 used_equal_time = True
             bar_kind = "warn"
-            sub_parts.append(
-                markdown.plain_cell(
-                    _phase_finding(
-                        phase,
-                        opp,
-                        eligible=True,
-                        is_failed=False,
-                        memory_kills=0,
-                        has_other_low_phase=has_other_low_phase,
-                    )
-                )
-            )
+            sub_parts.append(markdown.plain_cell(_opportunity_finding(opp)))
         elif ratio is not None and ratio < MIN_COMPLETE_COVERAGE_RATIO:
             bar_kind = "warn"
-        elif phase.peak_cores is not None and phase.peak_cores >= phase.reserved_cores * NEAR_LIMIT_PEAK_RATIO:
+        elif near_limit:
             bar_kind = "warn"
             inline_tags.append("near CPU limit")
         else:
@@ -1003,7 +628,8 @@ def render_cpu_diagnostics(
         if occ_total > 0:
             notes.append(
                 f"Sample coverage: {cov_total / occ_total:.0%} "
-                f"({format_seconds(cov_total)} of {format_seconds(occ_total)} occupied across {len(collected.phases)} jobs)."
+                f"({format_seconds(cov_total)} of {format_seconds(occ_total)} occupied across {len(collected.phases)} "
+                f"{'job' if len(collected.phases) == 1 else 'jobs'})."
             )
     if used_equal_time:
         notes.append(

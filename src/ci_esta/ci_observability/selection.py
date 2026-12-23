@@ -24,7 +24,7 @@ from pytest_selective.impact_models import (
 )
 
 from ci_esta.ci_observability import markdown
-from ci_esta.ci_observability.brand import SELECTIVE_URL, Badge, quantity
+from ci_esta.ci_observability.brand import SELECTIVE_URL
 from ci_esta.ci_observability.enrichment.primitives import format_seconds
 from ci_esta.ci_observability.models import SelectionSectionV1
 
@@ -108,25 +108,14 @@ def _expander(summary_html: str, worth_opening: bool, body: list[str]) -> list[s
     return [f"<details><summary>{title}</summary>", "", *body, "", "</details>", ""]
 
 
-def _test_share(section: SelectionSectionV1) -> float | None:
-    """This run's test time as a share of the full-suite baseline; 1.0 for a full suite."""
-    test_seconds = section.pytest.total_test_seconds if section.pytest else None
-    baseline = section.baseline_test_seconds
-    if section.explanation.full_suite:
-        return 1.0
-    if baseline is None or test_seconds is None:
+def _compared(section: SelectionSectionV1) -> str | None:
+    """A partial run's test time against the full suite's, which it can exceed."""
+    seconds, baseline = section.pytest.total_test_seconds if section.pytest else None, section.baseline_test_seconds
+    if section.explanation.full_suite or not baseline or seconds is None:
         return None
-    return test_seconds / baseline
-
-
-def _saved(share: float | None) -> str | None:
-    return None if share is None else f"{max(0, round((1 - share) * 100))}%"
-
-
-def badges(section: SelectionSectionV1) -> list[Badge]:
-    """The sticky's badges for file selection: what ran, and the saving when there is a baseline."""
-    explanation = section.explanation
-    return [quantity("selected", explanation.selected, explanation.total, "files")]
+    percent = abs(round((seconds / baseline - 1) * 100))
+    change = "the same" if seconds == baseline else f"{f'{percent}%' if percent else 'less than 1%'} {'more' if seconds > baseline else 'less'}"
+    return f"{change} summed test time ({format_seconds(seconds)} against {format_seconds(baseline)})"
 
 
 def _one_funnel(explanation: SelectionExplanation) -> bool:
@@ -274,7 +263,7 @@ def _why(explanation: SelectionExplanation) -> list[str]:
     if not explanation.selected or (_one_funnel(explanation) and len(explanation.routes) == 1):
         # Nothing to explain, or the takeaway already names the one route and its path.
         return []
-    summary = f"Why {'all' if explanation.full_suite else 'these'} {_count(explanation.selected)} tests?"
+    summary = f"Why {'all' if explanation.full_suite else 'these'} {_count(explanation.selected)} test files?"
     funnel = explanation.top_funnel
     carried = max(
         (max(change.hub_tests if _named_hub(change) else 0, _floor_adds(change)) for change in explanation.changes),
@@ -443,7 +432,7 @@ def _reference_note(section: SelectionSectionV1, repository: str | None) -> list
         return []
     if not references:
         return [
-            "<sub>Saved needs a full-suite reference, and this repository has none yet: one is recorded from "
+            "<sub>Comparing test time needs a full-suite reference, and this repository has none yet: one is recorded from "
             "each green run whose change reaches every test.</sub>",
             "",
         ]
@@ -455,7 +444,7 @@ def _reference_note(section: SelectionSectionV1, repository: str | None) -> list
     if repository:
         run = f"[{run}](https://github.com/{repository}/actions/runs/{newest.run_id})"
     return [
-        f"<sub>Saved is against {runs} (newest: {run}, {newest.recorded_at:%Y-%m-%d}): "
+        f"<sub>Compared with {runs} (newest: {run}, {newest.recorded_at:%Y-%m-%d}): "
         f"{format_seconds(baseline)} test time, {format_seconds(wall)} wall.</sub>",
         "",
     ]
@@ -467,10 +456,10 @@ def render_selection_section(section: SelectionSectionV1, repository: str | None
     reason = "; ".join(explanation.selection_reasons)
     if not reason and explanation.forced_full:
         reason = "Full suite requested; the producer did not record the trigger"
-    summary = badges(section)[0].summary
-    saved = _saved(_test_share(section))
-    if saved is not None and not explanation.full_suite:
-        summary += f" · {saved} less summed test time"
+    summary = f"{explanation.selected:,} / {explanation.total:,} files selected"
+    compared = _compared(section)
+    if compared:
+        summary += f" · {compared}"
     graph = "wider" if explanation.graph_widened else "narrower" if explanation.graph_narrowed else "unchanged"
     lines = [
         f"#### 🎯 Test selection · by [pytest-selective]({SELECTIVE_URL})",
@@ -487,7 +476,7 @@ def render_selection_section(section: SelectionSectionV1, repository: str | None
         "They do not isolate the effect of selection and must not be added to other savings estimates.",
     ]
     note = "Plan before evidence reuse"
-    if saved is not None and not explanation.full_suite:
+    if compared:
         note += " · time compared with full-suite reference"
     if reason:
         note = f"{reason}. {note}"

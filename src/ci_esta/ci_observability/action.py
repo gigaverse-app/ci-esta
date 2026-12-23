@@ -38,11 +38,9 @@ from ci_esta.ci_observability.models import (
     RepositorySignalV1,
     RunnerSkuRateV1,
     StickyPhase,
-    StickySnapshotV1,
 )
-from ci_esta.ci_observability.prediction import Prediction, fetch_prediction
+from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction, fetch_prediction
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
-from ci_esta.ci_observability.publication import render_update
 from ci_esta.ci_observability.report import (
     _runner_cost,
     build_report,
@@ -360,6 +358,22 @@ def _publisher_job_id(config: ActionConfig, jobs: list[GitHubJobV1]) -> int | No
     return matches[0].id if len(matches) == 1 and matches[0].status == "in_progress" else None
 
 
+def _usual_time(client: GitHubActionsClient, config: ActionConfig, run: GitHubRunV1) -> dict[str, JsonValue]:
+    """How long recent passing runs of this workflow took, for the board to state or compare with."""
+    started = run.run_started_at if run.run_attempt > 1 and run.run_started_at else run.created_at
+    workflow = run.workflow_id or (Path(run.path).name if run.path else None)
+    gates = tuple(gate.job_name for gate in config.gate_selectors if isinstance(gate, ActionsJobGateSelectorV1) and gate.job_name)
+    if any(isinstance(gate, CommitStatusGateSelectorV1) for gate in config.gate_selectors):
+        usual = Prediction(reason="a commit status is required, and its earlier times are not recorded")
+    elif len(gates) < len(config.gate_selectors):
+        usual = Prediction(reason="a required check is named by its runner, and earlier runs are not recorded that way")
+    elif workflow is None:
+        usual = Prediction(reason="workflow unknown")
+    else:
+        usual = fetch_prediction(client, workflow=workflow, target_started_at=started, required_gate_names=gates, exclude_run_id=run.id)
+    return usual.model_dump(mode="json")
+
+
 def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed_at: datetime) -> None:
     """The start job has no dependency on planning. Plan runs after all planners."""
     if not config.post_sticky or config.pull_request_number is None:
@@ -370,48 +384,24 @@ def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed
             or config.sticky_workflow and source.name != config.sticky_workflow):
         return
 
-    phase = config.sticky_phase
-    assert phase is not None
-    record = selection = None
-    if phase == StickyPhase.PLAN:
+    jobs: list[GitHubJobV1] = []
+    selection, measurements, unproven = None, [], []
+    extensions = {PREDICTION_EXTENSION: _usual_time(client, config, source)}
+    if config.sticky_phase == StickyPhase.PLAN:
         from ci_esta.ci_observability.efficiency import collect_measurements
 
         jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
-        measurements, _ = collect_measurements(client, source, jobs)
-        record = read_lane_record(client, source, jobs, measurements)
+        measurements, unproven = collect_measurements(client, source, jobs)
+        if record := read_lane_record(client, source, jobs, measurements):
+            extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         selection = _test_selection(client, config, source)
-    target_started_at = source.run_started_at if source.run_attempt > 1 and source.run_started_at else source.created_at
-    workflow: int | str | None = source.workflow_id or (Path(source.path).name if source.path else None)
-    gate_names = tuple(
-        selector.job_name
-        for selector in config.gate_selectors
-        if isinstance(selector, ActionsJobGateSelectorV1) and selector.job_name
-    )
-    prediction = (
-        fetch_prediction(
-            client,
-            workflow=workflow,
-            target_started_at=target_started_at,
-            required_gate_names=gate_names,
-            exclude_run_id=source.id,
-        )
-        if workflow is not None
-        else Prediction(reason="workflow unknown")
-    )
-    exceeded = prediction.is_exceeded(run_started_at=target_started_at, observed_at=observed_at)
-    snapshot = StickySnapshotV1(run_id=source.id, run_attempt=source.run_attempt, phase=phase,
-                                completed_gates=0, observed_at=observed_at)
+    report = build_report(
+        repository=config.repository, pull_request_number=config.pull_request_number, run=source, latest_jobs=jobs,
+        billing_jobs=[], commit_statuses=[], gate_selectors=[], observed_at=observed_at, extensions=extensions,
+        test_selection=selection).model_copy(update={"measurements": measurements, "measurement_errors": unproven})
     marker = sticky_marker(config.sticky_key)
-    body = render_update(
-        config.repository,
-        snapshot,
-        marker,
-        record=record,
-        selection=selection,
-        prediction=prediction,
-        exceeded=exceeded,
-    )
-    client.upsert_sticky(config.pull_request_number, marker, body, snapshot, head_sha=source.head_sha)
+    client.upsert_sticky(config.pull_request_number, marker, render_markdown(report, marker, phase=config.sticky_phase),
+                         sticky_snapshot(report, config.sticky_phase), head_sha=source.head_sha)
 
 
 def run(config: ActionConfig, observed_at: datetime) -> int:
@@ -420,7 +410,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                                 workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
     errors: list[str] = []
     reference_to_record: FullSuiteReferenceV1 | None = None
-    run_metadata = record = None
+    run_metadata = None
     if config.sticky_phase in (StickyPhase.START, StickyPhase.PLAN):
         try:
             publish_progress(client, config, observed_at)
@@ -536,6 +526,12 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions = dict(config.extensions)
         extensions.pop(LANES_EXTENSION, None)
         extensions.pop("ci-esta.publisher-job-id", None)
+        extensions.pop("ci-esta.run-conclusion", None)
+        extensions.pop(PREDICTION_EXTENSION, None)
+        if config.post_sticky and config.pull_request_number is not None:
+            extensions[PREDICTION_EXTENSION] = _usual_time(client, config, run_metadata)
+        if run_metadata.conclusion:
+            extensions["ci-esta.run-conclusion"] = run_metadata.conclusion
         if publisher := _publisher_job_id(config, latest_jobs):
             extensions["ci-esta.publisher-job-id"] = publisher
         if record := read_lane_record(client, run_metadata, latest_jobs, measurements):
@@ -634,21 +630,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     collected = perf_counter()
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
-    snapshot = sticky_snapshot(report)
-    cancelled = (run_metadata and run_metadata.conclusion == "cancelled") or any(
-        gate.conclusion == "cancelled" for gate in report.required_gates
-    )
-    if any(gate.conclusion in {"failure", "error", "timed_out"} for gate in report.required_gates) or (
-        cancelled and report.first_failed_job is not None
-    ):
-        markdown = render_markdown(report, marker)
-    elif cancelled:
-        markdown = render_update(config.repository, snapshot, marker, cancelled=True)
-    elif run_metadata and run_metadata.status != "completed" and (not report.latest_attempt_jobs or report.work_pending):
-        snapshot = snapshot.model_copy(update={"phase": StickyPhase.PLAN})
-        markdown = render_update(config.repository, snapshot, marker, record=record)
-    else:
-        markdown = render_markdown(report, marker)
+    markdown = render_markdown(report, marker)
     prometheus = render_prometheus(report)
     _write_outputs(config, report_json, markdown, prometheus)
     if reference_to_record is not None:
@@ -662,7 +644,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 config.pull_request_number,
                 marker,
                 markdown,
-                snapshot,
+                sticky_snapshot(report),
                 head_sha=report.provenance.head_sha,
             )
         except Exception as error:

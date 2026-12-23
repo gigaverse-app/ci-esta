@@ -21,6 +21,7 @@ from ci_esta.ci_observability.models import (
 )
 from ci_esta.ci_observability.report import STICKY_MARKER, sticky_marker
 from ci_esta.cli import main as cli_main
+from tests.ci_observability.run_history_fixtures import usual_run_time  # noqa: F401  (autouse)
 
 from .builders import artifact
 
@@ -271,7 +272,7 @@ def test_the_action_prices_skipped_lanes_against_the_last_full_run(tmp_path: Pat
     assert report.lane_selection.reference == SkippedLaneReferenceV1(
         run_id=REFERENCE_RUN_ID, head_branch="main", jobs=["saleor (3.14)"], runner_seconds=600
     )
-    assert "![selected: 1 / 3 lanes](" in sticky
+    assert "<b>Not selected for this change:</b> " in sticky
     assert "Historical cost of skipped jobs: ≈10 runner-min" in sticky
     assert marker == sticky_marker("CI") and marker in sticky
 

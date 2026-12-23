@@ -690,3 +690,32 @@ def test_lake_build_is_found_however_lean_projects_usually_run_it(tmp_path, step
         "on": "pull_request", "jobs": {"check": {"steps": [step]}},
     }))
     assert audit(tmp_path)["workflows"][0]["jobs"][0]["test_commands"] == expected
+
+
+@pytest.mark.parametrize(("start", "finish", "flagged"), [
+    ("", "", True), ("concurrency: comment-${{ github.ref }}", "", True),
+    ("concurrency: one", "concurrency: {group: two}", True),
+    ("concurrency: comment-${{ github.ref }}", "concurrency: {group: 'comment-${{ github.ref }}', cancel-in-progress: false}", False)])
+def test_staged_comments_without_one_shared_concurrency_group_are_flagged(tmp_path, start, finish, flagged):
+    report = "gigaverse-app/ci-esta/actions/ci-observability@v1"
+    write(tmp_path, ".github/workflows/ci.yml", f"""on: pull_request
+jobs:
+  start:
+    {start}
+    steps: [{{uses: {report}, with: {{sticky-phase: start}}}}]
+  finish:
+    {finish}
+    steps: [{{uses: {report}}}]
+""")
+    found = [item for item in audit(tmp_path)["suggestions"] if item["id"] == "sticky-concurrency"]
+    assert bool(found) is flagged
+    assert not found or found[0]["evidence"] == [".github/workflows/ci.yml"] and "start, finish" in found[0]["advice"]
+
+
+def test_a_single_report_at_the_end_needs_no_concurrency_group(tmp_path):
+    write(tmp_path, ".github/workflows/ci.yml", """on: pull_request
+jobs:
+  finish:
+    steps: [{uses: gigaverse-app/ci-esta/actions/ci-observability@v1}]
+""")
+    assert "sticky-concurrency" not in {item["id"] for item in audit(tmp_path)["suggestions"]}

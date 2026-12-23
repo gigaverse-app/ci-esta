@@ -8,9 +8,8 @@ import pytest
 from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1, RunnerSkuRateV1
 from ci_esta.ci_observability.providers import PLUGINS, PluginRate, parse_plugins
 from ci_esta.ci_observability.report import _runner_cost, build_report, render_markdown
-from ci_esta.ci_observability.work_selection import WorkDecisionV1, WorkSelectionV1
 from tests.ci_observability.builders import RECORDED_AT
-from tests.ci_observability.efficiency_builders import pool, report
+from tests.ci_observability.efficiency_builders import report
 
 
 def priced_report(labels, *, rates=(), public=None, pricing_plugins=()):
@@ -34,7 +33,7 @@ def test_standard_hosted_jobs_have_traceable_list_price_estimates(labels, rate):
     cost = measured.runner_cost
     assert cost.estimated_cost_usd == cost.estimated_rounded_runner_minutes * Decimal(rate)
     assert cost.by_sku[0].sku.startswith("github_20261024_")
-    assert "before included minutes" in render_markdown(measured)
+    assert f"${rate}/m" in render_markdown(measured)
 
 
 def test_public_standard_runners_are_free_when_repository_visibility_is_known():
@@ -129,18 +128,6 @@ def test_official_larger_runner_labels_resolve_without_configuration(label, pric
     assert measured.runner_cost.estimated_cost_usd == Decimal(price) * 3
 
 
-def test_python_execution_uses_measured_shards_before_workflow_jobs():
-    measured = report().model_copy(update={"measurements": [pool()]})
-    assert "![executed: 2 shards]" in render_markdown(measured)
-
-
-def test_admission_without_file_inventory_preserves_observed_execution():
-    measured = report().model_copy(update={"work_selection": WorkSelectionV1(
-        provider="Example", run_id=431, run_attempt=2, head_sha="a" * 40, input_identity="tree",
-        decisions=[WorkDecisionV1(name="tests", decision="run", reason="affected input")])})
-    assert "![executed: 1 job]" in render_markdown(measured)
-
-
 def test_partial_pricing_keeps_the_known_breakdown_and_identifies_the_gap():
     measured = priced_report(["ubuntu-latest"])
     job = measured.billing_jobs[0].model_copy(update={"job_id": 2, "runner_labels": ["custom"]})
@@ -149,22 +136,13 @@ def test_partial_pricing_keeps_the_known_breakdown_and_identifies_the_gap():
     assert cost.unpriced_rounded_runner_minutes == 3
     assert len(cost.by_sku) == 1
     sticky = render_markdown(measured.model_copy(update={"runner_cost": cost}))
-    assert "partial estimate" in sticky
-    assert "actions_linux" in sticky
+    assert "Estimated runner cost: withheld" in sticky
+    assert "| `ubuntu-latest` | GitHub per-minute |" in sticky
 
 
-def test_execution_falls_back_to_started_jobs_with_an_explicit_unit_and_scope():
-    measured = report()
-    job = measured.latest_attempt_jobs[0]
-    skipped = job.model_copy(update={"job_id": 12, "conclusion": "skipped"})
-    queued = job.model_copy(update={"job_id": 13, "status": "queued", "conclusion": None, "started_at": None})
-    old = job.model_copy(update={"job_id": 14, "run_attempt": 1})
-    measured = measured.model_copy(update={"latest_attempt_jobs": [job, skipped, queued, old]})
-    sticky = render_markdown(measured)
-    assert "![executed: 1 job]" in sticky
-    assert "includes setup, checks and reporting" in sticky
-    assert "Shard balance" not in sticky
-    assert "Sharding &amp; runner efficiency" not in sticky
+def test_an_unsharded_run_asks_for_no_shard_instrumentation():
+    sticky = render_markdown(report())
+    assert "Shard process intervals" not in sticky
     assert "publish-shard-measurements" not in sticky
 
 

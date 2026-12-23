@@ -1,4 +1,4 @@
-import re
+import html
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -114,7 +114,7 @@ def test_rerun_excludes_wait_before_attempt_from_critical_path_and_timeline(atte
     assert report.merge_ready_from_creation_seconds == 7331  # Literal historical metric stays available.
     if attempt == 2:
         assert report.workflow_initial_queue_seconds is None  # Rerun-request time is not available.
-        assert "2m 6s to CI gates passed" in render_markdown(report)
+        assert "Timeline (0s → 2m 6s)" in render_markdown(report)
         assert "122m" not in render_markdown(report)
 
 
@@ -224,9 +224,9 @@ def test_runner_cost_is_grouped_and_priced_by_configured_sku() -> None:
     ]
     assert report.runner_cost.unpriced_rounded_runner_minutes == 0
     markdown = render_markdown(report)
-    assert "Estimated runner cost at configured rates: **$0.078**." in markdown
-    assert any(line.endswith("| 5 min | $0.078 |") for line in markdown.splitlines())
-    assert "| linux_8_core | 3 | $0.022 | $0.066 |" in markdown
+    assert "**Estimated runner cost: $0.078**" in markdown
+    assert "<summary>Runners: 3m 2s of runner time, about $0.08 estimated</summary>" in markdown
+    assert "| GitHub per-minute | 3&nbsp;min | $0.022/m | **$0.066** |" in markdown
     assert "ci_estimated_runner_cost_usd" in render_prometheus(report)
 
 
@@ -260,7 +260,7 @@ def test_runner_cost_withholds_total_when_a_timed_job_is_unpriced() -> None:
 
     assert report.runner_cost.estimated_cost_usd is None
     assert report.runner_cost.unpriced_rounded_runner_minutes == 3
-    assert "Exact dollar cost withheld: 3 rounded runner min" in render_markdown(report)
+    assert "Exact total withheld: 3 rounded runner min" in render_markdown(report)
     assert "ci_estimated_runner_cost_usd" not in render_prometheus(report)
 
 
@@ -361,23 +361,19 @@ def test_report_separates_latest_topology_from_all_attempt_runner_cost() -> None
     assert report.longest_latest_job_seconds == 121.0
 
     markdown = render_markdown(report)
-    assert markdown.startswith('<a href="https://github.com/gigaverse-app/ci-esta"><picture>')
-    assert (
-        "| Workflow | CI gates passed | First runner | Longest job | Runner time | Cost |\n"
-        "|:--|--:|--:|:--|--:|--:|\n"
-        f"| {WORKFLOW_NAME} | 2m 15s | after 5s | Build: image · 2m 1s | 6 min | — |\n"
-    ) in markdown
-    # One row per job, named in the left column; orange is the job that finished last before CI gates passed.
-    assert "    section Build image\n    2m 1s :crit, j0, 2000-01-01 00:00:05, 2000-01-01 00:02:06\n" in markdown
-    assert "    section Required gate\n    59s :done, j1, 2000-01-01 00:00:05, 2000-01-01 00:01:04\n" in markdown
-    assert "    section ✅ CI gates passed 2m 15s\n    ✅ :active, m, 2000-01-01 00:02:15, 2000-01-01 00:02:56\n" in markdown
-    assert "| Backend validation |" not in markdown
+    assert "Passed in 2m 15s</h3>" in markdown.splitlines()[0]
+    # One row per job. The text marks the job that finished last before the required checks passed.
+    rows = [line for line in markdown.splitlines() if line.startswith(("| ◆", "| ✓"))]
+    assert ["critical path" in row for row in rows] == [True, False]
+    assert "Build: image" in html.unescape(rows[0]) and "**2m&nbsp;1s**" in rows[0]
+    assert "Required gate" in rows[1] and "**59s**" in rows[1]
+    assert "| Backend validation | success | 2m 15s |" in markdown
     assert "| Required gate | Plan | success |" in markdown
-    assert "| Build: image | unavailable | unavailable | 1 | 61s | 2 | 1s | 59s |" in markdown
+    assert "| Build: image | unavailable | unavailable | 1 | 61s | 2 | 1s | 59s |" in html.unescape(markdown)
     assert "2.0 min (33%)" in markdown
     assert "_pytest: 4271 passed, 0 failed._" in markdown
     assert "_Coverage: 70.5% line\\_rate._" in markdown
-    assert f"[run {RUN_ID}](https://github.com/{REPOSITORY}/actions/runs/{RUN_ID})" in markdown
+    assert f'<a href="https://github.com/{REPOSITORY}/actions/runs/{RUN_ID}">run {RUN_ID}</a>' in markdown
     assert "transitive DAG" in markdown
     assert STICKY_MARKER in markdown
     assert sticky_snapshot(report).completed_gates == 2
@@ -482,12 +478,7 @@ def test_report_separates_overlapping_prior_run_cost_from_current_run() -> None:
 
     markdown = render_markdown(report)
     assert "Estimated runner usage for this run: **3 rounded min**" in markdown
-    assert "**1 prior same-PR/workflow run**" in markdown
-    assert "consumed an estimated **3 rounded min**" in markdown
-    assert "Combined observed estimate: **6 rounded min**" in markdown
-    assert "Combined observed cost from configured rates: **$0.132**" in markdown
-    assert f"[run {PRIOR_RUN_ID}]" in markdown
-    assert "does not expose concurrency-group causality" in markdown
+    assert "Overlapping prior PR runs (not added to this run): 1 run, 1m 21s raw (3 rounded min) ($0.066 est.)." in markdown
 
     metrics = render_prometheus(report)
     assert "ci_overlapping_prior_run_count" in metrics
@@ -549,12 +540,8 @@ def test_active_skipped_reversed_and_missing_gate_data_are_explicit() -> None:
     assert report.latest_attempt_jobs[2].timing_status == "not_timed"
     assert report.latest_attempt_jobs[3].timing_status == "complete"
     assert report.merge_ready_from_creation_seconds is None
-    markdown = render_markdown(report)
-    assert "| gates running |" in markdown
-    # Before CI gates passed there is no CI gates passed bar, and the chain is the longest one so far.
-    assert "orange is the longest chain" in markdown
-    assert "    section Active (running)\n    2m 50s :crit, j0, 2000-01-01 00:00:05, 2000-01-01 00:02:55\n" in markdown
-    assert "section ✅ CI gates passed" not in markdown
+    page = render_markdown(report)
+    assert "CI had not finished</h3>" in page and "Active had not finished when this was written." in page
     assert 'gate_conclusion="pending"' in render_prometheus(report)
 
 
@@ -590,9 +577,10 @@ def test_merge_ready_requires_success_and_ignores_later_reporting(conclusion: st
     expected = (FIRST_END - CREATED_AT).total_seconds() if conclusion == "success" else None
     assert report.merge_ready_from_creation_seconds == expected
     markdown = render_markdown(report)
-    if conclusion in {"failure", "cancelled", "skipped"}:
-        assert "blocked" in markdown
-        assert "gates running" not in markdown
+    headline = markdown.splitlines()[0]
+    says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI had not finished",
+            "cancelled": "Required check was cancelled at 2m 6s", "skipped": "CI finished, but no required check proves a pass"}
+    assert says[conclusion] in headline
 
 
 def test_missing_selected_gate_marks_partial_without_hiding_cost() -> None:
@@ -643,6 +631,7 @@ def test_unavailable_report_is_schema_valid_and_fail_open() -> None:
     assert report.provenance.workflow_created_at is None
     assert report.runner_cost.raw_runner_seconds == 0.0
     assert "Collection unavailable: GitHub API unavailable" in render_markdown(report)
+    assert "No timing for this run" in render_markdown(report).splitlines()[0]
 
 
 def test_additive_admission_and_overlap_fields_accept_older_v1_artifacts() -> None:
@@ -779,7 +768,6 @@ def test_gate_contract_rejects_arbitrary_dependency_outputs() -> None:
         )
 
 
-MERGE_READY_SECONDS = 356
 ROUNDED_MINUTES = 16
 COST = Decimal("0.176")
 
@@ -801,24 +789,20 @@ def _sticky_with_selection(**report_changes: object) -> str:
     return render_markdown(report.model_copy(update=changes))
 
 
-def test_collapsed_sections_keep_titles_separate_from_visible_metrics_and_details() -> None:
+def test_every_fold_is_closed_and_in_reading_order() -> None:
     sticky = _sticky_with_selection(extensions={"pytest": {"shard_count": 4, "wall_seconds": 10}})
-    summaries = re.findall(r"<summary>(.*?)</summary>", sticky, re.DOTALL)
-    for title in ("Test selection", "What else avoided work?", "Shard balance", "CI time and cost"):
-        summary = next(value for value in summaries if f"<strong>{title}" in value)
-        assert "<br>" in summary
-        assert summary.count("<strong>") >= 2
-    assert sticky.count("\n---\n") >= 5
+    order = ["<summary>Checks: ", "<summary>Test plan: ", "<strong>Test selection", "<strong>What else avoided work?",
+             "<summary>Runners: ", "Shard process intervals", "**Estimated runner cost"]
+    assert [sticky.count(title) for title in order] == [1] * len(order)
+    assert sorted(order, key=sticky.index) == order
     assert "<details open" not in sticky
-    assert "Timeline and critical path" in sticky
-    assert "Runner minutes and cost by runner and job" in sticky
-    assert "Savings across selection, reuse, and caching are not additive." in sticky
+    assert sticky.count("<details>") == sticky.count("</details>")
 
 
 @pytest.mark.parametrize("conclusion,expected", [
-    ("success", "Required checks passed"),
-    ("failure", "Required checks failed"),
-    (None, "Required checks running"),
+    ("success", "Passed in "),
+    ("failure", "First job failed at "),
+    (None, "CI had not finished"),
 ])
 def test_status_line_reports_gate_results_independently_of_snapshot_completeness(conclusion, expected) -> None:
     gate = _job(job_id=FIRST_JOB_ID, name="Validation gate", attempt=RUN_ATTEMPT,
@@ -831,18 +815,18 @@ def test_status_line_reports_gate_results_independently_of_snapshot_completeness
     header = render_markdown(report).split("<details>", 1)[0]
     assert expected in header
     if conclusion != "success":
-        assert "Required checks passed" not in header
+        assert "Passed" not in header
 
 
 def test_no_configured_gate_never_shows_a_passed_status() -> None:
     header = _sticky_with_selection().split("<details>", 1)[0]
-    assert "Required checks unreported" in header
-    assert "Required checks passed" not in header
+    assert "CI-esta was not told which check is required" in header
+    assert "Passed" not in header
 
 
 @pytest.mark.parametrize("conclusion,expected", [
-    ("success", "Required checks unavailable"),
-    ("failure", "Required checks failed"),
+    ("success", "no required check proves a pass"),
+    ("failure", "First job failed at "),
 ])
 def test_an_unobserved_gate_cannot_hide_a_failure_or_prove_success(conclusion, expected) -> None:
     job = _job(job_id=FIRST_JOB_ID, name="Tests", attempt=RUN_ATTEMPT,
@@ -853,7 +837,7 @@ def test_an_unobserved_gate_cannot_hide_a_failure_or_prove_success(conclusion, e
                                           for name in ("Tests", "Missing gate")], observed_at=OBSERVED_AT)
     header = render_markdown(report).split("<details>", 1)[0]
     assert expected in header
-    assert "Required checks passed" not in header
+    assert "Passed" not in header
 
 
 def test_visible_summary_text_cannot_inject_markup_or_expand_its_details() -> None:
@@ -868,53 +852,13 @@ def test_visible_summary_text_cannot_inject_markup_or_expand_its_details() -> No
     assert "Original diagnostics" in section
 
 
-@pytest.mark.parametrize(
-    ("changes", "summary"),
-    [
-        (
-            {
-                "merge_ready_from_run_start_seconds": MERGE_READY_SECONDS,
-                "runner_cost": RunnerCostV1(
-                    raw_runner_seconds=0,
-                    estimated_rounded_runner_minutes=ROUNDED_MINUTES,
-                    rounding_waste_seconds=0,
-                    billed_attempts=[RUN_ATTEMPT],
-                    estimated_cost_usd=COST,
-                ),
-            },
-            "<strong>16 min</strong> runner · <strong>$0.18</strong> est. cost",
-        ),
-        ({}, "<strong>0 min</strong> runner · <strong>unavailable</strong> est. cost"),
-    ],
-    ids=["complete-and-priced", "running-and-unpriced"],
-)
-def test_the_selection_sticky_keeps_cost_figures_visible_above_folded_details(
-    changes: dict[str, object], summary: str,
-) -> None:
-    sticky = _sticky_with_selection(**changes)
-
-    assert sticky.startswith('<a href="https://github.com/gigaverse-app/ci-esta"><picture>')
-    assert "#### 🎯 Test selection" in sticky
-    assert summary in sticky
-    # The summary line stands in for the heading; the footer that identifies the sticky stays outside.
-    assert "#### ⏱️ CI time and cost" not in sticky
-    latency = sticky.index(summary)
-    heading = "| CI gates passed |" if changes else "| CI gates |"
-    assert latency < sticky.index(heading) < sticky.index("</details>", latency) < sticky.index(STICKY_MARKER)
-
-
-def test_a_report_without_a_selection_still_collapses_latency_and_cost() -> None:
-    report = build_unavailable_report(
-        repository=REPOSITORY,
-        run_id=RUN_ID,
-        run_attempt=RUN_ATTEMPT,
-        head_sha=HEAD_SHA,
-        pull_request_number=PR_NUMBER,
-        observed_at=OBSERVED_AT,
-        error="GitHub API unavailable",
-    )
-
-    assert "<details>\n<summary><strong>CI time and cost</strong>" in render_markdown(report)
+@pytest.mark.parametrize(("cost", "summary"), [(COST, "about $0.18 estimated"), (Decimal(0), "$0 estimated"), (None, "cost unknown: a runner has no price set")])
+def test_the_runners_fold_states_the_cost_once_or_why_it_is_unknown(cost: Decimal | None, summary: str) -> None:
+    sticky = _sticky_with_selection(runner_cost=RunnerCostV1(
+        raw_runner_seconds=930, estimated_rounded_runner_minutes=ROUNDED_MINUTES, rounding_waste_seconds=30,
+        billed_attempts=[RUN_ATTEMPT], estimated_cost_usd=cost))
+    assert f"<summary>Runners: 15m 30s of runner time, {summary}</summary>" in sticky
+    assert summary not in sticky.rsplit("<sub>", 1)[1]
 
 
 def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_selection() -> None:
@@ -934,18 +878,16 @@ def test_the_pytest_timing_signal_is_preserved_once_in_sharding_even_with_select
 
     assert "_Coverage: 81%._" in sticky
     assert sticky.count("pytest: 4 shards · 1m 18s wall.") == 1
-    assert sticky.index("Shard balance") < sticky.index("pytest: 4 shards") < sticky.index("CI time and cost")
+    assert sticky.index("<summary>Runners") < sticky.index("pytest: 4 shards") < sticky.index("**Estimated runner cost")
     assert "pytest: 4 shards · 1m 18s wall." in render_markdown(report)
 
 
 def test_the_sticky_marker_stays_out_of_the_visible_footer() -> None:
-    footer = _sticky_with_selection().splitlines()[-2:]
+    *_, footer, _, snapshot, _, marker = _sticky_with_selection().splitlines()
 
-    assert footer == [
-        STICKY_MARKER,
-        "<sub>[Reading this report](https://github.com/gigaverse-app/ci-esta/blob/main/docs/github-actions-observability.md) "
-        f"· [run {RUN_ID}](https://github.com/{REPOSITORY}/actions/runs/{RUN_ID}) · schema `ci-observability/v1`</sub>",
-    ]
+    assert footer.startswith("<sub>") and footer.endswith("</sub>") and f"attempt {RUN_ATTEMPT}" in footer
+    assert snapshot.startswith("<!-- ci-observability-snapshot {")
+    assert marker == STICKY_MARKER
 
 
 def test_longest_runner_wait_is_reported_beside_the_first_job_admission() -> None:
@@ -963,7 +905,7 @@ def test_longest_runner_wait_is_reported_beside_the_first_job_admission() -> Non
     assert report.workflow_job_admission_delay_seconds == 3
     assert [job.queue_seconds for job in report.latest_attempt_jobs] == [2, 246, None]
     assert (report.longest_job_queue_name, report.longest_job_queue_seconds) == ("Mac", 246)
-    assert "| Mac · 4m 6s |" in render_markdown(report)
+    assert "**23s**<br><sub>4m&nbsp;6s&nbsp;wait</sub>" in render_markdown(report)
     assert "ci_longest_job_queue_seconds" in render_prometheus(report)
 
     # Without Mac's queue time the maximum is unknown, not the 2 s of the jobs that have one.
@@ -986,19 +928,20 @@ def test_passing_type_check_does_not_finish_active_pytest_pool():
                           billing_jobs=jobs, commit_statuses=[], gate_selectors=[selector], observed_at=OBSERVED_AT)
     assert report.required_gates[0].conclusion == "success"
     rendered = render_markdown(report)
-    assert "Required checks passed" not in rendered
-    assert "CI gates passed" not in rendered
+    assert "Required check passed at" in rendered and "had not finished when this was written" in rendered and "Passed" not in rendered
 
 
-@pytest.mark.parametrize("step", ["Publish shared CI observability", "Render shared CI observability", "Run pytest"])
-def test_old_snapshot_identifies_the_active_reporting_step_only(step):
+@pytest.mark.parametrize("publisher", [SECOND_JOB_ID, None])
+def test_only_the_recorded_publisher_may_still_run_on_a_finished_page(publisher):
+    """A step or job name never exempts unfinished work, whatever it is called."""
     gate = _job(job_id=FIRST_JOB_ID, name="Validate", attempt=RUN_ATTEMPT,
                 started_at=FIRST_START, completed_at=FIRST_END)
     active = _job(job_id=SECOND_JOB_ID, name="Publish final CI report", attempt=RUN_ATTEMPT,
                   started_at=FIRST_START, completed_at=None, status="in_progress", conclusion=None)
-    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name=step, status="in_progress")]})
+    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name="Publish shared CI observability", status="in_progress")]})
     report = build_report(repository=REPOSITORY, pull_request_number=PR_NUMBER, run=_run(), latest_jobs=[gate, active],
                           billing_jobs=[gate, active], commit_statuses=[], observed_at=OBSERVED_AT,
-                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")])
-    assert report.work_pending is (step == "Run pytest")
-    assert ("Required checks passed" in render_markdown(report)) is (step != "Run pytest")
+                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")],
+                          extensions={"ci-esta.publisher-job-id": publisher} if publisher else {})
+    assert bool(report.unfinished_jobs) is (publisher is None)
+    assert ("Passed in" in render_markdown(report)) is (publisher is not None)
