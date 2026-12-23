@@ -2,7 +2,7 @@
 
 import html
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -13,37 +13,16 @@ from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION
 from ci_esta.ci_observability.models import (
     ActionsJobGateSelectorV1,
     CiObservabilityReportV1,
-    GitHubJobV1,
     GitHubRunV1,
-    GitHubStepV1,
     ObservedGateV1,
     StickySnapshotV1,
 )
 from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction
 from ci_esta.ci_observability.report import COMMENT_CHARACTERS, STICKY_MARKER, build_report, render_markdown
 from ci_esta.measurements import ReusedLane, ReuseMeasurement, ShardPoolMeasurement
+from tests.ci_observability.board_pages import HEAD, SOURCE, START, job, lane
 
-START = datetime(2026, 12, 22, 9, tzinfo=timezone.utc)
-HEAD = "a" * 40
 GATE = "Required gate"
-SOURCE = {"run_id": 7, "run_attempt": 1, "job_url": "https://github.com/org/repo/actions/runs/7/job/8",
-          "completed_at": "2026-12-22T08:01:02Z", "duration_seconds": 110}
-
-
-def job(name, queued, started=None, ended=None, conclusion="success", *, step=None, job_id=None):
-    at = lambda seconds: None if seconds is None else START + timedelta(seconds=seconds)  # noqa: E731
-    skipped = conclusion == "skipped"
-    return GitHubJobV1(
-        id=job_id or abs(hash(name)) % 10**9 + 1, name=name, created_at=at(queued), started_at=at(started),
-        completed_at=at(queued if skipped else ended),
-        status="completed" if skipped or ended is not None else "in_progress" if started is not None else "queued",
-        conclusion=conclusion if skipped or ended is not None else None,
-        steps=[GitHubStepV1(number=1, name=step, status="completed", conclusion="failure")] if step else [])
-
-
-def lane(key, name, reason=None, source=None):
-    return {"key": key, "job_name": name, "decision": "execute" if reason else "reused", "reason_code": reason,
-            "source": None if reason else source or SOURCE}
 
 
 def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1, publisher=None,
@@ -303,7 +282,7 @@ def test_a_later_failure_is_not_said_to_repeat_the_first() -> None:
 
 
 @pytest.mark.parametrize(("conclusion", "says"), [
-    ("timed_out", "First job timed out at 3m 22s"), ("cancelled", "CI was cancelled")])
+    ("timed_out", "First job timed out at 3m 22s"), ("cancelled", "Required check was cancelled at 3m 22s")])
 def test_a_check_that_ended_another_way_is_not_called_a_test_failure(conclusion, says) -> None:
     assert headline(page([PLAN, job(GATE, 60, 70, 202, conclusion)])) == says
 
@@ -314,7 +293,7 @@ def test_a_failed_job_without_a_length_is_still_the_first_failure() -> None:
     assert headline(instant) == "First job failed at 1m 5s" and ">Setup</a>." in instant.split("<table>")[0]
     untimed = job("Setup", 60, 65, 65, "failure").model_copy(update={"completed_at": None})
     sticky = page([PLAN, untimed], gates=("Setup",))
-    assert headline(sticky) == "Required check failed" and ">Setup</a>." in sticky.split("<table>")[0]
+    assert headline(sticky) == "A job failed" and ">Setup</a>." in sticky.split("<table>")[0]
 
 
 def test_one_cancelled_shard_does_not_cancel_a_run_that_goes_on() -> None:
@@ -415,8 +394,9 @@ def lane_words(sticky, name="Types"):
 
 @pytest.mark.parametrize(("conclusion", "says"), [("cancelled", "was cancelled"), ("success", "passed"), ("failure", "failed")])
 def test_a_missing_start_time_does_not_change_how_a_lane_ended(conclusion, says) -> None:
-    row = lane_words(page([PLAN, TESTS, GATE_FAILED, job("Types", 60, None, 65, conclusion=conclusion)], lanes=TYPES))
-    assert f"</b> · {says}, with no start or end time recorded" in row
+    sticky = page([PLAN, TESTS, GATE_FAILED, job("Types", 60, None, 65, conclusion=conclusion)], lanes=TYPES)
+    row = lane_words(sticky)
+    assert f"</b> · {says}, run time unknown" in row and f'alt="{says}"' in sticky
 
 
 def test_a_lane_still_running_when_a_check_failed_shows_no_time_so_far() -> None:
@@ -438,10 +418,11 @@ def test_a_huge_lane_plan_still_fits_in_a_comment() -> None:
     assert "Lanes: 0 of 256 rested" in visible(sticky)
 
 
-def test_a_pass_with_a_failed_optional_job_names_it_at_the_top() -> None:
-    sticky = visible(page([*PASSED, job("Docs", 60, 70, 80, conclusion="failure")]))
+@pytest.mark.parametrize(("conclusion", "says"), [("failure", "failed"), ("cancelled", "was cancelled")])
+def test_an_optional_job_that_did_not_pass_is_named_at_the_top_and_the_page_is_not_green(conclusion, says) -> None:
+    sticky = visible(page([*PASSED, job("Docs", 60, 70, 80, conclusion=conclusion)]))
     top = sticky.split("<table>")[0]
-    assert "Passed in 3m 14s" in top and ">Docs</a> failed, but it is not a required check" in top
+    assert "Required check passed at 3m 14s" in top and f">Docs</a> {says}, but it is not a required check" in top
 
 
 def test_the_job_writing_the_page_is_not_drawn_as_running() -> None:
@@ -478,6 +459,8 @@ def test_a_reuse_that_could_not_be_checked_is_not_counted_as_none() -> None:
     error = "ci-esta-reuse-plan-1 / types: source unavailable"
     text = visible(page(PASSED, measurements=[unproven], errors=[error]))
     assert "<b>Lanes:</b> 1 claimed reuse could not be checked." in text and "none rested" not in text
+    plan = page(PASSED, measurements=[unproven], errors=[error]).split("<summary>Test plan")[1]
+    assert plan.startswith(": 1 claimed reuse could not be checked<") and "0 lanes</b> reused" not in plan
     text = visible(page(PASSED, measurements=[unproven], errors=[error], lanes=[lane("plan", "Plan", "reuse_disabled")]))
     assert "<b>Lanes: 0 of 1 rested, 1 claimed reuse could not be checked.</b>" in text
 
@@ -503,7 +486,7 @@ def test_a_job_that_started_after_the_required_check_did_not_run_alongside() -> 
 
 def test_a_failed_pool_gets_no_estimate_of_what_balance_would_save() -> None:
     sticky = page([*PASSED, job("Optional", 60, 70, 155, "failure")], measurements=[shards(10, 10, 10, 80, failed=(4,))])
-    assert headline(sticky) == "Passed in 3m 14s" and "headroom" not in visible(sticky)
+    assert headline(sticky) == "Required check passed at 3m 14s" and "headroom" not in visible(sticky)
 
 
 def test_a_required_check_that_ended_before_the_first_failure_keeps_its_own_time() -> None:
@@ -554,7 +537,7 @@ def test_256_long_required_checks_fit_with_a_snapshot_older_readers_accept() -> 
 def test_an_open_run_with_a_cancelled_check_is_not_called_cancelled_and_a_failed_extra_job_is_named() -> None:
     tail = job("Tail", 194, 200)
     stopped = page([PLAN, job(GATE, 60, 70, 90, "cancelled"), tail])
-    assert headline(stopped) == "Required check was cancelled"
+    assert headline(stopped) == "Required check was cancelled at 1m 30s"
     assert "Tail had not finished when this was written." in visible(stopped)
     failed = visible(page([*PASSED, job("Docs", 60, 70, 80, "failure"), tail]))
     assert "Required check passed at 3m 14s" in failed and ">Docs</a> failed, but it is not a required check." in failed
@@ -573,3 +556,28 @@ def test_a_required_status_without_a_result_is_named(publisher, says) -> None:
     sticky = render_markdown(report)
     assert headline(sticky) == says
     assert "Required check without a result when this was written: ci&#47;types." in sticky
+
+
+def test_a_job_that_ended_in_the_second_it_started_ran_and_took_no_time() -> None:
+    sticky = page([*PASSED, job("Types", 60, 80, 80)], lanes=TYPES)
+    assert "<b>0s</b>, ran:" in lane_words(sticky) and "Checks: 4 jobs ran" in sticky
+
+
+def test_the_legend_says_alongside_only_when_the_blue_jobs_overlap_the_chain() -> None:
+    lanes = [lane("docs", "Docs", "no_pr_runs")]
+    after = page([*PASSED, job("Docs", 195, 200, 330)], needs={**NEEDS, "Docs": [GATE]}, lanes=lanes)
+    # A failed job is drawn in red, so where it ran does not change what blue means.
+    during = page([*PASSED, job("Docs", 60, 70, 130), job("Broken", 195, 200, 230, "failure")], needs={**NEEDS, "Docs": [], "Broken": [GATE]}, lanes=lanes)
+    assert "ran alongside" not in visible(after) and visible(after).split("</table>")[1].count("ran") == 1
+    assert "ran alongside" in visible(during)
+
+
+@pytest.mark.parametrize("name", ["<" * 245, "&" * 245, "a" * 245, "|" * 245])
+def test_names_that_grow_when_escaped_still_fit_with_every_marker(name) -> None:
+    """The limit counts what is sent: one character of a name can take six in the hidden snapshot and eight in a row."""
+    for many in (30, 256):
+        jobs = [job(f"{index}{name}", 0, 1, 60, job_id=index + 10) for index in range(many)]
+        sticky = page(jobs, gates=[item.name for item in jobs], lanes=[lane(str(index), item.name, "no_pr_runs") for index, item in enumerate(jobs)])
+        assert len(sticky) <= COMMENT_CHARACTERS and sticky.rstrip().endswith(STICKY_MARKER)
+        assert SNAPSHOT_PATTERN.search(sticky) and f"Lanes: 0 of {many} rested." in visible(sticky)
+        assert sticky.count("<details>") == sticky.count("</details>") and sticky.count("<table>") == sticky.count("</table>")

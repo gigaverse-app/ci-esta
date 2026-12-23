@@ -579,7 +579,7 @@ def test_merge_ready_requires_success_and_ignores_later_reporting(conclusion: st
     markdown = render_markdown(report)
     headline = markdown.splitlines()[0]
     says = {"success": "Passed in 2m 6s", "failure": "First job failed at 2m 6s", None: "CI had not finished",
-            "cancelled": "CI was cancelled", "skipped": "Required check was skipped after 2m 6s"}
+            "cancelled": "Required check was cancelled at 2m 6s", "skipped": "CI finished, but no required check proves a pass"}
     assert says[conclusion] in headline
 
 

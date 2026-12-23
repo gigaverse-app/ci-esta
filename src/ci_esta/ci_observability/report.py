@@ -85,7 +85,7 @@ def _observe_job(job: GitHubJobV1, timeline_start: datetime | None, observed_at:
     effective_end = job.completed_at
 
     if job.conclusion != "skipped":
-        wall_seconds = _elapsed(job.started_at, job.completed_at)
+        wall_seconds = _elapsed(job.started_at, job.completed_at, allow_zero=True)
         if wall_seconds is not None:
             timing_status = TimingStatus.COMPLETE
         elif job.status == "in_progress":
@@ -500,10 +500,7 @@ def _gate_conclusion(report: CiObservabilityReportV1) -> str:
 def sticky_snapshot(report: CiObservabilityReportV1, phase: StickyPhase | None = None) -> StickySnapshotV1:
     """What identifies this edit. A report is a finished page even on unfinished work, so no later plan replaces it."""
     gates = tuple(sorted(f"{gate.kind}:{gate.identity}" for gate in report.required_gates))
-    if len("".join(gates)) > SNAPSHOT_CHARACTERS:
-        # Readers only ask whether two lists are the same, so a digest answers for a list too long to keep.
-        gates = (f"sha256:{sha256(json.dumps(gates).encode()).hexdigest()} ({len(gates)} checks)",)
-    return StickySnapshotV1(
+    snapshot = StickySnapshotV1(
         phase=phase or StickyPhase.FINISHED,
         run_id=report.provenance.run_id,
         run_attempt=report.provenance.run_attempt,
@@ -511,6 +508,11 @@ def sticky_snapshot(report: CiObservabilityReportV1, phase: StickyPhase | None =
         gate_identities=gates,
         observed_at=report.provenance.observed_at,
     )
+    if len(snapshot.markers()[0]) <= SNAPSHOT_CHARACTERS:
+        return snapshot
+    # Readers only ask whether two lists are the same, so a digest answers for a list too long to keep.
+    digest = f"sha256:{sha256(json.dumps(gates).encode()).hexdigest()} ({len(gates)} checks)"
+    return snapshot.model_copy(update={"gate_identities": (digest,)})
 
 
 def sticky_marker(key: str = "") -> str:
@@ -553,7 +555,8 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
 
     While CI runs there are no folds: every figure in them would be stale before the next edit.
     """
-    board = Board(report, planned=phase in (StickyPhase.START, StickyPhase.PLAN))
+    planned = phase in (StickyPhase.START, StickyPhase.PLAN)
+    board = Board(report, planned=planned)
     footer = _footer(report, board, sticky_snapshot(report, phase), marker)
     folds = [] if board.state is State.RUNNING else [_checks_fold(report, board), _plan_fold(report, board), _runners_fold(report)]
     page = "\n".join([*board.render(), *folds, *footer])
@@ -564,7 +567,8 @@ def render_markdown(report: CiObservabilityReportV1, marker: str = STICKY_MARKER
         folds[index] = "\n".join(_details(f"{('Checks', 'Test plan', 'Runners')[index]}: too long for a comment",
                                           ["This run's JSON report artifact has all of it."]))
         page = "\n".join([*board.render(), *folds, *footer])
-    return page
+    # Names alone can fill a comment once every mark in them is escaped: then most are counted and not listed.
+    return page if len(page) <= COMMENT_CHARACTERS else "\n".join([*Board(report, planned=planned, brief=True).render(), *folds, *footer])
 
 
 def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
@@ -597,7 +601,7 @@ def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
     files, rested = board.selected_files, sum(lane.outcome == "rested" for lane in board.lanes)
     facts = [*([f"{files[0]:,} of {files[1]:,} files selected"] if files else []),
              *([f"{rested} of {count(len(board.lanes), 'lane')} rested"] if board.record is not None else
-               [f"{count(rested, 'lane')} rested"] if rested else [])]
+               [f"{count(rested, 'lane')} rested"] if rested else []), *([board.unchecked] if board.unchecked else [])]
     body = []
     if report.work_selection is not None:
         body.append(work_selection.render_work_selection(report.work_selection))

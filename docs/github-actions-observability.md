@@ -131,7 +131,7 @@ reason a lane ran comes from the plan's recorded decision, and an unrecorded rea
 
 Waiting is time from a job being ready to a runner starting it. Every bar and dot is drawn on
 one scale, and each picture has a sentence saying the same thing for readers without images.
-Comments over GitHub's limit replace whole folds by a line saying so; the board always stays.
+Comments over GitHub's limit replace whole folds by a line saying so, and then count most lane names instead of listing them.
 Enable `analyze-critical-path` to read the source workflow topology at its
 verified revision and compute dependency paths and execution slack. Timing
 adjacency alone is not a dependency edge; unsupported topology stays unavailable. A pull request keeps one sticky per `sticky-key`; each
@@ -149,20 +149,23 @@ One comment follows a run from start to finish, and one renderer
 | Plan known | The same | Selected tests, and why each lane rests or runs |
 | Passed | Passed in 3m 14s | How that compares with the usual time, the run's clock, tests, lanes, then three folds |
 | Failed | First job failed at 3m 22s | The job, its failing step and when the required check failed, then the same page |
-| Required checks passed, other jobs open | Required check passed at 2m 1s | The jobs that had not finished, then the same page in neutral colors |
-| Cancelled | CI was cancelled | The same page. If a job had already failed, that failure leads instead |
+| Required checks passed, but not the whole run | Required check passed at 2m 1s | The jobs that failed, were cancelled or had not finished, then the same page in neutral colors |
+| Failed, and no listed job says why | CI failed | That no listed job explains it |
+| Cancelled | CI was cancelled, or Required check was cancelled at 1m 30s | The same page. If a job had already failed, that failure leads instead |
 
 Rules the page keeps:
 
 - While CI runs it never shows time passed, time left or counts of finished jobs: they would be wrong before the next edit.
-- It turns green only when every required check passed and no other job of the run is unfinished. The one
-  exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
+- It turns green only when every required check passed, no other job failed, was cancelled or is unfinished, and
+  GitHub does not say that the run ended badly. The one exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
 - A lane is **rested** only with proof of the earlier pass. A lane GitHub skipped without that proof is **not run**, with no cause given.
 - A failed job leads the page even when no required check was named.
+- Failed, cancelled and passed are said only of a job, a required check or a run that GitHub says ended that way, and
+  a time only beside the one it belongs to. [`test_every_state.py`](../tests/ci_observability/test_every_state.py) checks this for every combination of a small run.
 - A missing value is called unknown, never zero. A reuse receipt that could not be checked is counted as that, not as "none rested".
 - The usual time is the range that held at least 8 in 10 of up to 20 earlier passing PR runs, from the run's creation to its last
   required check. A run counts only if it had ended before this one started and passed every required check. Under 5 such
-  runs, or with a commit status among the required checks, there is no prediction.
+  runs, or with a required check that is a commit status or is named by its runner, there is no prediction.
 
 ### Optional runner pricing plugins
 
@@ -256,7 +259,8 @@ if they need strict ordering, since GitHub's comment API has no atomic upsert.
 The publisher reads its edit back once and repairs an older page that landed on
 top of it. An edit that lands later is not seen, so `sticky-phase` needs the shared
 group described in [evidence reuse](evidence-reuse.md#explain-the-plan-on-a-pull-request).
-`ci-esta adoption` reports a workflow whose reporting jobs do not share one.
+`ci-esta adoption` reports a workflow whose reporting jobs do not share one. It checks one
+workflow at a time: give writers in different workflows the same group yourself.
 The publisher also repairs matching owned duplicates, including a concurrent first
 create: it keeps the oldest permalink, saves the newest snapshot there, then
 removes redundant comments from the same bot or authenticated user. Other people's comments, other keys and

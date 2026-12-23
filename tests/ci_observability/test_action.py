@@ -1086,7 +1086,7 @@ def test_reference_throttle_preserves_valid_results_already_in_the_batch() -> No
 @pytest.mark.parametrize(("state", "phase", "title"), [
     ("missing", "finished", "CI had not finished"),
     ("cancelled", "finished", "CI was cancelled"),
-    ("cancelled-gate", "finished", "CI was cancelled"),
+    ("cancelled-gate", "finished", "Required check was cancelled at 1m"),
     ("publisher", "finished", "Passed"),
     ("other", "finished", "Required check passed at 1m"),
     ("stale", "finished", "but GitHub had not reported how pytest ended when this was written."),

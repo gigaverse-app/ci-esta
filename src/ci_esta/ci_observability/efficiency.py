@@ -145,6 +145,11 @@ def reused_lanes(report: CiObservabilityReportV1):
     return [lane for item in report.measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
 
 
+def unchecked_reuses(report: CiObservabilityReportV1) -> int:
+    """Claims of reuse whose earlier run could not be read: neither proven nor none."""
+    return sum("ci-esta-reuse-" in error for error in report.measurement_errors)
+
+
 def reused_lane_count(report: CiObservabilityReportV1) -> int:
     return len({(lane.lane, job_family(lane.job)) for lane in reused_lanes(report)})
 
@@ -153,7 +158,7 @@ def _reused(report: CiObservabilityReportV1) -> tuple[str, str]:
     # Receipts and work decisions can describe the same work. Prefer measured
     # lanes, and never sum their count with provider work units.
     if any(isinstance(item, ReuseMeasurement) for item in report.measurements):
-        return f"{reused_lane_count(report)} lanes", "reused"
+        return f"{reused_lane_count(report)} lanes", "confirmed reused" if unchecked_reuses(report) else "reused"
     if report.work_selection is not None:
         decisions = report.work_selection.decisions
         return f"{sum(item.decision == 'reused' for item in decisions):,} / {len(decisions):,} work units", "reused"
@@ -184,6 +189,8 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
     counts = Counter(item.outcome for item in caches)
     known_reuse = any(isinstance(item, ReuseMeasurement) for item in report.measurements)
     metrics = [_reused(report)]
+    if unchecked := unchecked_reuses(report):
+        metrics.append((str(unchecked), "claimed but could not be checked"))
     timed = [lane.source_seconds for lane in lanes if lane.source_seconds is not None]
     if timed:
         metrics.append((f"≈{format_seconds(sum(timed))}", "est. runner time avoided"))
