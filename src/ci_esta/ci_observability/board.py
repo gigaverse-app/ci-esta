@@ -39,6 +39,8 @@ FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"
 DRAWN_JOBS = 6
 #: Lanes named on the board before the rest are counted.
 NAMED_LANES = 12
+#: Further lane and shard names listed in a sentence before the rest are counted.
+LISTED_NAMES = 40
 #: A strip's blocks add up to this share of the row, so rounding never wraps the last one.
 FULL_WIDTH = 99.4
 #: Runner waits and shard imbalance are worth a line from these shares of the run.
@@ -272,7 +274,8 @@ class Board:
         order = ("rested", "ran", "undecided", "skipped")
         shown = sorted(lanes, key=lambda lane: order.index(lane.outcome))[:NAMED_LANES]
         rest = [short(lane.decision.job_name) for lane in lanes if lane not in shown]
-        more = f" Also: {', '.join(literal(name) for name in rest)}." if rest else ""
+        unnamed = f" and {len(rest) - LISTED_NAMES:,} more" if len(rest) > LISTED_NAMES else ""
+        more = f" Also: {', '.join(literal(name) for name in rest[:LISTED_NAMES])}{unnamed}." if rest else ""
         return [table_row(f"<b>Lanes: {known}.</b> {LANE}{more}"),
                 *(self._planned_lane(lane) if running else self._finished_lane(lane) for lane in shown)]
 
@@ -287,6 +290,12 @@ class Board:
 
     def _finished_lane(self, lane: LaneRow) -> str:
         name, job = f"<b>{literal(short(lane.decision.job_name))}</b>", lane.job
+        if lane.outcome == "undecided":
+            return table_row(f"{icon('undecided')} {name} · could not be matched to one job, so whether it ran is unknown")
+        if lane.outcome == "ran" and job not in self.ran:
+            # No time: a cancelled job may never have started, and an open one's time so far would go stale.
+            ended = "was cancelled before it started" if job is not None and job.status == "completed" else "had not finished"
+            return table_row(f"{icon('skipped')} {name} · {ended}")
         if lane.outcome == "ran" and job is not None:
             because = f"ran: {lane.why}" if lane.decision.decision == "execute" else "ran, although a pass could be reused"
             return table_row(f"{self.job_icon(job)} {name} · {self._took(job)}, {because}", self._track(job))
@@ -307,7 +316,7 @@ class Board:
             facts.append(f"<b>Tests: {f'all {total:,}' if selected == total else f'{selected:,} of {total:,}'} files selected</b>")
         if shards and self.state is not State.RUNNING:
             facts.append(f"{'' if facts else 'Tests: '}{count(len(shards), 'shard')} ran"
-                         + (f", shard{'s' if len(failed) > 1 else ''} {', '.join(failed)} failed" if failed else ""))
+                         + (f", shard{'s' if len(failed) > 1 else ''} {', '.join(failed[:LISTED_NAMES])}{' and more' if len(failed) > LISTED_NAMES else ''} failed" if failed else ""))
         rows = [table_row(", ".join(facts) + ".")] if facts else []
         if (lanes := self.selected_test_lanes) is not None:
             rows.append(table_row(f"<b>Test lanes: {lanes[0]} of {lanes[1]} selected</b> for this change."))
@@ -452,12 +461,16 @@ class Board:
         elif self.prediction.seconds:
             basis = f"the median of the last {self.prediction.sample} passing pull request runs"
             opening = f"<b>Predicted: about {rounded_minutes(self.prediction.seconds)}</b>," if self.state is State.PASSED else (
-                "The prediction was" if self.late else "That is")
+                "It has run longer than" if self.late else "That is")
             lines = [f"{opening} {basis}."]
         elif self.state is State.PASSED and not self.prediction.reason:
             lines = []  # A finished run without a recorded prediction, such as one from an older report.
         else:
             lines = [f"No prediction yet{f': {literal(self.prediction.reason)}' if self.prediction.reason else ''}."]
+        if self.state is State.PASSED and (first := self.first_failure):
+            others = sum(job.conclusion in FAILED for job in self.ran) - 1
+            lines.insert(0, f"⚠️ {self.link(first)} failed, but it is not a required check." if not others else
+                         f"⚠️ {self.link(first)} and {count(others, 'other job')} failed, but none is a required check.")
         noticed = self._noticed() if self.state in (State.PASSED, State.FAILED) else None
         return [line for line in [*lines, noticed] if line]
 

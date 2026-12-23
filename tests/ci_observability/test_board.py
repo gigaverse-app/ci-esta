@@ -313,3 +313,49 @@ def test_a_large_matrix_fits_in_one_comment_with_its_folds_and_markers_whole(mat
 
 def test_the_same_report_always_renders_the_same_page() -> None:
     assert page(PASSED, needs=NEEDS) == page(PASSED, needs=NEEDS)
+
+
+# ---- unusual endings
+
+GATE_FAILED = job(GATE, 170, 180, 194, conclusion="failure")
+TYPES = [lane("python", "Types", "receipt_mismatch")]
+
+
+def lane_words(sticky, name="Types"):
+    """The lane's row: the last one with its name, below the jobs."""
+    return [row for row in visible(sticky).split("</tr>") if f"<b>{name}</b>" in row][-1]
+
+
+def test_a_lane_cancelled_before_it_started_has_no_time() -> None:
+    row = lane_words(page([PLAN, TESTS, GATE_FAILED, job("Types", 60, None, 65, conclusion="cancelled")], lanes=TYPES))
+    assert "was cancelled before it started" in row
+
+
+def test_a_lane_still_running_when_a_check_failed_shows_no_time_so_far() -> None:
+    row = lane_words(page([PLAN, TESTS, GATE_FAILED, job("Types", 60, 70)], lanes=TYPES))
+    assert "had not finished" in row
+    assert not re.search(r"\d+[ms]\b", row)
+
+
+@pytest.mark.parametrize("jobs", [[], [job("Types", 60, 70, 80, job_id=1), job("Types", 60, 70, 90, job_id=2)]])
+def test_a_lane_without_exactly_one_job_is_unknown_and_not_called_skipped(jobs) -> None:
+    row = lane_words(page([*PASSED, *jobs], lanes=TYPES))
+    assert "could not be matched to one job" in row
+    assert "not run" not in row
+
+
+def test_a_huge_lane_plan_still_fits_in_a_comment() -> None:
+    sticky = page(PASSED, lanes=[lane(f"l{i}", f"Lane {i} {'<x|y>' * 12}", "receipt_mismatch") for i in range(2000)])
+    assert len(sticky) <= COMMENT_CHARACTERS and sticky.rstrip().endswith(STICKY_MARKER)
+    assert "Lanes: 0 of 2000 rested" in visible(sticky)
+
+
+def test_a_pass_with_a_failed_optional_job_names_it_at_the_top() -> None:
+    sticky = visible(page([*PASSED, job("Docs", 60, 70, 80, conclusion="failure")]))
+    top = sticky.split("<table>")[0]
+    assert "Passed in 3m 14s" in top and ">Docs</a> failed, but it is not a required check" in top
+
+
+def test_a_late_run_says_what_it_is_longer_than() -> None:
+    assert "longer than the median of the last 14 passing pull request runs" in page(
+        [job("Plan", 0, 20)], prediction=PREDICTED, now=181)
