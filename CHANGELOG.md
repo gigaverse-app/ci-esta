@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.54.1](https://github.com/gigaverse-app/ci-esta/compare/v1.54.0...v1.54.1) (2026-12-23)
+
+
+### Bug fixes
+
+* **sticky:** bring back the banner and the badges ([#410](https://github.com/gigaverse-app/ci-esta/issues/410)) ([e5fa60a](https://github.com/gigaverse-app/ci-esta/commit/e5fa60af625e15b9f3b7e188b8de7d1198d70f69))
+* **sticky:** draw the board in the logo's style ([#412](https://github.com/gigaverse-app/ci-esta/issues/412)) ([4878815](https://github.com/gigaverse-app/ci-esta/commit/4878815ec78bae07c0e25aeb647b219a10a0c88b))
+
 ## [1.54.0](https://github.com/gigaverse-app/ci-esta/compare/v1.53.0...v1.54.0) (2026-12-23)
 
 
