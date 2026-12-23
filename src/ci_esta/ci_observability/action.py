@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from ci_esta.ci_observability.enrichment.profiles import pytest_timings
 from ci_esta.ci_observability.github import GitHubActionsClient, linked_worker_runs
 from ci_esta.ci_observability.impact import ImpactComparison, collect_impact
+from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, read_lane_record
 from ci_esta.ci_observability.models import (
     CiObservabilityReportV1,
     CommitStatusGateSelectorV1,
@@ -442,6 +443,11 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
                 statuses = client.list_commit_statuses(run_metadata.head_sha)
             except Exception as error:
                 errors.append(f"commit statuses unavailable: {error}")
+        extensions = dict(config.extensions)
+        extensions.pop(LANES_EXTENSION, None)
+        extensions.pop("ci-esta.publisher-job-id", None)
+        if record := read_lane_record(client, run_metadata, latest_jobs, measurements):
+            extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         report = build_report(
             repository=config.repository,
             pull_request_number=config.pull_request_number,
@@ -454,7 +460,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             overlapping_prior_runs=overlapping_prior_runs,
             collection_errors=errors,
             repository_signals=config.repository_signals,
-            extensions=config.extensions,
+            extensions=extensions,
             runner_sku_rates=config.runner_sku_rates,
             pricing_plugins=config.pricing_plugins,
             test_selection=test_selection,

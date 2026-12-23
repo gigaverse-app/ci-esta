@@ -1,6 +1,9 @@
 name: Resolve independent validation evidence
 description: Reuse successful first-attempt lanes with matching validation inputs and completion receipts.
 inputs:
+  planner-job:
+    description: Display name of the job resolving evidence. Defaults to its job key.
+    default: ''
   lanes:
     description: JSON object mapping output keys to exact job names.
     required: true
@@ -101,6 +104,7 @@ runs:
     - id: resolve
       uses: actions/github-script@v9
       env:
+        PLANNER_JOB: ${{ inputs.planner-job }}
         SELECTION_KEYS: ${{ inputs.selection-keys }}
         SELECTION: ${{ inputs.selection }}
         SELECTION_OUTCOME: ${{ inputs.selection-outcome }}
@@ -130,6 +134,11 @@ runs:
           const logWarn = (message) => { if (typeof core.warning === 'function') core.warning(message); };
           const emitDecisions = (decisions) => {
             core.setOutput('decisions', JSON.stringify(decisions));
+            try {
+              require(`${process.env.GITHUB_ACTION_PATH}/record.cjs`).writeRecord(context, core, decisions, measuredLanes);
+            } catch {
+              logWarn('Lane explanations unavailable. Admission is unaffected.');
+            }
             for (const [key, decision] of Object.entries(decisions)) {
               logInfo(formatDecisionLog(key, decision));
             }
@@ -315,4 +324,12 @@ runs:
       with:
         name: ${{ steps.resolve.outputs.measurement-name }}
         path: ${{ steps.resolve.outputs.measurement-path }}
+        retention-days: 7
+    - name: Publish lane decisions
+      if: steps.resolve.outputs.lanes-path != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.resolve.outputs.lanes-name }}
+        path: ${{ steps.resolve.outputs.lanes-path }}
         retention-days: 7

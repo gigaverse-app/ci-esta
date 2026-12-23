@@ -1,8 +1,17 @@
 """Explanations from the planner. Only verified reuse measurements establish proof."""
 
-from typing import Annotated, Literal, Self
+import re
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt, model_validator
+
+from ci_esta.ci_observability.job_names import job_family
+from ci_esta.measurements import ReuseMeasurement
+
+if TYPE_CHECKING:
+    from ci_esta.ci_observability.github import GitHubActionsClient
+    from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1
+    from ci_esta.measurements import ExecutionMeasurement
 
 LANES_EXTENSION = "ci-esta/lanes/v1"
 Code = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,79}$")]
@@ -55,3 +64,52 @@ class LaneRecord(BaseModel):
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
             raise ValueError("Duplicate lane key")
         return self
+
+
+def read_lane_record(
+    client: "GitHubActionsClient", run: "GitHubRunV1", jobs: list["GitHubJobV1"],
+    measurements: list["ExecutionMeasurement"],
+) -> LaneRecord | None:
+    """Use the run artifact snapshot. A malformed explanation never invalidates a receipt."""
+    workflow = re.sub(r"[^a-zA-Z0-9_.-]+", "-", run.name)
+    name = f"ci-esta-lanes-{workflow}-{run.run_attempt}"
+    try:
+        matches = [a for a in client.list_artifacts(None, run_id=run.id)
+                   if a.name == name and a.from_same_repository and a.workflow_run and a.workflow_run.id == run.id]
+        if len(matches) != 1:
+            return None
+        record = LaneRecord.model_validate_json(client.read_single_file_artifact(matches[0].id))
+        if (record.repository, record.run_id, record.run_attempt, record.head_sha) != (
+            client.repository, run.id, run.run_attempt, run.head_sha
+        ):
+            return None
+        planners = [j for j in jobs if j.name == record.planner_job and j.run_attempt == run.run_attempt]
+        if len(planners) != 1 or planners[0].conclusion != "success":
+            return None
+        proof = [lane for item in measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
+        accepted = []
+        for lane in record.lanes:
+            related = [p for p in proof if p.lane == lane.key or job_family(p.job) == job_family(lane.job_name)]
+            if not lane.source:
+                if not related:
+                    accepted.append(lane)
+                continue
+            source = lane.source
+            base = f"https://github.com/{client.repository}/actions/runs/{source.run_id}"
+            if not related or any(
+                p.lane != lane.key or job_family(p.job) != job_family(lane.job_name)
+                or (p.source_run_id, p.source_attempt) != (source.run_id, source.run_attempt)
+                for p in related
+            ):
+                continue
+            urls = {f"{base}/job/{p.source_job_id}" for p in related}
+            if source.job_url not in {base, *urls}:
+                continue
+            seconds = related[0].source_seconds if len(related) == 1 else None
+            accepted.append(lane.model_copy(update={
+                "source": source.model_copy(update={"duration_seconds": seconds})
+            }))
+        return record.model_copy(update={"lanes": accepted})
+    except Exception as error:
+        print(f"::warning::Lane explanations unavailable ({type(error).__name__})")
+        return None
