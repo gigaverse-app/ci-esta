@@ -55,9 +55,10 @@ The [CI workflow](../.github/workflows/ci.yml) publishes one comment in stages.
 For same-repository PRs, give only the reporting jobs PR write access. Pass
 the PR head SHA and number to `actions/ci-observability`. Run `sticky-phase: start`
 independently and `sticky-phase: plan` after the planner. Those two calls only
-update the comment. Leave the input empty for a full report. For a reporter
-inside the measured run, set `publisher-job` to its exact unique display name
-so its own execution does not hold the result open.
+update the comment. Leave the input empty for a full report. A reporter inside
+the measured run identifies itself by GitHub check ID, falling back to a
+unique active runner when the ID is absent. If needed, `publisher-job`
+overrides detection with an exact unique job display name.
 
 Give **every writer** the same job concurrency group
 `ci-esta-publish-${{ github.repository }}-${{ github.event.pull_request.number }}`

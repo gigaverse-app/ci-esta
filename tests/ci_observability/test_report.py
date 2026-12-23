@@ -18,6 +18,7 @@ from ci_esta.ci_observability.models import (
     GitHubJobV1,
     GitHubRunJobsV1,
     GitHubRunV1,
+    GitHubStepV1,
     RepositorySignalV1,
     RunnerCostV1,
     RunnerSkuRateV1,
@@ -987,3 +988,17 @@ def test_passing_type_check_does_not_finish_active_pytest_pool():
     rendered = render_markdown(report)
     assert "Required checks passed" not in rendered
     assert "CI gates passed" not in rendered
+
+
+@pytest.mark.parametrize("step", ["Publish shared CI observability", "Render shared CI observability", "Run pytest"])
+def test_old_snapshot_identifies_the_active_reporting_step_only(step):
+    gate = _job(job_id=FIRST_JOB_ID, name="Validate", attempt=RUN_ATTEMPT,
+                started_at=FIRST_START, completed_at=FIRST_END)
+    active = _job(job_id=SECOND_JOB_ID, name="Publish final CI report", attempt=RUN_ATTEMPT,
+                  started_at=FIRST_START, completed_at=None, status="in_progress", conclusion=None)
+    active = active.model_copy(update={"steps": [GitHubStepV1(number=1, name=step, status="in_progress")]})
+    report = build_report(repository=REPOSITORY, pull_request_number=PR_NUMBER, run=_run(), latest_jobs=[gate, active],
+                          billing_jobs=[gate, active], commit_statuses=[], observed_at=OBSERVED_AT,
+                          gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name="Validate")])
+    assert report.work_pending is (step == "Run pytest")
+    assert ("Required checks passed" in render_markdown(report)) is (step != "Run pytest")

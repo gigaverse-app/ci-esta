@@ -340,6 +340,24 @@ def _own_reference(
     )
 
 
+def _publisher_job_id(config: ActionConfig, jobs: list[GitHubJobV1]) -> int | None:
+    """Match only an active job. A workflow_run observer has its own unrelated job ID."""
+    if config.publisher_job:
+        matches = [job for job in jobs if job.name == config.publisher_job]
+    elif (os.getenv("GITHUB_RUN_ID"), os.getenv("GITHUB_RUN_ATTEMPT")) == (
+        str(config.run_id), str(config.run_attempt)
+    ):
+        check_id = os.getenv("CI_ESTA_CHECK_RUN_ID")
+        runner = os.getenv("RUNNER_NAME")
+        if check_id:
+            matches = [job for job in jobs if str(job.id) == check_id]
+        else:
+            matches = [job for job in jobs if runner and job.runner_name == runner and job.status == "in_progress"]
+    else:
+        return None
+    return matches[0].id if len(matches) == 1 and matches[0].status == "in_progress" else None
+
+
 def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed_at: datetime) -> None:
     """The start job has no dependency on planning. Plan runs after all planners."""
     if not config.post_sticky or config.pull_request_number is None:
@@ -489,9 +507,8 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions = dict(config.extensions)
         extensions.pop(LANES_EXTENSION, None)
         extensions.pop("ci-esta.publisher-job-id", None)
-        publishers = [job for job in latest_jobs if config.publisher_job and job.name == config.publisher_job]
-        if len(publishers) == 1 and publishers[0].status == "in_progress":
-            extensions["ci-esta.publisher-job-id"] = publishers[0].id
+        if publisher := _publisher_job_id(config, latest_jobs):
+            extensions["ci-esta.publisher-job-id"] = publisher
         if record := read_lane_record(client, run_metadata, latest_jobs, measurements):
             extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         report = build_report(
@@ -589,9 +606,14 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
     report_json = report.model_dump_json(indent=2) + "\n"
     marker = sticky_marker(config.sticky_key)
     snapshot = sticky_snapshot(report)
-    if run_metadata and (run_metadata.conclusion == "cancelled" or any(
+    cancelled = (run_metadata and run_metadata.conclusion == "cancelled") or any(
         gate.conclusion == "cancelled" for gate in report.required_gates
-    )):
+    )
+    if any(gate.conclusion in {"failure", "error", "timed_out"} for gate in report.required_gates) or (
+        cancelled and report.first_failed_job is not None
+    ):
+        markdown = render_markdown(report, marker)
+    elif cancelled:
         markdown = render_update(config.repository, snapshot, marker, cancelled=True)
     elif run_metadata and run_metadata.status != "completed" and (not report.latest_attempt_jobs or report.work_pending):
         snapshot = snapshot.model_copy(update={"phase": StickyPhase.PLAN})

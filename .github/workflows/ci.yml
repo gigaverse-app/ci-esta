@@ -99,7 +99,6 @@ jobs:
           commit-sha: ${{ github.event.pull_request.head.sha }}
           pull-request-number: ${{ github.event.pull_request.number }}
           append-summary: false
-          publisher-job: CI report finished
           required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
           analyze-critical-path: true
 

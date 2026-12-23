@@ -606,6 +606,10 @@ def _header(report: CiObservabilityReportV1) -> list[str]:
     verdict = [item for item in [_readiness(report)] if item is not None]
     verdict.extend(_work_badges(report))
     workflow = f"{markdown.inline(provenance.workflow_name)} · " if provenance.workflow_name else ""
+    failure = []
+    if job := report.first_failed_job:
+        url = f"https://github.com/{provenance.repository}/actions/runs/{provenance.run_id}/job/{job.job_id}"
+        failure = [f"Failed job [{markdown.code(job.name)}]({url})", ""]
     return [
         brand.banner(),
         "",
@@ -614,6 +618,7 @@ def _header(report: CiObservabilityReportV1) -> list[str]:
         f"{_check_status(report)} {workflow}{markdown.code(provenance.head_sha[:7])} · attempt {provenance.run_attempt} · "
         f"{report.collection_status.value} snapshot",
         "",
+        *failure,
         _runner_summary(report),
         "",
         "---",

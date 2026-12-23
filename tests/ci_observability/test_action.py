@@ -1124,3 +1124,70 @@ def test_active_or_cancelled_publication(tmp_path, state, phase, title):
     assert (number, marker, snapshot.phase) == (PR_NUMBER, STICKY_MARKER, phase)
     assert title in markdown and all(line in markdown for line in snapshot.markers())
     assert update.call_args.kwargs == {"head_sha": HEAD_SHA}
+
+
+@pytest.mark.parametrize("check_id", ["2", ""])
+@pytest.mark.parametrize(("gate", "other", "title"), [
+    ("success", None, "Required checks passed"),
+    ("failure", None, "Required checks failed"),
+    ("success", "in_progress", "CI in progress"),
+    ("failure", "in_progress", "Required checks failed"),
+    ("cancelled", "failure", "Required checks failed"),
+])
+def test_in_run_publisher_needs_no_configuration(tmp_path, monkeypatch, gate, other, title, check_id):
+    config = _config(tmp_path).model_copy(update={
+        "gate_selectors": [ActionsJobGateSelectorV1(kind="actions_job", job_name="Tests")],
+    })
+    monkeypatch.setenv("GITHUB_RUN_ID", str(RUN_ID))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(RUN_ATTEMPT))
+    monkeypatch.setenv("RUNNER_NAME", "unavailable" if check_id else "runner-2")
+    monkeypatch.setenv("CI_ESTA_CHECK_RUN_ID", check_id)
+    metadata = _run_metadata().model_copy(update={"status": "in_progress", "conclusion": None})
+    jobs = [
+        _job().model_copy(update={"conclusion": gate}),
+        _job().model_copy(update={"id": 2, "name": "Custom reporting job", "runner_name": "runner-2",
+                                  "status": "in_progress", "completed_at": None, "conclusion": None}),
+    ]
+    if other == "failure":
+        jobs.append(_job().model_copy(update={
+            "id": 4, "name": "Later failure", "conclusion": "failure", "completed_at": LATER,
+        }))
+    if other:
+        running = other == "in_progress"
+        jobs.append(_job().model_copy(update={
+            "id": 3, "name": "Run pytest pool 1", "runner_name": "runner-3",
+            "status": "in_progress" if running else "completed", "conclusion": None if running else other,
+            "completed_at": None if running else NOW,
+        }))
+    with (
+        patch.object(GitHubActionsClient, "get_run", return_value=metadata),
+        patch.object(GitHubActionsClient, "list_jobs", return_value=jobs),
+        patch.object(GitHubActionsClient, "list_artifacts", return_value=[]),
+        patch.object(GitHubActionsClient, "upsert_sticky") as post,
+    ):
+        assert run(config, LATER) == 0
+    markdown = config.markdown_output.read_text(encoding="utf-8")
+    assert title in markdown and markdown == post.call_args.args[2]
+    assert post.call_args.args[3].phase == ("plan" if title == "CI in progress" else "finished")
+    report = CiObservabilityReportV1.model_validate_json(config.report_output.read_bytes())
+    assert report.extensions["ci-esta.publisher-job-id"] == 2
+    if other == "failure":
+        headline = markdown.split("<details", 1)[0]
+        assert "Run pytest pool 1" in headline and "/job/3)" in headline
+        assert "Later failure" not in headline and "CI cancelled" not in headline
+
+
+@pytest.mark.parametrize(("run_id", "attempt", "check_id"), [
+    (RUN_ID + 1, RUN_ATTEMPT, "1"),
+    (RUN_ID, RUN_ATTEMPT + 1, "1"),
+    (RUN_ID, RUN_ATTEMPT, "999"),
+    (RUN_ID, RUN_ATTEMPT, ""),
+])
+def test_observer_or_ambiguous_runner_cannot_exempt_a_test_job(tmp_path, monkeypatch, run_id, attempt, check_id):
+    monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
+    monkeypatch.setenv("CI_ESTA_CHECK_RUN_ID", check_id)
+    monkeypatch.setenv("RUNNER_NAME", "shared")
+    jobs = [_job().model_copy(update={"id": number, "status": "in_progress", "runner_name": "shared"})
+            for number in (1, 2)]
+    assert action_module._publisher_job_id(_config(tmp_path), jobs) is None
