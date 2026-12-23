@@ -480,11 +480,19 @@ class RunProvenanceV1(BaseModel):
     observed_at: datetime
 
 
+class StickyPhase(StrEnum):
+    START = "start"
+    PLAN = "plan"
+    FINISHED = "finished"
+
+
 class StickySnapshotV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run_id: int
     run_attempt: int
+    # Stored in a separate HTML marker. Old snapshot readers forbid extra fields.
+    phase: StickyPhase = Field(default=StickyPhase.FINISHED, exclude=True)
     completed_gates: int
     observed_at: datetime
     #: None reads legacy snapshots that did not identify their gate configuration.
@@ -494,6 +502,9 @@ class StickySnapshotV1(BaseModel):
         source, previous_source = (self.run_id, self.run_attempt), (other.run_id, other.run_attempt)
         if source != previous_source:
             return source > previous_source
+        if self.phase != other.phase:
+            phases = list(StickyPhase)
+            return phases.index(self.phase) > phases.index(other.phase)
         if self.gate_identities != other.gate_identities:
             # Counts from different required-gate configurations are not comparable.
             # An unidentified snapshot cannot restore the configuration a newer report replaced.
@@ -538,8 +549,16 @@ class CiObservabilityReportV1(BaseModel):
     critical_path: CriticalPathResult | None = None
 
     @property
+    def work_pending(self) -> bool:
+        """A successful subset of checks cannot speak for unfinished validation."""
+        publisher = self.extensions.get("ci-esta.publisher-job-id")
+        return any(job.status != "completed" and job.job_id != publisher for job in self.latest_attempt_jobs)
+
+    @property
     def attempt_elapsed_seconds(self) -> float | None:
         """Gate latency for this attempt; retain literal creation metrics separately."""
+        if self.work_pending:
+            return None
         if self.provenance.run_attempt > 1:
             return self.merge_ready_from_run_start_seconds
         return self.merge_ready_from_creation_seconds

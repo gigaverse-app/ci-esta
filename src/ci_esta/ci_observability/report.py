@@ -574,7 +574,7 @@ def _check_status(report: CiObservabilityReportV1) -> str:
         label, color = "Required checks unreported", brand.AMBER
     elif not all(gate.matched for gate in gates):
         label, color = "Required checks unavailable", brand.AMBER
-    elif all(gate.conclusion == "success" for gate in gates):
+    elif not report.work_pending and all(gate.conclusion == "success" for gate in gates):
         label, color = "✓ Required checks passed", brand.GREEN
     else:
         label, color = "Required checks running", brand.AMBER
@@ -703,7 +703,7 @@ def _latency_table(report: CiObservabilityReportV1) -> list[str]:
     longest, longest_name = report.longest_latest_job_seconds, report.longest_latest_job_name
     columns = [
         ("Workflow", ":--", markdown.cell(report.provenance.workflow_name or "")),
-        ("CI gates passed", "--:", format_seconds(gates) if gates is not None else _readiness_label(report)),
+        ("CI gates passed" if gates is not None else "CI gates", "--:", format_seconds(gates) if gates is not None else _readiness_label(report)),
         ("First runner", "--:", f"after {format_seconds(admission)}" if admission is not None else ""),
         (
             "Longest runner wait",
