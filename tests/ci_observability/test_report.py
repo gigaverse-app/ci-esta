@@ -225,7 +225,7 @@ def test_runner_cost_is_grouped_and_priced_by_configured_sku() -> None:
     assert report.runner_cost.unpriced_rounded_runner_minutes == 0
     markdown = render_markdown(report)
     assert "Estimated runner cost at configured rates: **$0.078**." in markdown
-    assert "<summary>Runners: 5 min of runner time, about $0.08 estimated</summary>" in markdown
+    assert "<summary>Runners: 3m 2s of runner time, about $0.08 estimated</summary>" in markdown
     assert "| linux_8_core | 3 | $0.022 | $0.066 |" in markdown
     assert "ci_estimated_runner_cost_usd" in render_prometheus(report)
 
@@ -863,12 +863,12 @@ def test_visible_summary_text_cannot_inject_markup_or_expand_its_details() -> No
     assert "Original diagnostics" in section
 
 
-@pytest.mark.parametrize(("cost", "summary"), [(COST, "about $0.18 estimated"), (None, "cost unknown: a runner has no price set")])
+@pytest.mark.parametrize(("cost", "summary"), [(COST, "about $0.18 estimated"), (Decimal(0), "$0 estimated"), (None, "cost unknown: a runner has no price set")])
 def test_the_runners_fold_states_the_cost_once_or_why_it_is_unknown(cost: Decimal | None, summary: str) -> None:
     sticky = _sticky_with_selection(runner_cost=RunnerCostV1(
-        raw_runner_seconds=0, estimated_rounded_runner_minutes=ROUNDED_MINUTES, rounding_waste_seconds=0,
+        raw_runner_seconds=930, estimated_rounded_runner_minutes=ROUNDED_MINUTES, rounding_waste_seconds=30,
         billed_attempts=[RUN_ATTEMPT], estimated_cost_usd=cost))
-    assert f"<summary>Runners: 16 min of runner time, {summary}</summary>" in sticky
+    assert f"<summary>Runners: 15m 30s of runner time, {summary}</summary>" in sticky
     assert summary not in sticky.rsplit("<sub>", 1)[1]
 
 

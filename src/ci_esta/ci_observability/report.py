@@ -526,17 +526,11 @@ def _billing_plugins(cost: RunnerCostV1) -> dict[str, type[PluginRate]]:
     }
 
 
-def _runner_time(cost: RunnerCostV1) -> str:
-    if _billing_plugins(cost):
-        return format_seconds(cost.raw_runner_seconds)
-    return f"{cost.estimated_rounded_runner_minutes} min"
-
-
 def _estimated_cost(report: CiObservabilityReportV1) -> str:
     usd = report.runner_cost.estimated_cost_usd
     if usd is None:
         return "cost unknown: a runner has no price set"
-    return "no estimated cost" if usd == 0 else "under $0.01 estimated" if usd < Decimal("0.01") else f"about ${usd:.2f} estimated"
+    return "$0 estimated" if usd == 0 else "under $0.01 estimated" if usd < Decimal("0.01") else f"about ${usd:.2f} estimated"
 
 
 #: GitHub refuses a longer comment; the JSON artifact keeps everything.
@@ -636,7 +630,7 @@ def _runners_fold(report: CiObservabilityReportV1) -> str:
     if report.collection_status == CollectionStatus.UNAVAILABLE:
         title, body = "Runners: no measurements", ["CI timing and cost are unavailable; no runner usage estimate is shown.", ""]
     else:
-        title = f"Runners: {_runner_time(report.runner_cost)} of runner time, {_estimated_cost(report)}"
+        title = f"Runners: {format_seconds(report.runner_cost.raw_runner_seconds)} of runner time, {_estimated_cost(report)}"
         body = _runner_summary(report)
     if len(report.runner_cost.billed_attempts) > 1:
         current = sum(job.wall_seconds or 0 for job in report.billing_jobs
@@ -760,7 +754,7 @@ def _cost_details(report: CiObservabilityReportV1) -> list[str]:
     plugins = _billing_plugins(cost)
     if plugins:
         body = [
-            f"Observed runner time **{_runner_time(cost)}**. "
+            f"Observed runner time **{format_seconds(cost.raw_runner_seconds)}**. "
             "Rounded minutes are a comparison with GitHub billing only.",
             *dict.fromkeys(plugin.description for plugin in plugins.values()),
             "",

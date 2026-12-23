@@ -290,6 +290,21 @@ def test_one_cancelled_shard_does_not_cancel_a_run_that_goes_on() -> None:
     assert headline(page([PLAN, job("Shard 1", 60, 70, 90, "cancelled"), job("Shard 2", 60, 70)])) == "CI is running"
 
 
+def test_a_lane_that_helped_set_the_finish_time_is_named_not_skipped_over() -> None:
+    """The gate waited for the lane, which has its own row further down, and not for the job drawn above it."""
+    lanes = [lane("quint", "Contract", "job_not_successful")]
+    text = visible(page([PLAN, job("Contract", 60, 70, 170), GATE_JOB], lanes=lanes,
+                        needs={"Plan": [], "Contract": ["Plan"], GATE: ["Contract"]}))
+    assert "Each job waited for the one above" not in text
+    assert "<b>What set the finish time.</b> The lane Contract, below, was part of it." in text
+
+
+def test_a_failure_that_withdrew_a_pass_is_not_said_to_have_had_the_same_inputs() -> None:
+    """The resolver lets any later failure of the job withdraw its earlier pass, whatever the inputs were."""
+    text = visible(page(PASSED, lanes=[lane("tests", "Tests", "contradicted_pr_evidence")]))
+    assert "ran: it failed in a recent run of this pull request" in text
+
+
 # ---- the page as GitHub markup
 
 

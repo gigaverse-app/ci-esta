@@ -61,8 +61,8 @@ REASONS = {
     "no_merged_pr": "no merged pull request has a pass to reuse",
     "expired_candidates": "its last pass is too old to reuse",
     "revoked_by_older_rerun": "a rerun withdrew its earlier pass",
-    "contradicted_pr_evidence": "it failed on the same inputs since its last pass",
-    "contradicted_default_branch": "it failed on the default branch since its last pass",
+    "contradicted_pr_evidence": "it failed in a recent run of this pull request",
+    "contradicted_default_branch": "it failed in a recent run of the default branch",
     "rate_limited": "GitHub's rate limit stopped the search for an earlier pass",
     "api_limit_exceeded": "the search for an earlier pass reached its request limit",
     "job_inspection_limit": "the search for an earlier pass reached its job limit",
@@ -345,8 +345,9 @@ class Board:
             facts.append(f"{'' if facts else 'Tests: '}{count(len(shards), 'shard')} ran"
                          + (f", shard{'s' if len(failed) > 1 else ''} {', '.join(failed[:LISTED_NAMES])}{' and more' if len(failed) > LISTED_NAMES else ''} failed" if failed else ""))
         rows = [table_row(", ".join(facts) + ".")] if facts else []
-        if (lanes := self.selected_test_lanes) is not None:
-            rows.append(table_row(f"<b>Test lanes: {lanes[0]} of {lanes[1]} selected</b> for this change."))
+        if left_out := self.unselected_test_lanes:
+            unnamed = f" and {len(left_out) - LISTED_NAMES:,} more" if len(left_out) > LISTED_NAMES else ""
+            rows.append(table_row(f"<b>Not selected for this change:</b> {', '.join(literal(name) for name in left_out[:LISTED_NAMES])}{unnamed}."))
         return rows + self._work_rows()
 
     @property
@@ -360,11 +361,11 @@ class Board:
         return None
 
     @property
-    def selected_test_lanes(self) -> tuple[int, int] | None:
+    def unselected_test_lanes(self) -> list[str]:
         section = self.report.lane_selection
         if section is None or isinstance(section, dict):
-            return None
-        return sum(section.plan.lanes.values()), len(section.plan.lanes)
+            return []
+        return sorted(name for name, selected in section.plan.lanes.items() if not selected)
 
     def _work_rows(self) -> list[str]:
         """A native selector's decisions, such as Bun's: it names its work and says why itself."""
@@ -430,7 +431,14 @@ class Board:
         broken = sum(job.conclusion in FAILED for job in rest)
         spent = f"How the {duration(self.seconds)} were spent." if self.state is State.FAILED and self.seconds else "What set the finish time."
         title = spent if self.path else "Failed jobs." if key else "Longest jobs."
-        chain = " Each job waited for the one above." if self.path and all(job.name in self.path for job in shown) else ""
+        # A lane on the path has its own row further down, so the rows here are then not the whole chain.
+        below = [job for job in self.ran if job.job_id in lane_jobs and job.name in self.path and job not in shown]
+        chain = ""
+        if below:
+            names = " and ".join(literal(short(job.name)) for job in below)
+            chain = f" The lane{'s' if len(below) > 1 else ''} {names}, below, {'were' if len(below) > 1 else 'was'} part of it."
+        elif self.path and {job.name for job in shown} == set(self.path):
+            chain = " Each job waited for the one above."
         more = f" {count(len(rest), 'other job')} ran alongside{f', {broken} of them failed' if broken else ''}." if rest else ""
         return [table_row(f"<b>{title}</b>{chain}{more}"), *(
             table_row(f"{self.job_icon(job)} <b>{literal(short(job.name))}</b> · {self._about(job)}", self._track(job))

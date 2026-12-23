@@ -136,28 +136,26 @@ adjacency alone is not a dependency edge; unsupported topology stays unavailable
 new run updates it in place. The publisher compares source run, attempt, completed
 gates and observation time before replacing a report.
 
-### Shared headlines and publication ownership
+### What the comment says
 
-Python and Bun use the same headline fields, in the same order: readiness,
-selected, executed, reused, runner minutes, and estimated cost. Both lead with
-the same **Selection and execution** section; provider-specific explanations
-stay inside it. Missing evidence is never converted to zero. Uninstrumented
-sharding sections are omitted, with collection instructions in the avoided-work
-section; missing headline evidence remains explicit.
+One comment follows a run from start to finish, and one renderer
+([`board.py`](../src/ci_esta/ci_observability/board.py)) draws every moment of it.
 
-Python's `selected` count describes the plan before evidence reuse, not the
-files that actually ran. Bun's full/none modes establish selected-file counts
-(all files for full, always-run contracts for none);
-native scoped selection does not expose a separate plan inventory and remains
-unavailable. `executed` uses the observed file inventory when supplied, then
-measured shard processes, then started GitHub jobs in the current attempt.
-The unit is always shown. Jobs include setup, checks and reporting; neither
-job nor shard counts establish a test count or passing tests. A failed
-full run can select every file while executing only some. A reused plan without
-an execution inventory does not invent one. Multiple work inventories are not
-summed because they can overlap. Reuse retains its evidence's units (lanes or
-work units), never file counts inferred from skipped jobs. None of these counts
-implies time saved or passing checks.
+| Moment | Headline | Below it |
+|---|---|---|
+| CI starts | CI is running, and how long it usually takes | The plan is not ready yet |
+| Plan known | The same | Selected tests, and why each lane rests or runs |
+| Passed | Passed in 3m 14s | How that compares with the usual time, the run's clock, tests, lanes, then three folds |
+| Failed | First job failed at 3m 22s | The job, its failing step and when the required check failed, then the same page |
+| Cancelled | CI was cancelled | The same page. If a job had already failed, that failure leads instead |
+
+Rules the page keeps:
+
+- While CI runs it never shows time passed, time left or counts of finished jobs: they would be wrong before the next edit.
+- It turns green only when every required check passed and no other job of the run is unfinished. The one
+  exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
+- A lane is **rested** only with proof of the earlier pass. A lane GitHub skipped without that proof is **not run**, with no cause given.
+- A missing value is called unknown, never zero.
 
 ### Optional runner pricing plugins
 
