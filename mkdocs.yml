@@ -112,6 +112,7 @@ extra:
   - docs/measured-impact.md
   - docs/non-python.md
   - docs/pack-matrix-jobs.md
+  - docs/workflow-waste.md
   - docs/postgres-client.md
   - docs/python-ci-tuning.md
   - docs/quickstart.md
@@ -141,6 +142,7 @@ nav:
   - Selection and evidence policy: docs/test-selection-policy.md
   - Shorten blocking jobs: docs/critical-path-optimizations.md
   - Pack short matrix jobs onto fewer runners: docs/pack-matrix-jobs.md
+  - Remove waste that the workflow file shows: docs/workflow-waste.md
   - Cache Python environments: docs/environment-cache.md
   - Prehydrate Lean dependencies: docs/lean-packages.md
   - Tune Python test execution: docs/python-ci-tuning.md

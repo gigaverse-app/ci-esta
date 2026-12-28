@@ -47,7 +47,7 @@ uvx --from ci-esta ci-esta adoption --root . --json > adoption.json
 These commands use a separate tool environment; no application dependency is
 needed. The command follows local composite actions and reusable workflows. It suggests
 reporting, selection, shared checkpoint defaults and timing-feedback gaps with
-source paths. It never modifies files, enables retention or fails CI for optional
+source paths, and names [waste that the workflow file shows](../workflow-waste.md). It never modifies files, enables retention or fails CI for optional
 advice. `--ignore SUGGESTION_ID` suppresses a whole kind of advice for one run.
 To keep a reviewed decision with the repository, record it in
 `.github/ci-esta-reviewed.yaml`; the report then lists it under *Reviewed* with

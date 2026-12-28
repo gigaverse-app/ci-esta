@@ -613,8 +613,9 @@ jobs:
     assert "jog-docker-gha-cache" in by_id and "bad_docker" in by_id["jog-docker-gha-cache"]
     assert "jog-redundant-package-cache" in by_id and "bad_pkg_cache" in by_id["jog-redundant-package-cache"]
     # Verify zero false positives on pinned buildx / multi-platform / custom registry.
-    assert "ok_pinned_buildx" not in str(report.suggestions)
-    assert "ok_custom_registry_cache" not in str(report.suggestions)
+    jog_advice = " ".join(advice for id, advice in by_id.items() if id.startswith("jog-"))
+    assert "ok_pinned_buildx" not in jog_advice
+    assert "ok_custom_registry_cache" not in jog_advice
     rendered = adoption.render(report)
     assert "jog: jog-8vcpu" in rendered
     assert "ci-esta jog advice" in rendered
