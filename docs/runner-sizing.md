@@ -3,7 +3,8 @@
 `ci-esta sizing` analyzes saved `ci-observability/v1` reports (or `JobSizingSampleV1`
 arrays) offline and outputs structured `SizingPlanV1` JSON (`schema_version: "ci-esta/sizing-plan/v1"`).
 The CLI ranks potential changes and explains each decision in `plan.decisions`.
-It never changes runner labels.
+It never changes runner labels. Namespace runners in the history stay unpriced and are never recommended
+from catalog prices.
 
 ## Sticky comment
 

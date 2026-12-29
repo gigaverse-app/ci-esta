@@ -41,7 +41,7 @@ on:
         type: string
         default: arc-runners
       runner-pricing-plugins:
-        description: Optional comma-separated runner pricing plugins (jog for exact labels, auto to also require matching runner names).
+        description: Optional comma-separated runner pricing plugins (jog or namespace for exact labels, auto to also require matching runner names).
         type: string
         default: ""
       runner-sku-rates-json:

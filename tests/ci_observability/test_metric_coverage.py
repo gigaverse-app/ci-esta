@@ -25,19 +25,27 @@ def priced_report(labels, *, rates=(), public=None, pricing_plugins=()):
                         runner_sku_rates=list(rates), pricing_plugins=pricing_plugins)
 
 
-@pytest.mark.parametrize("labels,rate", [(["ubuntu-latest"], "0.006"), (["ubuntu-24.04"], "0.006"),
-                                       (["ubuntu-24.04-arm"], "0.005"), (["windows-latest"], "0.010"),
-                                       (["macos-latest"], "0.062"), (["ubuntu-slim"], "0.002")])
-def test_standard_hosted_jobs_have_traceable_list_price_estimates(labels, rate):
-    measured = priced_report(labels)
+@pytest.mark.parametrize("label,sku,rate", [
+    ("ubuntu-latest", "actions_linux", "0.006"), ("ubuntu-24.04", "actions_linux", "0.006"),
+    ("ubuntu-24.04-arm", "actions_linux_arm", "0.005"), ("windows-latest", "actions_windows", "0.010"),
+    ("macos-latest", "actions_macos", "0.062"), ("ubuntu-slim", "actions_linux_slim", "0.002"),
+    ("ubuntu-26.04", "actions_linux", "0.006"), ("ubuntu-26.04-arm", "actions_linux_arm", "0.005"),
+    ("windows-2025-vs2026", "actions_windows", "0.010"), ("windows-11-vs2026-arm", "actions_windows_arm", "0.010"),
+    ("xcode-27", "actions_macos", "0.062"), ("macos-26-intel", "actions_macos", "0.062"),
+])
+def test_standard_hosted_jobs_have_traceable_list_price_estimates(label, sku, rate):
+    measured = priced_report([label])
     cost = measured.runner_cost
-    assert cost.estimated_cost_usd == cost.estimated_rounded_runner_minutes * Decimal(rate)
-    assert cost.by_sku[0].sku.startswith("github_20261024_")
+    assert cost.estimated_rounded_runner_minutes == 3
+    assert cost.estimated_cost_usd == 3 * Decimal(rate)
+    assert [row.sku for row in cost.by_sku] == [f"github_20261024_{sku}"]
     assert f"${rate}/m" in render_markdown(measured)
 
 
-def test_public_standard_runners_are_free_when_repository_visibility_is_known():
-    measured = priced_report(["ubuntu-latest"], public=True)
+@pytest.mark.parametrize("label", ["ubuntu-latest", "ubuntu-26.04", "ubuntu-26.04-arm", "windows-2025-vs2026",
+                                   "windows-11-vs2026-arm", "xcode-27", "macos-26-intel"])
+def test_public_standard_runners_are_free_when_repository_visibility_is_known(label):
+    measured = priced_report([label], public=True)
     assert measured.runner_cost.estimated_cost_usd == 0
     assert measured.runner_cost.by_sku[0].sku.startswith("github_public_")
 

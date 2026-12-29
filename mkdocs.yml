@@ -115,6 +115,7 @@ extra:
   - docs/postgres-client.md
   - docs/python-ci-tuning.md
   - docs/quickstart.md
+  - docs/runner-providers.md
   - docs/runner-sizing.md
   - docs/runners-and-diagnostics.md
   - docs/selected-gates.md
@@ -137,6 +138,7 @@ nav:
   - Compare runner sizes: docs/runner-sizing.md
   - Runner capacity and hang diagnostics: docs/runners-and-diagnostics.md
   - Using CI-esta with Jog runners: docs/jog.md
+  - Choose a runner provider: docs/runner-providers.md
 - Optimize safely:
   - Selection and evidence policy: docs/test-selection-policy.md
   - Shorten blocking jobs: docs/critical-path-optimizations.md

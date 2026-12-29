@@ -384,6 +384,29 @@ def test_cli_without_explicit_head_uses_source_metadata(tmp_path):
     assert report["provenance"]["head_sha"] == HEAD_SHA
 
 
+def _run_with_action_inputs(monkeypatch, tmp_path, label, **inputs):
+    """Run one 61-second job on the action's own defaults plus `inputs`; return the config and the JSON report."""
+    action = yaml.safe_load(Path("actions/ci-observability/action.yml").read_text())
+    values = {name.replace("-", "_"): metadata["default"]
+              for name, metadata in action["inputs"].items() if "default" in metadata}
+    values |= {"github_token": TOKEN, "run_id": RUN_ID, "run_attempt": RUN_ATTEMPT, "commit_sha": HEAD_SHA, **inputs}
+    for name, value in values.items():
+        monkeypatch.setenv("INPUT_" + name.upper(), str(value))
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    parsed = ActionConfig.from_environment()
+    config = _config(tmp_path, post_sticky=False).model_copy(
+        update={"runner_sku_rates": parsed.runner_sku_rates, "pricing_plugins": parsed.pricing_plugins}
+    )
+    job = _job().model_copy(update={"labels": [label], "runner_name": "runner"})
+    with (
+        patch.object(GitHubActionsClient, "get_run", return_value=_run_metadata()),
+        patch.object(GitHubActionsClient, "list_jobs", return_value=[job]),
+        patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[_status()]),
+    ):
+        assert run(config, LATER) == 0
+    return config, json.loads(config.report_output.read_text())
+
+
 @pytest.mark.parametrize("label,sku,price,expected", [
     ("ubuntu-latest", "actions_linux", "0.006", "0.012"),
     ("custom-runner", "actions_linux", "0.006", None),
@@ -408,30 +431,13 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     assert forwarded["runner-sku-rates-json"] == "${{ inputs.runner-sku-rates-json }}"
     assert report_step["env"]["INPUT_RUNNER_SKU_RATES_JSON"] == "${{ inputs.runner-sku-rates-json }}"
     assert report_step["env"]["INPUT_JOG_TOKEN"] == "${{ inputs.jog-token }}"
-    for name, metadata in action["inputs"].items():
-        if "default" in metadata:
-            monkeypatch.setenv("INPUT_" + name.upper().replace("-", "_"), str(metadata["default"]))
-    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
-    monkeypatch.setenv("INPUT_GITHUB_TOKEN", TOKEN)
-    monkeypatch.setenv("INPUT_RUN_ID", str(RUN_ID))
     mapping = {"sku": sku, "runner_label": "8vcpu-runner" if sku == "linux_8_core" else "ubuntu-latest"}
     if price is not None:
         mapping["usd_per_minute"] = price
-    monkeypatch.setenv("INPUT_RUNNER_SKU_RATES_JSON", json.dumps([mapping]))
-    monkeypatch.setenv("INPUT_RUN_ATTEMPT", str(RUN_ATTEMPT))
-    monkeypatch.setenv("INPUT_COMMIT_SHA", HEAD_SHA)
-    monkeypatch.setenv("INPUT_RUNNER_PRICING_PLUGINS", "jog" if label.startswith("jog") else "")
-    parsed = ActionConfig.from_environment()
-    config = _config(tmp_path, post_sticky=False).model_copy(
-        update={"runner_sku_rates": parsed.runner_sku_rates, "pricing_plugins": parsed.pricing_plugins}
+    config, report = _run_with_action_inputs(
+        monkeypatch, tmp_path, label, runner_sku_rates_json=json.dumps([mapping]),
+        runner_pricing_plugins="jog" if label.startswith("jog") else "",
     )
-    with (
-        patch.object(GitHubActionsClient, "get_run", return_value=_run_metadata()),
-        patch.object(GitHubActionsClient, "list_jobs", return_value=[_job().model_copy(update={"labels": [label], "runner_name": "runner"})]),
-        patch.object(GitHubActionsClient, "list_commit_statuses", return_value=[_status()]),
-    ):
-        assert run(config, LATER) == 0
-    report = json.loads(config.report_output.read_text())
     assert report["runner_cost"]["estimated_cost_usd"] == expected
     if label == "jog-8vcpu":
         assert "Jog pricing" in config.markdown_output.read_text(encoding="utf-8")
@@ -439,6 +445,17 @@ def test_reusable_pricing_reaches_the_report_without_pricing_unknown_runners(
     says = ("cost unknown" if expected is None else "under $0.01 estimated" if float(expected) < 0.01
             else f"about ${Decimal(expected):.2f} estimated")
     assert f"of runner time, {says}" in config.markdown_output.read_text(encoding="utf-8")
+
+
+def test_namespace_pricing_reaches_the_report_through_the_action(monkeypatch, tmp_path):
+    """61 seconds are one Namespace minute. GitHub's rule would charge two."""
+    label = "nscloud-ubuntu-24.04-amd64-4x16"
+    config, report = _run_with_action_inputs(monkeypatch, tmp_path, label, runner_pricing_plugins="namespace")
+    assert report["runner_cost"]["estimated_cost_usd"] == "0.0120"
+    assert report["billing_jobs"][0]["cpu_allocation"]["cores"] == 4
+    assert "Namespace pricing" in config.markdown_output.read_text(encoding="utf-8")
+    metrics = config.prometheus_output.read_text(encoding="utf-8").splitlines()
+    assert f'ci_runner_cpu_allocated_core_seconds{{pool="{label}"}} 244' in metrics
 
 
 def test_run_collects_jobs_for_overlapping_prior_same_pr_run(

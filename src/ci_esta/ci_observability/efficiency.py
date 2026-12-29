@@ -532,8 +532,9 @@ def render_cost_diagnostics(
         ]
         for item in cost.by_sku:
             provider, sep, _ = item.sku.partition(":")
-            if sep and provider in PLUGINS:
-                billing, usage = f"{provider} per-second", format_nb_seconds(item.raw_runner_seconds)
+            if sep and (plugin := PLUGINS.get(provider)):
+                billing = f"{provider} {plugin.billing_unit.replace(' ', '-')}"
+                usage = format_nb_seconds(item.raw_runner_seconds)
             else:
                 billing, usage = "GitHub per-minute", f"{item.estimated_rounded_runner_minutes}&nbsp;min"
             lines.append(

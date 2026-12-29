@@ -14,8 +14,9 @@ from ci_esta.ci_observability.providers.base import (
     clip_resource_samples,
 )
 from ci_esta.ci_observability.providers.jog import JogRate
+from ci_esta.ci_observability.providers.namespace import NamespaceRate
 
-PLUGINS: dict[str, type[PluginRate]] = {JogRate.name: JogRate}
+PLUGINS: dict[str, type[PluginRate]] = {JogRate.name: JogRate, NamespaceRate.name: NamespaceRate}
 
 
 def parse_plugins(value: str) -> tuple[str, ...]:

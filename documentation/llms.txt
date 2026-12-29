@@ -30,6 +30,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 
 - [Adoption tutorial and checklist](https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/): every capability, staged
 - [Compare runner sizes](https://ci-esta.readthedocs.io/en/latest/docs/runner-sizing/)
+- [Choose a runner provider](https://ci-esta.readthedocs.io/en/latest/docs/runner-providers/)
 - [Runner capacity and hang diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/)
 - [Benchmarks](https://ci-esta.readthedocs.io/en/latest/docs/benchmarks/2026-10-22/)
 - [Source code](https://github.com/gigaverse-app/ci-esta)
