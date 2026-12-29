@@ -133,7 +133,7 @@ def test_jobs_without_a_time_limit_are_named_once_per_workflow():
     jobs = "".join(f"  job{number}: {{runs-on: ubuntu-latest, steps: [{{run: make}}]}}\n" for number in range(7))
     advice = found("on: workflow_dispatch\njobs:\n" + jobs)
     assert set(advice) == {"no-time-limit"}
-    assert "'job0', 'job1', 'job2', 'job3', 'job4' and 2 more have no `timeout-minutes`" in advice["no-time-limit"]
+    assert "'job0', 'job1', 'job2', 'job3', 'job4', 'job5', 'job6' have no `timeout-minutes`" in advice["no-time-limit"]
 
 
 def test_a_time_limit_from_an_expression_counts_and_a_call_cannot_have_one():

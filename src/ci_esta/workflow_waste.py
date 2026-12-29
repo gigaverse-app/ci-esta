@@ -70,13 +70,13 @@ def workflow_waste(documents: Mapping[str, object]) -> Iterator[Waste]:
         unlimited = [name for name, job in jobs.items() if "uses" not in job and "timeout-minutes" not in job]
         if unlimited:
             yield Waste("no-time-limit", source,
-                        f"{source}: {_listed(unlimited)} {'has' if len(unlimited) == 1 else 'have'} no `timeout-minutes`, so a "
+                        f"{source}: {_quoted(unlimited)} {'has' if len(unlimited) == 1 else 'have'} no `timeout-minutes`, so a "
                         "job that hangs can run for GitHub's default of 6 hours. Set about twice the longest time the job "
                         "takes: a limit that is too low stops good runs.")
         uncached = [name for name, job in jobs.items() if _installs_uncached(job)]
         if uncached:
             yield Waste("install-without-cache", source,
-                        f"{source}: {_listed(uncached)} install{'s' if len(uncached) == 1 else ''} dependencies and no step "
+                        f"{source}: {_quoted(uncached)} install{'s' if len(uncached) == 1 else ''} dependencies and no step "
                         "restores a cache. Measure the install step first: a short one gains little. Leave out jobs that "
                         "publish or deploy, because a cache can carry changed files into a release.")
 
@@ -89,9 +89,8 @@ def _items(value: object) -> list:
     return value if isinstance(value, list) else [] if value is None else [value]
 
 
-def _listed(names: list[str]) -> str:
-    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
-    return ", ".join(f"'{name}'" for name in names[:5]) + more
+def _quoted(names: list[str]) -> str:
+    return ", ".join(f"'{name}'" for name in names)
 
 
 def _events(document: dict) -> dict[str, object]:
