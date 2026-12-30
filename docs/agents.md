@@ -41,6 +41,26 @@ Publish measured elapsed/runner time, run identities and preserved checks;
 do not equate skipped tests, green workflows or rounded cost estimates with proof.
 ```
 
+## Ask a question without changing anything
+
+Three smaller skills stop at an answer. They change no file and nothing on GitHub:
+
+| Skill | Question | Needs |
+| --- | --- | --- |
+| [find-ci-waste](../skills/find-ci-waste/SKILL.md) | What does our CI cost, and what of it is wasted? | CI-esta and a token that can read Actions runs |
+| [review-tests](../skills/review-tests/SKILL.md) | Which tests are slow, repeated or redundant? | CI-esta, and a JUnit report for the times |
+| [plan-tests-for-change](../skills/plan-tests-for-change/SKILL.md) | Which tests does this change need? | Nothing. Works in any language |
+
+Install only those you want. Each folder works alone:
+
+```bash
+npx skills add gigaverse-app/ci-esta --skill find-ci-waste
+npx skills add gigaverse-app/ci-esta --skill review-tests
+npx skills add gigaverse-app/ci-esta --skill plan-tests-for-change
+```
+
+Use the CI-esta skill above to adopt CI-esta or to make the fixes.
+
 ## Useful results, with receipts
 
 A [real report](benchmarks/2026-10-22.md) exposed a **279s Windows job in a 295s

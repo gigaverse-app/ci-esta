@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review tests"
+  short_description: "Find slow, repeated and redundant tests"
+  default_prompt: "Use $review-tests to find the tests in this repository that cost time and add no safety. Change nothing, and ask before you run tests."

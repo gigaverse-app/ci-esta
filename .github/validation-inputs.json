@@ -6,6 +6,7 @@
   "src",
   "tests",
   "scripts",
+  "skills",
   "pyproject.toml",
   "uv.lock",
   "importlinter.toml",

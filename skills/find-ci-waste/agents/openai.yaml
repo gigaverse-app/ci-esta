@@ -1,0 +1,4 @@
+interface:
+  display_name: "Find CI waste"
+  short_description: "See what GitHub Actions costs and wastes"
+  default_prompt: "Use $find-ci-waste to show what CI costs in this repository now and which fixes would save the most, as one ranked list. Change nothing."

@@ -93,3 +93,10 @@ history is included.
 
 The rules in `src/ci_esta/workflow_waste.py` were ported from a private project with its owner's authorization to
 publish under Apache-2.0. They are rewritten for CI-esta's workflow reader, and no source repository history is included.
+
+## Skills that answer a question
+
+`skills/find-ci-waste`, `skills/review-tests` and `skills/plan-tests-for-change` were ported from a private project with
+its owner's authorization to publish under Apache-2.0. They are rewritten for CI-esta's commands and guides, and no
+source repository history is included. Earlier versions of `review-tests` and `plan-tests-for-change` were first
+published by the same owner in [daganesh/skills](https://github.com/daganesh/skills) under the MIT license.

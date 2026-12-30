@@ -134,7 +134,8 @@ one. The `quality` job always lints; it builds only when `package` is selected.
 
 So a change to `docs/`, `documentation/`, `mkdocs.yml` or an example README runs no
 tests and no build. An action README runs only the `package` checks, because the wheel
-ships it (`actions/README.md` also runs tests that read it). A root `README.md` change runs
+ships it (`actions/README.md` also runs tests that read it). A change under `skills/` selects
+the `tests` lane, because a test reads the skills. A root `README.md` change runs
 the `package` checks, because PyPI renders it, and `quint`, which checks its contract block. `tests/ci/test_repository_routing.py`
 pins this on real Git commits, and `tests/ci/test_execution_admission.py` fails
 if a test, build or smoke command loses its lane condition or names an unknown lane.
