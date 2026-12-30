@@ -1,0 +1,8 @@
+schema: 1
+distinct:
+  - symbol: "src/ci_esta/ci_observability/waste/history.py::RunLineV1"
+    from:
+      - "src/ci_esta/ci_observability/models.py::GitHubRunJobsV1"
+    reason: >-
+      GitHubRunJobsV1 is the collector's strict result, while RunLineV1 reads saved `ci-esta runs` lines that
+      may lack jobs or attempts and may carry fields of a newer version, so either can change without the other.
