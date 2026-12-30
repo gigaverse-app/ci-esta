@@ -25,6 +25,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Workflow reports and metrics](https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/): report fields, runner seconds and cost estimates
 - [Critical-path analysis](https://ci-esta.readthedocs.io/en/latest/docs/critical-path/): observed chain, execution path and slack
 - [Report before-and-after impact](https://ci-esta.readthedocs.io/en/latest/docs/measured-impact/)
+- [Find wasted runner time in past runs](https://ci-esta.readthedocs.io/en/latest/docs/run-waste/): replaced, repeated and documentation-only work over weeks of runs, ranked by what each fix saves
 
 ## Optional
 

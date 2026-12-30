@@ -94,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Measure how long a job waits for a runner, restores caches and works")
     commands.add_parser("runs", add_help=False,
                         help="List the runs of a period with their jobs and steps, 100 runs per request")
+    commands.add_parser("waste", add_help=False,
+                        help="Rank avoidable runner time in saved runs: replaced, repeated and documentation-only work")
     commands.add_parser("sizing", add_help=False,
                         help="Analyze historical runner sizing, tradeoffs and ranked opportunities as JSON")
     for name, plugin in PLUGINS.items():
@@ -119,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
         from ci_esta.ci_observability.run_history_cli import main as runs
 
         return runs(argv[1:])
+    if argv[:1] == ["waste"]:
+        from ci_esta.ci_observability.waste.cli import main as waste
+
+        return waste(argv[1:])
     if argv[:1] == ["sizing"]:
         from ci_esta.ci_observability.sizing.cli import main as sizing
 
