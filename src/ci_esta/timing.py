@@ -45,12 +45,14 @@ def span_seconds(starts: Iterable[float], ends: Iterable[float]) -> float | None
 
 
 def format_duration(seconds: float | None, *, rounded: bool = False, hours: bool = True,
-                    style: Literal["elapsed", "runner"] = "elapsed") -> str:
+                    style: Literal["elapsed", "runner", "precise"] = "elapsed") -> str:
     if seconds is None:
         return "unavailable"
     if style == "runner":
         return f"{seconds / 60:.0f} runner-min" if seconds >= 60 else f"{seconds:.0f} runner-s"
-    minutes, secs = divmod(round(seconds) if rounded else int(seconds), 60)
+    if style == "precise" and round(seconds, 2) < 60:
+        return f"{seconds:.2f}s"
+    minutes, secs = divmod(round(seconds) if rounded or style == "precise" else int(seconds), 60)
     if hours and minutes >= 60:
         whole_hours, minutes = divmod(minutes, 60)
         return f"{whole_hours}h {minutes}m {secs}s"

@@ -294,6 +294,7 @@ unneeded rows explicitly so future maintainers know they were considered.
 | `ci-esta adoption`, `report`, `render`, `check-workflow` | Read-only adoption inventory, reporting, offline rendering and gate-wiring checks; use the commands above. |
 | `ci-esta-pytest learn`, `history`, `plan`, `pools`, `run-local` | The timing-to-execution loop; use the [timing](../learned-test-timings.md) and [pool](../runners-and-diagnostics.md) recipes. |
 | `ci-esta-pytest merge`, `junit`, `coverage` | Existing duration-manifest aggregation, JUnit summaries and coverage validation. `merge` is not chronological history retention. |
+| `ci-esta-pytest slow` | Read-only list of the slowest tests and repeated setup from recorded times. It proves no test unnecessary; use the [test review guide](../test-review.md). |
 | `ci-esta-pytest canary`, `canary-run` | Plan and execute bounded previous-failure files; inspect `--help` and preserve the full selected inventory. |
 | `ci-esta-resources`; `ci_esta.testing.pytest_watchdog` | Opt-in Linux resource reports and pytest progress/thread diagnostics; verify original exit status and cleanup. See [diagnostics](../runners-and-diagnostics.md#resource-and-pytest-diagnostics). |
 | `ci-esta-postgres-clone` | Clone disposable test databases for isolated workers. Requires the `postgres` extra; replaces worker databases. Follow the [database recipe](../critical-path-optimizations.md#parallel-django-tests-without-repeating-migrations). |
