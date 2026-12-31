@@ -25,6 +25,7 @@ from ci_esta.git import git
 from ci_esta.testing import report_branch
 from ci_esta.testing.junit import JUnitCounts, junit_counts
 from ci_esta.testing.report_branch import BRANCH, StoredFile, resolve
+from ci_esta.testing.terminal_text import printable
 from ci_esta.timing import elapsed_seconds, format_duration
 
 NOT_KEPT = 125  # What `timeout`, `env` and `docker run` return for a failure of their own.
@@ -112,17 +113,11 @@ def recorded_command(command: list[str], root: Path) -> list[str]:
     return recorded
 
 
-def _clean(text: str, limit: int = 200) -> str:
-    """Foreign text for a terminal: no control characters, and not endless."""
-    shown = "".join(char if char.isprintable() else "?" for char in text[:limit + 1])
-    return shown if len(shown) <= limit else shown[:limit - 3] + "..."
-
-
 def _reason(error: Exception) -> str:
     """One line; for a failure of Git, its own last words."""
     if not isinstance(error, subprocess.CalledProcessError):
-        return _clean(str(error), 300)
-    lines = [_clean(line.strip()) for line in (error.stdout + error.stderr).splitlines() if line.strip()]
+        return printable(str(error), 300)
+    lines = [printable(line.strip()) for line in (error.stdout + error.stderr).splitlines() if line.strip()]
     return "; ".join(lines[-8:]) or f"git ended with code {error.returncode}"
 
 
@@ -174,7 +169,7 @@ def _changes(top: Path) -> list[str]:
 
 def _some(paths: list[str]) -> str:
     more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
-    return ", ".join(_clean(path) for path in paths[:5]) + more
+    return ", ".join(printable(path) for path in paths[:5]) + more
 
 
 # Run
@@ -188,7 +183,7 @@ def run(command: list[str], *, push: bool, remote: str | None, now: Callable[[],
     try:
         before, program, target = _ready(command[0], push, remote)
         recorded = recorded_command(command, before.top)
-        _say(f"testing {before.commit[:12]}; recorded as: {_clean(' '.join(recorded), 300)}")
+        _say(f"testing {before.commit[:12]}; recorded as: {printable(' '.join(recorded), 300)}")
         started = now()
         exit_code, tests = _execute([program, *command[1:]], before.top)
         completed = now()
@@ -293,7 +288,7 @@ def check(commit: str, *, remote: str | None) -> int:
     lines = [f"{_VERDICTS[code]}: {wanted[:12]}"]
     for report, on_remote in runs:
         lines += _described(report, wanted, f"on {source}" if on_remote else "only in this clone")
-    lines += [f"not counted: {_clean(file.path)}: does not read as a report written by this command"
+    lines += [f"not counted: {printable(file.path)}: does not read as a report written by this command"
               for file in files if _counted(file, tree) is None]
     if changes:
         lines.append(f"No report covers the changes here that are not committed: {_some(changes)}")
@@ -314,16 +309,16 @@ def _counted(file: StoredFile, tree: str) -> tuple[LocalTestReport, bool] | None
 
 
 def _described(report: LocalTestReport, commit: str, where: str) -> list[str]:
-    place = "" if report.directory == "." else f" (in {_clean(report.directory)})"
+    place = "" if report.directory == "." else f" (in {printable(report.directory)})"
     changed = "; the checkout changed during the run" if report.checkout_changed else ""
     subject = "this commit" if report.commit == commit else f"{report.commit[:12]}, which has the same files"
     names = report.tests.failed_names if report.tests else []
     return [
-        f"- {report.outcome}: {_clean(' '.join(report.command), 300)}{place}",
-        f"  {_clean(_result(report))}{changed}",
-        *(f"  failed: {_clean(name)}" for name in names),
+        f"- {report.outcome}: {printable(' '.join(report.command), 300)}{place}",
+        f"  {printable(_result(report))}{changed}",
+        *(f"  failed: {printable(name)}" for name in names),
         f"  {report.started_at:%Y-%m-%d %H:%M:%S} UTC, "
-        f"{format_duration(elapsed_seconds(report.started_at, report.completed_at))}, {_clean(report.system)}; "
+        f"{format_duration(elapsed_seconds(report.started_at, report.completed_at))}, {printable(report.system)}; "
         f"for {subject}; {where}",
     ]
 
