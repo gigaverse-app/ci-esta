@@ -51,7 +51,7 @@ CONCURRENCY = "concurrency:\n  group: ci-${{ github.ref }}\n" + CANCEL_LINE
 @pytest.mark.parametrize("rule", [
     "",
     "concurrency: ci-${{ github.ref }}\n",
-    "concurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: false\n",
+    "concurrency:\n  group: ci-${{ github.ref }}\n",
     # Every run is alone in its group, so nothing is ever cancelled.
     "concurrency:\n  group: ci-${{ github.run_id }}\n  cancel-in-progress: true\n",
 ])
@@ -70,6 +70,30 @@ def test_a_cancel_rule_counts_on_the_workflow_or_on_a_job(rule):
         text = text.replace("    timeout-minutes: 10\n",
                             "    timeout-minutes: 10\n    concurrency: {group: 'x-${{ github.ref }}', cancel-in-progress: true}\n")
     assert found(text) == {}
+
+
+DEPLOY = """
+on: pull_request
+jobs:
+  api:
+    timeout-minutes: 10
+    concurrency: {group: deploy-api, cancel-in-progress: false}
+    steps: [{run: ./deploy api}]
+  web:
+    timeout-minutes: 10
+    concurrency: {group: deploy-web, cancel-in-progress: false}
+    steps: [{run: ./deploy web}]
+"""
+
+
+@pytest.mark.parametrize("text", [
+    changed(CONCURRENCY, "concurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: false\n"),
+    changed(CONCURRENCY, "concurrency:\n  group: ci-${{ github.run_id }}\n  cancel-in-progress: 'false'\n"),
+    DEPLOY,
+], ids=["workflow", "text-and-own-group", "jobs"])
+def test_an_explicit_false_is_the_authors_decision(text):
+    assert found(text) == {}
+    assert found(CALLER % "./.github/workflows/other.yml", other=text) == {}
 
 
 CALLER = """
