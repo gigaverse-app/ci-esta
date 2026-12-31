@@ -47,7 +47,7 @@ uvx --from ci-esta ci-esta adoption --root . --json > adoption.json
 These commands use a separate tool environment; no application dependency is
 needed. The command follows local composite actions and reusable workflows. It suggests
 reporting, selection, shared checkpoint defaults and timing-feedback gaps with
-source paths. It never modifies files, enables retention or fails CI for optional
+source paths, and names [waste that the workflow file shows](../workflow-waste.md). It never modifies files, enables retention or fails CI for optional
 advice. `--ignore SUGGESTION_ID` suppresses a whole kind of advice for one run.
 To keep a reviewed decision with the repository, record it in
 `.github/ci-esta-reviewed.yaml`; the report then lists it under *Reviewed* with
@@ -294,6 +294,7 @@ unneeded rows explicitly so future maintainers know they were considered.
 | `ci-esta adoption`, `report`, `render`, `check-workflow` | Read-only adoption inventory, reporting, offline rendering and gate-wiring checks; use the commands above. |
 | `ci-esta-pytest learn`, `history`, `plan`, `pools`, `run-local` | The timing-to-execution loop; use the [timing](../learned-test-timings.md) and [pool](../runners-and-diagnostics.md) recipes. |
 | `ci-esta-pytest merge`, `junit`, `coverage` | Existing duration-manifest aggregation, JUnit summaries and coverage validation. `merge` is not chronological history retention. |
+| `ci-esta-pytest slow` | Read-only list of the slowest tests and repeated setup from recorded times. It proves no test unnecessary; use the [test review guide](../test-review.md). |
 | `ci-esta-pytest canary`, `canary-run` | Plan and execute bounded previous-failure files; inspect `--help` and preserve the full selected inventory. |
 | `ci-esta-resources`; `ci_esta.testing.pytest_watchdog` | Opt-in Linux resource reports and pytest progress/thread diagnostics; verify original exit status and cleanup. See [diagnostics](../runners-and-diagnostics.md#resource-and-pytest-diagnostics). |
 | `ci-esta-postgres-clone` | Clone disposable test databases for isolated workers. Requires the `postgres` extra; replaces worker databases. Follow the [database recipe](../critical-path-optimizations.md#parallel-django-tests-without-repeating-migrations). |

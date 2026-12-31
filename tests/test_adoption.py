@@ -719,3 +719,27 @@ jobs:
     steps: [{uses: gigaverse-app/ci-esta/actions/ci-observability@v1}]
 """)
     assert "sticky-concurrency" not in {item["id"] for item in audit(tmp_path)["suggestions"]}
+
+
+def test_waste_in_the_workflow_file_joins_the_suggestions_and_can_be_reviewed(tmp_path):
+    write(tmp_path, ".github/workflows/ci.yml", """
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm ci
+      - run: npm test
+""")
+    waste = {"no-cancel-rule", "push-and-pull-request", "no-time-limit", "install-without-cache"}
+    suggestions = {item["id"]: item for item in audit(tmp_path)["suggestions"]}
+    assert waste <= suggestions.keys()
+    assert suggestions["no-time-limit"]["evidence"] == [".github/workflows/ci.yml"]
+    write(tmp_path, ".github/ci-esta-reviewed.yaml", """reviewed:
+  - suggestion: no-time-limit
+    evidence: .github/workflows/ci.yml
+    reason: The runner stops every job after ten minutes.
+""")
+    report = audit(tmp_path, "--ignore", "no-cancel-rule")
+    assert waste & {item["id"] for item in report["suggestions"]} == {"push-and-pull-request", "install-without-cache"}
+    assert [entry["suggestion"]["id"] for entry in report["reviewed"]] == ["no-time-limit"]
