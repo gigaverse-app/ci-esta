@@ -1,7 +1,10 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from ci_esta.testing import junit
 from ci_esta.testing.junit import (
     DEFAULT_CANARY_MAX_FILES,
     format_duration,
@@ -259,3 +262,62 @@ def test_failure_canary_rejects_paths_that_can_change_pytest_arguments(
 )
 def test_formats_human_readable_duration(seconds: float, expected: str) -> None:
     assert format_duration(seconds) == expected
+
+
+FAILED, ERROR, SKIPPED = "<failure/>", "<error/>", "<skipped/>"
+
+
+def _case(name: str, inside: str = "", classname: str = 'classname="t"') -> str:
+    return f'<testcase {classname} name="{name}">{inside}</testcase>'
+
+
+@pytest.mark.parametrize("xml, counts, names", [
+    pytest.param(f"<testsuite>{_case('a')}{_case('b', FAILED)}{_case('c', ERROR)}{_case('d', SKIPPED)}</testsuite>",
+                 (4, 1, 2, 1), ["t::b", "t::c"], id="each-kind"),
+    pytest.param(f"<testsuites><testsuite>{_case('a')}<testsuite>{_case('b', FAILED)}</testsuite></testsuite></testsuites>",
+                 (2, 1, 1, 0), ["t::b"], id="nested-suites"),
+    pytest.param(f'<testsuite xmlns="urn:x">{_case("a", SKIPPED)}{_case("b", FAILED)}</testsuite>',
+                 (2, 0, 1, 1), ["t::b"], id="namespace"),
+    pytest.param(f"<testsuite>{_case('a', SKIPPED + FAILED + ERROR)}</testsuite>", (1, 0, 1, 0), ["t::a"], id="one-case-once"),
+    pytest.param(f"<testsuite>{_case('a', FAILED, '')}</testsuite>", (1, 0, 1, 0), ["a"], id="no-classname"),
+    pytest.param("<testsuite tests='9' failures='9'/>", (0, 0, 0, 0), [], id="empty-suite"),
+    pytest.param("<testsuites/>", (0, 0, 0, 0), [], id="no-suites"),
+])
+def test_counts_each_test_case_once(tmp_path: Path, xml: str, counts: tuple[int, ...], names: list[str]) -> None:
+    (tmp_path / "report.xml").write_text(xml)
+    found = junit.junit_counts(tmp_path / "report.xml")
+    assert (found.total, found.passed, found.failed, found.skipped) == counts
+    assert found.failed_names == names
+
+
+@pytest.mark.parametrize("xml", [
+    None, "", "<testsuite><testcase", "<coverage><testcase/></coverage>",
+    '<!DOCTYPE testsuite [<!ENTITY a "aa"><!ENTITY b "&a;&a;">]><testsuite><testcase name="&b;"/></testsuite>',
+], ids=["missing", "empty", "cut-off", "other-root", "entities"])
+def test_counts_are_unknown_without_a_readable_junit_file(tmp_path: Path, xml: str | None) -> None:
+    if xml is not None:
+        (tmp_path / "report.xml").write_text(xml)
+    assert junit.junit_counts(tmp_path / "report.xml") is None
+
+
+def test_counts_agree_with_a_real_pytest_run(tmp_path: Path) -> None:
+    (tmp_path / "test_real.py").write_text("""
+import pytest
+def test_passes(): pass
+def test_fails(): assert False
+@pytest.mark.skip
+def test_skipped(): pass
+@pytest.mark.xfail
+def test_expected(): assert False
+@pytest.fixture
+def broken(): raise OSError
+def test_error(broken): pass
+""")
+    ran = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=report.xml", "test_real.py"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 error" in ran.stdout
+    found = junit.junit_counts(tmp_path / "report.xml")
+    assert (found.total, found.passed, found.failed, found.skipped) == (5, 1, 2, 2)
+    assert sorted(found.failed_names) == ["test_real::test_error", "test_real::test_fails"]

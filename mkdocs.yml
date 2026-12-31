@@ -108,6 +108,7 @@ extra:
   - docs/integrations.md
   - docs/jog.md
   - docs/learned-test-timings.md
+  - docs/local-test-reports.md
   - docs/merged-pr-evidence.md
   - docs/measured-impact.md
   - docs/non-python.md
@@ -147,6 +148,7 @@ nav:
   - Balance tests with timing data: docs/learned-test-timings.md
   - Reuse successful job evidence: docs/evidence-reuse.md
   - Re-run what failed first: docs/failed-first.md
+  - Record a local test run: docs/local-test-reports.md
   - Resume a Playwright run: docs/test-recovery.md
   - Evidence discovery internals: docs/evidence-discovery.md
   - Validate skipped test lanes: docs/selected-gates.md
