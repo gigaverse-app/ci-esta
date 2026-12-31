@@ -5,6 +5,8 @@ test, a slow package install, or jobs waiting on each other. Each needs a differ
 fix. CI-esta's [completed-run report](github-actions-observability.md) keeps the
 measurement outside the validation workflow and separates admission delay from
 runner time. Use pytest's `--durations=20` to see setup, call and teardown costs.
+To add these times up by test and file, and to find setup that repeats, run
+`ci-esta-pytest slow` and follow [Review slow and repeated tests](test-review.md).
 
 ## Declare the inputs that imports miss
 
