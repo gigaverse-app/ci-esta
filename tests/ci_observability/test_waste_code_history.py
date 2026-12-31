@@ -4,7 +4,6 @@ import json
 import subprocess
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -257,23 +256,35 @@ def test_git_passes_input(tmp_path):
     assert run_git(root, "hash-object", "--stdin", stdin="x") == run_git(root, "hash-object", "x.txt")
 
 
+@pytest.fixture
+def git_calls(monkeypatch):
+    """The options of every process, which still runs."""
+    start, calls = subprocess.run, []
+
+    def recorded(command, **options):
+        calls.append(options)
+        return start(command, **options)
+
+    monkeypatch.setattr(subprocess, "run", recorded)
+    return calls
+
+
+def test_git_gets_its_input_as_unchanged_bytes(tmp_path, git_calls):
+    """Checked on the call, because only Windows changes line ends in text mode."""
+    run_git(tmp_path, "version", stdin="a\nb\r\né\udcff\n")
+    assert [call["input"] for call in git_calls] == [b"a\nb\r\n\xc3\xa9\xff\n"]
+
+
 @pytest.mark.parametrize(("options", "expected"), [
     ({"offline": True}, {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}), ({}, {}),
 ], ids=["offline", "default"])
-def test_git_goes_offline_only_when_asked(tmp_path, monkeypatch, options, expected):
+def test_git_goes_offline_only_when_asked(tmp_path, monkeypatch, git_calls, options, expected):
     """Checked on the call, because a Git that never needs the network behaves the same either way."""
     variables = ("GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL")
     for name in variables:
         monkeypatch.delenv(name, raising=False)
-    environments = []
-
-    def recorded(command, *, env, **_):
-        environments.append(env)
-        return SimpleNamespace(stdout="")
-
-    monkeypatch.setattr(subprocess, "run", recorded)
-    run_git(tmp_path, "status", **options)
-    assert [{name: env[name] for name in variables if name in env} for env in environments] == [expected]
+    run_git(tmp_path, "version", **options)
+    assert [{name: call["env"][name] for name in variables if name in call["env"]} for call in git_calls] == [expected]
 
 
 def test_the_example_on_a_real_repository(story, tmp_path, capsys):

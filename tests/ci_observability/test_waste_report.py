@@ -3,6 +3,7 @@
 import io
 import json
 import re
+import shlex
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -152,7 +153,7 @@ def test_failed_and_cancelled():
 
 
 def fetch(root):
-    return (f"Run `git -C {root} fetch origin '+refs/heads/*:refs/remotes/origin/*' "
+    return (f"Run `git -C {shlex.quote(str(root))} fetch origin '+refs/heads/*:refs/remotes/origin/*' "
             "'+refs/pull/*/head:refs/remotes/origin/pull/*'`.")
 
 
@@ -171,9 +172,9 @@ JOB = work(60)
     ([one_run(JOB)], {}, "default_branch", "The default branch is unknown", "Add `--default-branch NAME`."),
     ([one_run(JOB)], {}, "checkout", "No checkout was given", "Add `--root PATH` with a full clone."),
     ([one_run(JOB)], {"reader": FakeReader(root=Path("/my repo"), tips={})}, "default_tip",
-     "The checkout has no branch `main`", fetch("'/my repo'")),
+     "The checkout has no branch `main`", fetch(Path("/my repo"))),
     (EXAMPLE, {"reader": FakeReader(history={sha: item for sha, item in HISTORY.items() if sha != D})}, "commits",
-     "1 of 6 commits", fetch("/repo")),
+     "1 of 6 commits", fetch(Path("/repo"))),
 ], ids=["jobs", "labels", "steps", "attempts", "default_branch", "checkout", "default_tip", "commits"])
 def test_missing_facts_name_their_command(lines, options, fact, detail, remedy):
     found = missing(report_of(*lines, **options))[fact]
