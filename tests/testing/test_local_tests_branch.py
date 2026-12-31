@@ -451,7 +451,8 @@ def renamed(name: str):
     pytest.param(lambda good: {next(iter(as_file(good))).replace(good["commit"], "a" * 40): encoded(good)}, id="other-folder"),
     pytest.param(lambda good: as_file(good | {"tree": "b" * 40, "added_later": good["tree"]}), id="other-tree"),
     pytest.param(renamed("notes.json"), id="other-name"),
-    pytest.param(renamed(f"{EVIL}.json"), id="hostile-name"),
+    pytest.param(renamed(f"{EVIL}.json"), id="hostile-name", marks=pytest.mark.skipif(
+        os.name != "posix", reason="Git for Windows refuses control characters in a file name")),
     pytest.param(raw(b"not JSON: %s"), id="not-json"),
     pytest.param(raw(b'["%s"]'), id="list"),
     pytest.param(raw(b'{"tree": "%s", "more": ' + b"[" * 100_000), id="nested"),
