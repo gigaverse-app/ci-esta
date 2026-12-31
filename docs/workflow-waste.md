@@ -27,8 +27,10 @@ publish or change a database.
 
 ## When it says nothing
 
-A check stays silent when the file cannot answer:
+A check stays silent when the file cannot answer, or when you already did:
 
+- The workflow, one of its jobs or a workflow it calls sets
+  `cancel-in-progress: false`. A missing setting is still reported.
 - The workflow calls one in another repository, or one that cannot be read. The
   cancel rule may be there.
 - Every job has a condition on the event, so the push run may do different work.

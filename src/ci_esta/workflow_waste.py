@@ -49,14 +49,14 @@ class Waste:
 
 def workflow_waste(documents: Mapping[str, object]) -> Iterator[Waste]:
     """The waste in each workflow; `documents` maps repository paths to parsed workflow files."""
-    cancelling = _reaching(documents, _cancels)
+    decided = _reaching(documents, _decides_on_cancelling)
     for source in sorted(documents):
         document = _mapping(documents[source])
         events = _events(document)
         jobs = _jobs(document)
         pulls = [name for name in PULLS if name in events and _on_every_commit(events[name])]
         pushes = "push" in events and _on_every_branch(events["push"])
-        if (pulls or pushes) and source not in cancelling:
+        if (pulls or pushes) and source not in decided:
             yield Waste("no-cancel-rule", source,
                         f"{source}: a run goes on after a newer push replaced it. Add a workflow `concurrency` group that "
                         "names the pull request or branch, with `cancel-in-progress` on for pull requests. Do not cancel "
@@ -127,16 +127,19 @@ def _chooses_by_event(jobs: dict[str, dict]) -> bool:
     return bool(jobs) and all("github.event" in str(job.get("if", "")) for job in jobs.values())
 
 
-def _has_cancel_rule(mapping: dict) -> bool:
+def _answers_cancelling(mapping: dict) -> bool:
+    """Whether a rule can cancel a replaced run, or an explicit `false` says that it must finish."""
     concurrency = _mapping(mapping.get("concurrency"))
-    if str(concurrency.get("cancel-in-progress", "false")).lower() == "false":
+    if "cancel-in-progress" not in concurrency:
         return False
+    if str(concurrency["cancel-in-progress"]).lower() == "false":
+        return True
     group = str(concurrency.get("group", "")).lower()
     return "||" in group or not any(name in group for name in ONE_RUN)
 
 
-def _cancels(document: dict) -> bool:
-    return _has_cancel_rule(document) or any(_has_cancel_rule(job) for job in _jobs(document).values())
+def _decides_on_cancelling(document: dict) -> bool:
+    return _answers_cancelling(document) or any(_answers_cancelling(job) for job in _jobs(document).values())
 
 
 def _reaching(documents: Mapping[str, object], marked) -> set[str]:
