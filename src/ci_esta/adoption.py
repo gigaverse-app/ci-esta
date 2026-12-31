@@ -21,6 +21,7 @@ from selective_deps import DependencyDeclarationError
 from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.path_lists import UnlistedFiles, unlisted_files
 from ci_esta.workflow_graph import WorkflowGraph, matrix_combinations, prerequisites
+from ci_esta.workflow_waste import workflow_waste
 
 Scalar = str | bool | int | float | None
 GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/"
@@ -28,6 +29,7 @@ PACKING_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/
 GATE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/"
 PATH_LIST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#lists-that-decide-whether-a-check-runs"
 REUSE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/"
+WASTE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/"
 FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
@@ -325,6 +327,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
     # Top-level job step names only: the jobs API, which evidence reuse reads, does not expose composite steps.
     job_steps: list[tuple[str, str]] = []
     provider_findings: list[Suggestion] = []
+    documents: dict[str, object] = {}
     visited: set[Path] = set()
 
     def visit(path: Path, workflow: bool) -> None:
@@ -344,6 +347,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
             report.limitations.append(f"Could not inspect {source}; review it manually")
             return
         if workflow:
+            documents[source] = raw
             summary, findings = _summarize(source, parsed, raw)
             report.workflows.append(summary)
             provider_findings.extend(findings)
@@ -372,13 +376,15 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
     workflows = root / ".github/workflows"
     for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
         visit(path, workflow=True)
+    waste = [Suggestion(id=item.id, advice=item.advice, evidence=[item.source], guide=WASTE_GUIDE)
+             for item in workflow_waste(documents)]
     if not report.files:
         report.limitations.append("No .github/workflows/*.yml or *.yaml files found")
     report.project_files = [
         name for name in ("uv.lock", "tox.ini", "noxfile.py", "pyproject.toml", "package.json", "bun.lock")
         if (root / name).is_file()
     ]
-    return report, commands, job_steps, provider_findings
+    return report, commands, job_steps, [*provider_findings, *waste]
 
 
 def _pinning(actions: list[ActionUse], enforcers: list[str]) -> str:

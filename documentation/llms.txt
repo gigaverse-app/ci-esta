@@ -14,8 +14,10 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 ## Choose an optimization
 
 - [Pack short matrix jobs onto fewer runners](https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/): when per-job setup dominates many short jobs (tox, nox, uv)
+- [Remove waste that the workflow file shows](https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/): missing cancel rules, time limits and caches, and runs started twice
 - [Cache Python environments](https://ci-esta.readthedocs.io/en/latest/docs/environment-cache/): when dependency installation dominates
 - [Balance tests with timing data](https://ci-esta.readthedocs.io/en/latest/docs/learned-test-timings/): when one test shard dominates
+- [Review slow and repeated tests](https://ci-esta.readthedocs.io/en/latest/docs/test-review/): when the tests themselves take the time
 - [Resume a Playwright run](https://ci-esta.readthedocs.io/en/latest/docs/test-recovery/): retry failed or unfinished browser tests across CI attempts on one unchanged deployment
 - [Reuse successful job evidence](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/): when identical declared work already passed
 - [Validate skipped test lanes](https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/): aggregate gates that fail on missing, failed or skipped work
@@ -25,6 +27,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Workflow reports and metrics](https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/): report fields, runner seconds and cost estimates
 - [Critical-path analysis](https://ci-esta.readthedocs.io/en/latest/docs/critical-path/): observed chain, execution path and slack
 - [Report before-and-after impact](https://ci-esta.readthedocs.io/en/latest/docs/measured-impact/)
+- [Find wasted runner time in past runs](https://ci-esta.readthedocs.io/en/latest/docs/run-waste/): replaced, repeated and documentation-only work over weeks of runs, ranked by what each fix saves
 
 ## Optional
 

@@ -22,6 +22,9 @@ Each output line is one run with its jobs: `{"repository": ..., "run": {...}, "j
 GitHub's REST API. The [agent skill](../skills/ci-esta/SKILL.md#investigate-ci-efficiency-across-many-runs)
 has ready queries for the slowest jobs and steps, cancelled and superseded work, repeated failures and queue time.
 
+To see which of that work a fix would have avoided, and which fix saves the most, run
+`ci-esta waste runs.jsonl --root .` on the same file. [Find wasted runner time](run-waste.md) explains the report.
+
 | Read | Adds | Cost |
 | --- | --- | --- |
 | `--no-jobs` | The runs: workflow, event, branch, commit, result, times | 1 REST request per 100 runs |
