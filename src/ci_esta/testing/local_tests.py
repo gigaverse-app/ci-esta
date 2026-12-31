@@ -26,6 +26,7 @@ from ci_esta.git import git, tracked_files
 from ci_esta.testing import report_branch
 from ci_esta.testing.junit import JUnitCounts, TestFiles, junit_counts
 from ci_esta.testing.report_branch import BRANCH, CLAIMS, StoredFile, resolve
+from ci_esta.testing.terminal_text import printable
 from ci_esta.timing import elapsed_seconds, format_duration
 
 NOT_KEPT = 125  # What `timeout`, `env` and `docker run` return for a failure of their own.
@@ -133,17 +134,11 @@ def recorded_command(command: list[str], root: Path) -> list[str]:
     return recorded
 
 
-def _clean(text: str, limit: int = 200) -> str:
-    """Foreign text for a terminal: no control characters, and not endless."""
-    shown = "".join(char if char.isprintable() else "?" for char in text[:limit + 1])
-    return shown if len(shown) <= limit else shown[:limit - 3] + "..."
-
-
 def _reason(error: Exception) -> str:
     """One line; for a failure of Git, its own last words."""
     if not isinstance(error, subprocess.CalledProcessError):
-        return _clean(str(error), 300)
-    lines = [_clean(line.strip()) for line in (error.stdout + error.stderr).splitlines() if line.strip()]
+        return printable(str(error), 300)
+    lines = [printable(line.strip()) for line in (error.stdout + error.stderr).splitlines() if line.strip()]
     return "; ".join(lines[-8:]) or f"git ended with code {error.returncode}"
 
 
@@ -195,7 +190,7 @@ def _changes(top: Path) -> list[str]:
 
 def _some(paths: list[str]) -> str:
     more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
-    return ", ".join(_clean(path) for path in paths[:5]) + more
+    return ", ".join(printable(path) for path in paths[:5]) + more
 
 
 # Run
@@ -216,7 +211,7 @@ def run(command: list[str], *, push: bool, remote: str | None, now: Callable[[],
         if affects:
             affects = _in_repository(affects, before.directory, files)
         recorded = recorded_command(command, before.top)
-        _say(f"testing {before.commit[:12]}; recorded as: {_clean(' '.join(recorded), 300)}")
+        _say(f"testing {before.commit[:12]}; recorded as: {printable(' '.join(recorded), 300)}")
         started = now()
         claims = _claims_before(before, affects, why, started)
         for number, (_, claim) in enumerate(claims, 1):
@@ -354,10 +349,10 @@ def _claims(kept: dict[StoredFile, LocalTestReport | Claim | None]) -> list[tupl
 
 
 def _stated(claim: Claim) -> list[str]:
-    paths = _clean(", ".join(claim.affects), 300) if claim.affects else "nothing"
+    paths = printable(", ".join(claim.affects), 300) if claim.affects else "nothing"
     held = "already held a" if claim.result_known else "held no"
     return ["not sure what is affected" if claim.affects is None else f"can affect {paths}",
-            f"why: {_clean(claim.why, MAX_WHY)}", f"made when its clone {held} result for these files"]
+            f"why: {printable(claim.why, MAX_WHY)}", f"made when its clone {held} result for these files"]
 
 
 def _compared(claims: list[tuple[StoredFile, Claim]], report: LocalTestReport) -> list[str]:
@@ -426,7 +421,7 @@ def check(commit: str, *, remote: str | None) -> int:
                   f"  {claim.made_at:%Y-%m-%d %H:%M:%S} UTC; {_origin(file, claim, wanted, source)}"]
     for file, report in runs:
         lines += _described(report, _compared(claims, report), _origin(file, report, wanted, source))
-    lines += [f"not counted: {_clean(file.path)}: does not read as a "
+    lines += [f"not counted: {printable(file.path)}: does not read as a "
               f"{'claim' if file.path.startswith(CLAIMS) else 'report'} written by this command"
               for file, item in kept.items() if item is None]
     if changes:
@@ -461,16 +456,17 @@ def _origin(file: StoredFile, item: LocalTestReport | Claim, commit: str, source
 
 
 def _described(report: LocalTestReport, compared: list[str], origin: str) -> list[str]:
-    place = "" if report.directory == "." else f" (in {_clean(report.directory)})"
+    place = "" if report.directory == "." else f" (in {printable(report.directory)})"
     changed = "; the checkout changed during the run" if report.checkout_changed else ""
     names = report.tests.failed_names if report.tests else []
     return [
-        f"- {report.outcome}: {_clean(' '.join(report.command), 300)}{place}",
-        f"  {_clean(_result(report))}{changed}",
-        *(f"  failed: {_clean(name)}" for name in names),
+        f"- {report.outcome}: {printable(' '.join(report.command), 300)}{place}",
+        f"  {printable(_result(report))}{changed}",
+        *(f"  failed: {printable(name)}" for name in names),
         *(f"  {line}" for line in compared),
         f"  {report.started_at:%Y-%m-%d %H:%M:%S} UTC, "
-        f"{format_duration(elapsed_seconds(report.started_at, report.completed_at))}, {_clean(report.system)}; {origin}",
+        f"{format_duration(elapsed_seconds(report.started_at, report.completed_at))}, {printable(report.system)}; "
+        f"{origin}",
     ]
 
 
