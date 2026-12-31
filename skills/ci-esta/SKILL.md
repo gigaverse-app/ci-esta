@@ -86,6 +86,21 @@ per request, finished runs cached, so ask about the full period and all workflow
 
 ```bash
 export GH_TOKEN="$(gh auth token)"
+ci-esta runs --repository "$REPO" --since 30d --runners > history.jsonl    # at least 1 REST request per run
+ci-esta waste history.jsonl --root .    # the checkout of $REPO; reads only, never fetches
+```
+
+`ci-esta waste` ranks the runner time that a fix would have avoided: runs a newer push replaced, work repeated for a
+push and a pull request or after a merge, and documentation-only changes. Each minute counts once.
+
+- Read *Not checked* first and follow its command: until then, part of the waste is unknown, not absent.
+- Open the example runs before you propose a fix. A saving is the most the fix can give.
+- *Worth a look* is not waste. Ask before you change any of it.
+
+[How each cause is decided](https://ci-esta.readthedocs.io/en/latest/docs/run-waste.md). The queries below are for
+deeper questions, such as which jobs and steps are slow, what fails repeatedly and how long jobs wait for a runner.
+
+```bash
 ci-esta runs --repository "$REPO" --since 7d > runs.jsonl    # one line per run: {repository, run, jobs}
 cat > ci.jq <<'EOF'
 def secs(a; b): (b | fromdate) - (a | fromdate);

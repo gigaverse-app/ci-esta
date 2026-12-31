@@ -83,6 +83,12 @@ consumer tests or moved with the canonical implementation. See the design's
 The input parsing, output names and step order of `actions/release-please/run.cjs` follow
 `googleapis/release-please-action` v5.0.4 (Apache-2.0), so workflows can switch between the two.
 
+## Wasted runner time
+
+The rules in `src/ci_esta/ci_observability/waste/` were ported from a private project with its owner's
+authorization to publish under Apache-2.0. They are rewritten for CI-esta's run history, and no source repository
+history is included.
+
 ## Workflow waste checks
 
 The rules in `src/ci_esta/workflow_waste.py` were ported from a private project with its owner's authorization to

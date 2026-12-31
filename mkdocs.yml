@@ -99,6 +99,7 @@ extra:
   - docs/ci-optimization.md
   - docs/critical-path-optimizations.md
   - docs/critical-path.md
+  - docs/run-waste.md
   - docs/environment-cache.md
   - docs/lean-packages.md
   - docs/evidence-reuse.md
@@ -135,6 +136,7 @@ nav:
 - Measure and diagnose:
   - Workflow reports and metrics: docs/github-actions-observability.md
   - Critical-path analysis: docs/critical-path.md
+  - Find wasted runner time: docs/run-waste.md
   - Report before-and-after impact: docs/measured-impact.md
   - Compare runner sizes: docs/runner-sizing.md
   - Runner capacity and hang diagnostics: docs/runners-and-diagnostics.md
