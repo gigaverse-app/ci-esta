@@ -24,15 +24,20 @@ def git(repo: Path, *args: str, stdin: str | None = None, offline: bool = False)
     # dry-lint: distinct-from actions/resolve-lane-evidence/release_version.py::git
     # That copy is a standalone script an action runs without CI-esta installed, so it cannot import this.
     network = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""} if offline else {}
-    return subprocess.run(
+    done = subprocess.run(
         ["git", "-C", str(repo), *args],
-        input=stdin,
+        # Bytes, because text mode ends lines with CRLF on Windows, which `git diff-tree --stdin` cannot read.
+        input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"),
         # The pathspecs CI-esta passes are patterns such as `*.py`. With GIT_LITERAL_PATHSPECS=1 in the caller's
         # environment Git would look for a file of that exact name and report an empty inventory.
         env={**os.environ, "GIT_LITERAL_PATHSPECS": "0", **network},
-        check=True,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="surrogateescape",
-    ).stdout
+    )
+    done.stdout, done.stderr = _text(done.stdout), _text(done.stderr)
+    done.check_returncode()
+    return done.stdout
+
+
+def _text(output: bytes) -> str:
+    """Git's output as text mode reads it: CRLF and a lone CR become a newline."""
+    return output.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
