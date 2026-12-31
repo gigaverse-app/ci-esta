@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
+from xml.sax.saxutils import quoteattr
 
 import pytest
 
@@ -27,6 +28,11 @@ defaultBranch = main
 [core]
 autocrlf = false
 """
+CLAIMS = "reports/claims/"
+# Failed tests for the files of `with_tests`; two of those files fit LOST.
+IN = {"classname": "tests.cart.test_total", "name": "test_sum"}
+OUT = {"classname": "tests.test_login.TestIt", "name": "test_t"}
+LOST = {"classname": "tests.test_config", "name": "test_x"}
 
 
 class Answer(NamedTuple):
@@ -119,11 +125,36 @@ def command_that(code: int = 0, junit: str | None = None, does: str = "") -> lis
     return command if junit is None else [*command, "{junit}"]
 
 
+def interruptible_run(repo: Path, *args: str) -> subprocess.Popen[str]:
+    """Start `local-tests run` in a session of its own, where Ctrl-C can be sent to it and its command alone."""
+    # A background job ignores Ctrl-C and its children inherit that, so take the default back first.
+    entry = "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler);" \
+            "from ci_esta.cli import main; sys.exit(main(sys.argv[1:]))"
+    return subprocess.Popen([sys.executable, "-c", entry, "local-tests", "run", *args], cwd=repo,
+                            start_new_session=True, stderr=subprocess.PIPE, text=True)
+
+
 def junit_xml(passed: int = 0, failed: int = 0, skipped: int = 0, name: str = "test") -> str:
     cases = [""] * passed + ["<failure/>"] * failed + ["<skipped/>"] * skipped
     return "<testsuites><testsuite>{}</testsuite></testsuites>".format(
         "".join(f'<testcase classname="t" name="{name}">{inside}</testcase>' for inside in cases)
     )
+
+
+def failing(*cases: dict[str, str]) -> str:
+    """A JUnit text with one failed test case for each set of attributes."""
+    return "<testsuites><testsuite>{}</testsuite></testsuites>".format("".join(
+        "<testcase {}><failure/></testcase>".format(" ".join(f"{name}={quoteattr(value)}" for name, value in case.items()))
+        for case in cases
+    ))
+
+
+def with_tests(repo: Path, *more: str) -> Path:
+    for path in ("tests/cart/test_total.py", "tests/test_login.py", "tests/test_config.py",
+                 "tools/tests/test_config.py", "web/cart.test.ts", *more):
+        write(repo, path)
+    commit(repo)
+    return repo
 
 
 def clock(*times: str) -> Callable[[], datetime]:
@@ -155,6 +186,14 @@ def report_files(repo: Path, ref: str = BRANCH) -> dict[str, bytes]:
 
 def reports(repo: Path, ref: str = BRANCH) -> dict[str, dict]:
     return {path: json.loads(content) for path, content in report_files(repo, ref).items()}
+
+
+def claims(repo: Path, ref: str = BRANCH) -> dict[str, dict]:
+    return {path: stored for path, stored in reports(repo, ref).items() if path.startswith(CLAIMS)}
+
+
+def runs(repo: Path, ref: str = BRANCH) -> dict[str, dict]:
+    return {path: stored for path, stored in reports(repo, ref).items() if not path.startswith(CLAIMS)}
 
 
 def snapshot(root: Path, *, without: str = "") -> dict[Path, bytes]:
@@ -192,6 +231,20 @@ def as_file(fields: dict) -> dict[str, bytes]:
     content = encoded(fields)
     stamp = fields["started_at"].replace("-", "").replace(":", "").rstrip("Z") + "Z"
     return {path_for(content, fields["commit"], stamp): content}
+
+
+def claim_at(tree_id: str, content: bytes, stamp: str = "20261231T100205Z") -> dict[str, bytes]:
+    return {path_for(content, tree_id, stamp).replace("reports/", CLAIMS, 1): content}
+
+
+def planted_claim(repo: Path, **changes: object) -> dict[str, bytes]:
+    """A claim as the format describes it, made without the code under test."""
+    commit_id, tree_id = ids(repo)
+    fields = {
+        "schema_version": "ci-esta/local-tests-claim/v1", "commit": commit_id, "made_at": "2026-12-31T10:02:05Z",
+        "affects": ["tests/cart"], "why": "w", "result_known": False,
+    }
+    return claim_at(tree_id, encoded(fields | changes))
 
 
 def plant(repo: Path, files: dict[str, bytes | None], *, mode: str = "100644", ref: str = f"refs/heads/{BRANCH}",

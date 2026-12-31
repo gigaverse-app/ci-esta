@@ -13,14 +13,17 @@ from ci_esta.git import git
 
 BRANCH = "local-test-reports"
 _REF = f"refs/heads/{BRANCH}"
+# Below `reports/`: earlier versions write to no branch that holds anything else at its top.
+CLAIMS = "reports/claims/"
 _ATTEMPTS = 10
 _MAX_BYTES = 4 * 1024 * 1024
-_PATH = re.compile(r"reports/(?:[0-9a-f]{40}|[0-9a-f]{64})/\d{8}T\d{6}Z-([0-9a-f]{12})\.json")
+_PATH = re.compile(r"reports/(?:claims/)?(?:[0-9a-f]{40}|[0-9a-f]{64})/\d{8}T\d{6}Z-([0-9a-f]{12})\.json")
 _README = f"""\
 # Local test reports
 
 `ci-esta local-tests run` wrote this branch. Each file is a report about one test run on somebody's machine:
 `reports/<commit>/<time>-<id>.json`. Never merge this branch. It shares no history with the code.
+`reports/claims/<tree>/<time>-<id>.json` is what the author of a change said before a run: which tests it can affect.
 
 These reports are information for people, not proof: whoever can push can write a file here.
 CI does not read them, and no check is skipped because of them.
@@ -93,7 +96,7 @@ def _require_own(repo: Path, tip: str | None, name: str) -> None:
 
 
 def store(repo: Path, folder: str, stem: str, content: str, message: str) -> str:
-    """Commit one report to the local branch and return its path there."""
+    """Commit one file to the local branch and return its path there."""
     blob = _write_object(repo, "blob", content)
     path = f"reports/{folder}/{stem}-{blob[:12]}.json"
     for _ in range(_ATTEMPTS):
@@ -169,18 +172,18 @@ def _added_reports(repo: Path, base: str, tip: str) -> list[tuple[str, str]]:
     return [(entry.split()[3], path) for entry, path in zip(fields[::2], fields[1::2], strict=True)]
 
 
-def push(repo: Path, remote: str) -> int:
-    """Send this clone's reports, joined with those of others, and return how many the remote did not have."""
+def push(repo: Path, remote: str) -> list[str]:
+    """Send this clone's files, joined with those of others, and return the paths that the remote did not have."""
     for _ in range(_ATTEMPTS):
         theirs = _remote_tip(repo, remote)
         ours = _local_tip(repo)
         if ours is None:
-            return 0
+            return []
         _require_own(repo, theirs, f"{BRANCH} of {remote}")
         base = _answer(repo, "merge-base", ours, theirs) if theirs else None
         added = _added_reports(repo, base or _write_object(repo, "tree", ""), ours)
         if not added:
-            return 0
+            return []
         if theirs is None or base == theirs:
             new = ours
         else:  # Only what this clone added goes on top of theirs, so what they removed stays removed.
@@ -194,12 +197,17 @@ def push(repo: Path, remote: str) -> int:
         if new != ours:
             with suppress(subprocess.CalledProcessError):  # Another process stored a report; the next push joins them.
                 _move_branch(repo, new, ours)
-        return len(added)
+        return [path for _, path in added]
     raise ValueError(f"the branch {BRANCH} of {remote} kept moving")
 
 
-def read(repo: Path, tree: str, remote: str | None) -> tuple[list[StoredFile], bool]:
-    """Files that name `tree`, from the remote and this clone, and whether the remote could be read."""
+def read(repo: Path, tree: str, remote: str | None, *, reports: bool = True) -> tuple[list[StoredFile], bool]:
+    """Reports that name `tree` and claims for it, from the remote and this clone, and whether the remote could be read.
+
+    Without a remote: all that this clone holds, so also what it fetched earlier.
+    Without `reports`: only the claims. Then it also fails where a partial clone would fetch what it lacks.
+    """
+    env = {} if reports else {"GIT_ALLOW_PROTOCOL": "none"}
     reached, theirs = True, None
     if remote:
         try:
@@ -207,13 +215,20 @@ def read(repo: Path, tree: str, remote: str | None) -> tuple[list[StoredFile], b
         except subprocess.CalledProcessError:
             reached, theirs = False, resolve(repo, _tracking(remote))
     found: dict[str, StoredFile] = {}
-    for tip, on_remote in ((theirs, True), (resolve(repo, _REF), False)):
+    tips = [(theirs, True), (resolve(repo, _REF), False)]
+    if remote is None:  # `**`, because the name of a remote can hold a slash.
+        fetched = git(repo, "for-each-ref", "--format=%(objectname)", f"refs/remotes/**/{BRANCH}")
+        tips += [(tip, False) for tip in fetched.splitlines()]
+    for tip, on_remote in tips:
         if tip is None:
             continue
-        names = _answer(repo, "grep", "--no-color", "-l", "-z", "-F", "-e", tree, tip, "--", ":(top)reports") or ""
+        names = git(repo, "ls-tree", "-r", "-z", "--name-only", tip, "--", f"{CLAIMS}{tree}/", env=env)
+        if reports:
+            names += _answer(repo, "grep", "--no-color", "-l", "-z", "-F", "-e", tree, tip, "--", ":(top)reports",
+                             f":(top,exclude){CLAIMS}") or ""
         for name in filter(None, names.split("\0")):
             path = name.removeprefix(f"{tip}:")
-            entry = git(repo, "ls-tree", "-l", "-z", tip, "--", path)
+            entry = git(repo, "ls-tree", "-l", "-z", tip, "--", path, env=env)
             if entry not in found:  # The same file is often on the remote and in this clone.
                 found[entry] = StoredFile(path, _content(repo, path, entry), on_remote)
     return list(found.values()), reached

@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # Element is imported for type annotations only; defusedxml does not re-export
@@ -18,7 +19,7 @@ from xml.etree.ElementTree import Element
 
 import defusedxml.ElementTree as ET
 from defusedxml.common import DefusedXmlException
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, computed_field, model_validator
 
 from ci_esta.measurements import MeasurementIdentity
 from ci_esta.testing.persistence import write_atomic_text
@@ -32,6 +33,7 @@ FILE_PART_PROPERTY = "pytest-selective.part"
 #: What `JUnitCounts` keeps of the failures: this many names, each of at most this many characters.
 MAX_FAILED_NAMES = 20
 MAX_FAILED_NAME = 200
+MAX_FAILED_FILES = 1000
 
 
 def junit_report_identity(path: Path) -> MeasurementIdentity | None:
@@ -209,6 +211,55 @@ def _testcase_file_path(
     return _safe_relative_test_path(declared, suffixes) if declared is not None else None
 
 
+class TestFiles:
+    """The tracked files of a repository, to find the one that a test case is in.
+
+    pytest writes `a/b.py` as `a.b`, seen from a root that the report does not name, and puts classes behind it.
+    """
+
+    __test__ = False  # Not a test class for pytest.
+
+    def __init__(self, files: Collection[str]) -> None:
+        # The one file for a dotted name, seen from any folder; `None` for several files.
+        self._named: dict[str, str | None] = {}
+        for file in files:
+            if "." in file.rpartition("/")[2]:
+                for name in self._dotted(file.removesuffix(".py")):
+                    self._named[name] = None if name in self._named else file
+        folders = {file[:slash.start()] for file in files for slash in re.finditer("/", file)}
+        self._folders = {name for folder in folders for name in self._dotted(folder)}
+
+    @staticmethod
+    def _dotted(path: str) -> Iterator[str]:
+        while path:
+            yield path.replace("/", ".")
+            path = path.partition("/")[2]
+
+    def of(self, case: Element) -> str | None:
+        """The one file that fits, or `None` when none or several do."""
+        # For a file or folder that it could not load, pytest leaves `classname` empty and puts that in `name`.
+        not_loaded = case.get("classname") == "" and any(e.get("message") == "collection failure" for e in case)
+        name = case.get("name" if not_loaded else "classname", "")
+        path = case.get("file", "")
+        # A `.py` in `file` is where the function is written, for an inherited test another file.
+        if not path or path.endswith(".py"):
+            path = name if "/" in name else ""  # Some runners put the path in `classname`.
+        if path:
+            path = path.replace("\\", "/").removeprefix("./")
+            file = self._named.get(path.removesuffix(".py").replace("/", "."))
+            return file if file and f"/{file}".endswith(f"/{path}") else None
+        if not_loaded and name in self._folders:
+            return None
+        if name == "pytest" and case.get("name") == "internal":  # An error of pytest itself.
+            return None
+        while name not in self._named:
+            name, _, dropped = name.rpartition(".")
+            if not (dropped.isidentifier() and dropped[0].isupper()):  # Only a class, by its capital.
+                return None
+        file = self._named[name]
+        return file if file and file.endswith(".py") else None
+
+
 class JUnitCounts(BaseModel):
     """How the test cases of one JUnit report ended."""
 
@@ -218,11 +269,15 @@ class JUnitCounts(BaseModel):
     failed: NonNegativeInt
     skipped: NonNegativeInt
     failed_names: list[str] = Field(max_length=MAX_FAILED_NAMES)
+    #: Failed tests per file, the most first. What is missing up to `failed` has no file that is known.
+    failed_files: dict[str, PositiveInt] = Field(default={}, max_length=MAX_FAILED_FILES)
 
     @model_validator(mode="after")
     def _adds_up(self) -> JUnitCounts:
         if self.failed + self.skipped > self.total:
             raise ValueError("more failed and skipped tests than tests")
+        if sum(self.failed_files.values()) > self.failed:
+            raise ValueError("more failed tests in files than failed tests")
         return self
 
     @computed_field
@@ -231,8 +286,13 @@ class JUnitCounts(BaseModel):
         return self.total - self.failed - self.skipped
 
 
-def junit_counts(path: Path, clean_name: Callable[[str], str] = str) -> JUnitCounts | None:
-    """Count the test cases, or return `None` when the report does not say. `clean_name` sees a whole name, before the cut."""
+def junit_counts(
+    path: Path, clean_name: Callable[[str], str] = str, files: TestFiles | None = None
+) -> JUnitCounts | None:
+    """Count the test cases, or return `None` when the report does not say.
+
+    `clean_name` sees a whole name, before the cut. `files` finds the files of the failed tests.
+    """
     try:
         root = _parse_junit(path)
     except (LookupError, ValueError):  # An encoding that the parser does not know.
@@ -240,18 +300,21 @@ def junit_counts(path: Path, clean_name: Callable[[str], str] = str) -> JUnitCou
     if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
         return None
     total = skipped = 0
-    failed: list[str] = []
+    failed: list[Element] = []
     for case in root.iter():
         if _local_name(case.tag) != "testcase":
             continue
         total += 1
         results = {_local_name(child.tag) for child in case}
         if results & {"failure", "error"}:
-            failed.append("::".join(filter(None, (case.get("classname"), case.get("name")))))
+            failed.append(case)
         elif "skipped" in results:
             skipped += 1
-    names = [clean_name(name)[:MAX_FAILED_NAME] for name in failed[:MAX_FAILED_NAMES]]
-    return JUnitCounts(total=total, failed=len(failed), skipped=skipped, failed_names=names)
+    names = [clean_name("::".join(filter(None, (case.get("classname"), case.get("name")))))[:MAX_FAILED_NAME]
+             for case in failed[:MAX_FAILED_NAMES]]
+    placed = Counter(filter(None, map(files.of, failed))) if files else Counter()
+    return JUnitCounts(total=total, failed=len(failed), skipped=skipped, failed_names=names,
+                       failed_files=dict(placed.most_common(MAX_FAILED_FILES)))
 
 
 def junit_file_duration(path: Path) -> float | None:
