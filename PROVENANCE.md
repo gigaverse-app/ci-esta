@@ -63,6 +63,10 @@ Distributed shard range execution and completion verification are additionally p
 
 Resource observation and pytest watchdog behavior were extracted from gigaverse-backend at 33648b198dc880339f0bf3c8c9f5e60042146b14 (deployment/scripts/ci/run_with_ci_test_observability.sh and conftest.py). Application executor cleanup remains in the consumer. Extraction adds signal-group cleanup and late-session exit-status regressions. The distributed pool recipe preserves gigaverse-ai's two-shards-per-runner policy while consolidating its range arithmetic.
 
+## Test review
+
+The rules of `ci-esta-pytest slow` and of [the test review guide](docs/test-review.md) were ported from a private project with its owner's authorization to publish under Apache-2.0. The code was written anew on CI-esta's own JUnit reader. No project name, data or history is included.
+
 ## Test execution policy extraction
 
 Resource models, ordered provider resolution and boolean marker filtering originate in gigaverse-ai at `d9814b9a3` (`tests/support/resources.py` and `.github/scripts/test-lanes/select-expensive-tests.py`). The occasion policy generalizes Due whole-suite conformance (`262a6d3`), backend operational/provenance boundaries (`262e5ce36`) and web budget/freshness/serialization behavior (`5efbceea3`). See [the source map and design](docs/test-execution-policy.md). Project credentials, registrations and provisioning are not extracted.
@@ -78,3 +82,14 @@ consumer tests or moved with the canonical implementation. See the design's
 
 The input parsing, output names and step order of `actions/release-please/run.cjs` follow
 `googleapis/release-please-action` v5.0.4 (Apache-2.0), so workflows can switch between the two.
+
+## Wasted runner time
+
+The rules in `src/ci_esta/ci_observability/waste/` were ported from a private project with its owner's
+authorization to publish under Apache-2.0. They are rewritten for CI-esta's run history, and no source repository
+history is included.
+
+## Workflow waste checks
+
+The rules in `src/ci_esta/workflow_waste.py` were ported from a private project with its owner's authorization to
+publish under Apache-2.0. They are rewritten for CI-esta's workflow reader, and no source repository history is included.

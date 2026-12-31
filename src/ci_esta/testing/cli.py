@@ -80,6 +80,15 @@ def _parser() -> argparse.ArgumentParser:
     junit = commands.add_parser("junit", help="Summarize total and parallel JUnit time")
     junit.add_argument("junit_files", nargs="+", type=Path)
 
+    slow = commands.add_parser("slow", help="List the slowest tests and repeated setup from recorded test times")
+    slow.add_argument("junit_files", nargs="+", type=Path)
+    slow.add_argument("--pytest-output", action="append", type=Path, default=[],
+                      help="Output of pytest --durations=0, one run per file (repeatable)")
+    slow.add_argument("--working-directory", type=Path, default=Path("."),
+                      help='pytest\'s root directory, the "rootdir" that its output names')
+    slow.add_argument("--limit", type=int, default=20, help="Most rows in each list")
+    slow.add_argument("--json", action="store_true")
+
     learn = commands.add_parser("learn", help="Learn per-file scheduling costs from successful JUnit reports")
     learn.add_argument("junit_files", nargs="+", type=Path)
     learn.add_argument("--output", "-o", type=Path, default=Path(".test_durations"))
@@ -286,6 +295,18 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace, pytest_args:
         timings = summarize_junit_timings(args.junit_files)
         print(f"total_test_time={format_duration(timings.total_seconds)}")
         print(f"wall_time={format_duration(timings.wall_seconds)}")
+        return 0
+
+    if args.command == "slow":
+        # Imported here: the Markdown helpers load the reporting package, which no other subcommand needs.
+        from ci_esta.testing.slow_tests import review_slow_tests
+        from ci_esta.testing.slow_tests_report import render_slow_tests
+
+        try:
+            review = review_slow_tests(args.junit_files, args.pytest_output, args.working_directory, args.limit)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(review.model_dump_json(indent=2) + "\n" if args.json else render_slow_tests(review), end="")
         return 0
 
     if args.command == "canary":

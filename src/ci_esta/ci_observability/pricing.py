@@ -107,11 +107,16 @@ def resolve_rate(labels: Sequence[str], runner_name: str | None, rates: Sequence
                            usd_per_minute=Decimal(0 if public_free else GITHUB_SKU_PRICES[sku]))
 
 
+def rounded_minutes(seconds: float) -> int:
+    """GitHub bills every started minute of a job."""
+    return math.ceil(seconds / 60)
+
+
 def job_charge(rate: RunnerSkuRateV1, seconds: float) -> Decimal:
     if isinstance(rate, PluginRate):
         return rate.charge(Decimal(str(seconds)))
     assert rate.usd_per_minute is not None
-    return rate.usd_per_minute * math.ceil(seconds / 60)
+    return rate.usd_per_minute * rounded_minutes(seconds)
 
 
 def estimate_job_cost(labels: Sequence[str], wall_seconds: float, *, runner_name: str | None = None,
