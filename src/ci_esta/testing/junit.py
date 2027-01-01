@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # Element is imported for type annotations only; defusedxml does not re-export
@@ -17,7 +18,7 @@ from xml.etree.ElementTree import Element
 
 import defusedxml.ElementTree as ET
 from defusedxml.common import DefusedXmlException
-from pydantic import BaseModel, ConfigDict, computed_field
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, computed_field, model_validator
 
 from ci_esta.measurements import MeasurementIdentity
 from ci_esta.testing.persistence import write_atomic_text
@@ -28,6 +29,9 @@ EXECUTION_PROPERTY = "ci-esta.execution"
 DESELECTED_FILE_PROPERTY = "ci-esta.deselected-file"
 #: Written by pytest-selective when a session ran only part of a file, as FILE=INDEX/COUNT.
 FILE_PART_PROPERTY = "pytest-selective.part"
+#: What `JUnitCounts` keeps of the failures: this many names, each of at most this many characters.
+MAX_FAILED_NAMES = 20
+MAX_FAILED_NAME = 200
 
 
 def junit_report_identity(path: Path) -> MeasurementIdentity | None:
@@ -203,6 +207,51 @@ def _testcase_file_path(
             if candidate is not None and _is_current_test_file(candidate, working_directory):
                 return candidate
     return _safe_relative_test_path(declared, suffixes) if declared is not None else None
+
+
+class JUnitCounts(BaseModel):
+    """How the test cases of one JUnit report ended."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    total: NonNegativeInt
+    failed: NonNegativeInt
+    skipped: NonNegativeInt
+    failed_names: list[str] = Field(max_length=MAX_FAILED_NAMES)
+
+    @model_validator(mode="after")
+    def _adds_up(self) -> JUnitCounts:
+        if self.failed + self.skipped > self.total:
+            raise ValueError("more failed and skipped tests than tests")
+        return self
+
+    @computed_field
+    @property
+    def passed(self) -> int:
+        return self.total - self.failed - self.skipped
+
+
+def junit_counts(path: Path, clean_name: Callable[[str], str] = str) -> JUnitCounts | None:
+    """Count the test cases, or return `None` when the report does not say. `clean_name` sees a whole name, before the cut."""
+    try:
+        root = _parse_junit(path)
+    except (LookupError, ValueError):  # An encoding that the parser does not know.
+        return None
+    if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+        return None
+    total = skipped = 0
+    failed: list[str] = []
+    for case in root.iter():
+        if _local_name(case.tag) != "testcase":
+            continue
+        total += 1
+        results = {_local_name(child.tag) for child in case}
+        if results & {"failure", "error"}:
+            failed.append("::".join(filter(None, (case.get("classname"), case.get("name")))))
+        elif "skipped" in results:
+            skipped += 1
+    names = [clean_name(name)[:MAX_FAILED_NAME] for name in failed[:MAX_FAILED_NAMES]]
+    return JUnitCounts(total=total, failed=len(failed), skipped=skipped, failed_names=names)
 
 
 def junit_file_duration(path: Path) -> float | None:

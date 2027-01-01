@@ -160,4 +160,5 @@ in place of `-`. Anything the log names that is not in your checkout is listed o
 error and left out of the command. Add your own runner in front, such as `uv run`.
 
 The command only reads the log and prints. A passing rerun shows that those tests pass
-now; the full suite in CI still decides the pull request.
+now; the full suite in CI still decides the pull request. To show others which commit a
+local run was about, [record it](local-test-reports.md).

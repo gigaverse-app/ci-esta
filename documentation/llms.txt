@@ -34,5 +34,6 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Adoption tutorial and checklist](https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/): every capability, staged
 - [Compare runner sizes](https://ci-esta.readthedocs.io/en/latest/docs/runner-sizing/)
 - [Runner capacity and hang diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/)
+- [Record a local test run](https://ci-esta.readthedocs.io/en/latest/docs/local-test-reports/): keep what a test command did on a commit on a separate branch, as information for people; CI never reads it
 - [Benchmarks](https://ci-esta.readthedocs.io/en/latest/docs/benchmarks/2026-10-22/)
 - [Source code](https://github.com/gigaverse-app/ci-esta)

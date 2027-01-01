@@ -90,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     commands.add_parser("retry", add_help=False,
                         help="Print the commands that rerun the pytest, Bun and Lake failures in a log")
+    commands.add_parser("local-tests", add_help=False,
+                        help="Run tests here and keep a report for the tested commit on a separate branch")
     commands.add_parser("queue", add_help=False,
                         help="Measure how long a job waits for a runner, restores caches and works")
     commands.add_parser("runs", add_help=False,
@@ -112,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         from ci_esta.retry import main as retry
 
         return retry(argv[1:])
+    if argv[:1] == ["local-tests"]:
+        from ci_esta.testing.local_tests import main as local_tests
+
+        return local_tests(argv[1:])
     if argv[:1] == ["queue"]:
         from ci_esta.lean.queue_report import main as queue
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ci_esta.ci_observability.report import build_unavailable_report
+from tests.testing.git_repo import commit, git
 
 
 def test_installed_cli_renders_a_saved_report_without_credentials(tmp_path: Path) -> None:
@@ -80,3 +81,28 @@ def test_report_without_a_token_says_which_variable_and_how_to_get_one(tmp_path)
     assert result.returncode == 2
     assert "GH_TOKEN" in result.stderr and "gh auth token" in result.stderr
     assert not (tmp_path / "report").exists()
+
+
+def test_local_tests_is_offered_and_works_on_a_base_install(tmp_path, monkeypatch) -> None:
+    result = subprocess.run([sys.executable, "-m", "ci_esta.cli", "--help"], capture_output=True, text=True)
+    assert "local-tests" in result.stdout
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    git(tmp_path, "init", "-q")
+    commit(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    result = run_without_selection("ci_esta.cli", "local-tests", "check")
+    assert result.returncode == 3, result.stderr
+
+
+def test_only_the_command_line_knows_about_local_test_reports() -> None:
+    """No decision about reuse may read a report that somebody's machine made."""
+    root = Path(__file__).resolve().parents[1]
+    words = (b"local_tests", b"report_branch", b"local-test-reports")
+    naming = {
+        path.relative_to(root).as_posix() for folder in ("src", "actions", "scripts") for path in (root / folder).rglob("*")
+        if path.is_file() and path.suffix != ".pyc" and any(word in path.read_bytes() for word in words)
+    }
+    assert naming == {
+        "src/ci_esta/cli.py", "src/ci_esta/testing/local_tests.py", "src/ci_esta/testing/report_branch.py",
+    }

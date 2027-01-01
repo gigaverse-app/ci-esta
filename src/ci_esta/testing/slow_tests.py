@@ -11,12 +11,12 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from ci_esta.testing.junit import BUN_SUFFIXES, PYTEST_SUFFIXES, _local_name, _parse_junit, _testcase_file_path
+from ci_esta.testing.terminal_text import printable
 
 MIN_SHARE = 0.01
 MIN_SECONDS = 1.0
 MIN_SETUP_SECONDS = 0.1
 DEFAULT_LIMIT = 20
-MAX_NAME = 200
 
 FUNCTION = re.compile(r"\w+(?=\[|@|\Z)")
 DURATIONS_HEADER = re.compile(r"=+ slowest (?:(\d{1,9}) )?(?:test )?durations =+")
@@ -75,12 +75,6 @@ class SlowTestReview(BaseModel, frozen=True):
     tests: Ranking
     files: Ranking
     setup: SetupReport | None = None
-
-
-def _clean_name(name: str) -> str:
-    """Names are untrusted: one printable line of bounded length."""
-    name = "".join(character if character.isprintable() else " " for character in name)
-    return name if len(name) <= MAX_NAME else f"{name[:MAX_NAME - 3]}..."
 
 
 def _averages(runs: Iterable[Iterable[tuple[Hashable, float]]]) -> dict[tuple, float]:
@@ -146,7 +140,7 @@ def _rank(times: Iterable[tuple[str, float]], total: float, limit: int) -> Ranki
         seconds = round(sum(values), 3)  # compared as rounded: ten times 0.1 is below 1 in floating point
         share = round(seconds / total, 4)
         if seconds >= MIN_SECONDS and share >= MIN_SHARE:
-            rows.append(TimeShare(name=_clean_name(label), cases=len(values), seconds=seconds,
+            rows.append(TimeShare(name=printable(label, stand_in=" "), cases=len(values), seconds=seconds,
                                   longest_seconds=round(max(values), 3), share=share))
     rows.sort(key=lambda row: (-row.seconds, row.name))
     shown = rows[:limit]
@@ -185,8 +179,8 @@ def _read_durations(path: Path) -> tuple[list[tuple[tuple[str, str], float]], bo
 def _setup_time(file: str, phases: list[tuple[str, str, float]]) -> SetupTime:
     total = sum(seconds for *_, seconds in phases)
     longest = {phase: seconds for _, phase, seconds in sorted(phases, key=lambda item: item[2])}
-    return SetupTime(name=_clean_name(file), tests=len({node for node, *_ in phases}), seconds=round(total, 3),
-                     repeated_seconds=round(total - sum(longest.values()), 3))
+    return SetupTime(name=printable(file, stand_in=" "), tests=len({node for node, *_ in phases}),
+                     seconds=round(total, 3), repeated_seconds=round(total - sum(longest.values()), 3))
 
 
 def _review_setup(pytest_outputs: list[Path], limit: int) -> SetupReport:
