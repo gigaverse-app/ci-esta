@@ -20,3 +20,10 @@ distinct:
       scripts/ci/check_release_version.py runs as a standalone stdlib-only release check before ci_esta is installed,
       so it cannot import ci_esta.resources; load_per_lane_inputs is the cached wheel/checkout resource loader with
       sys.modules caching, sys.path scoping, and rollback.
+  - symbol: "src/ci_esta/replay.py::_Proof"
+    from:
+      - "src/ci_esta/measurements.py::MeasurementIdentity"
+    reason: >-
+      _Proof is a private replay-simulation record storing a passing job's completion timestamp (run_id, head_sha,
+      completed_at) for freshness checks, whereas MeasurementIdentity is the public GitHub Actions environment run
+      identity schema (run_id, run_attempt, head_sha).

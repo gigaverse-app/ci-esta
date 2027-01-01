@@ -12,14 +12,12 @@ Replays real historical CI runs (`ci-esta runs` JSONL) locally against a propose
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import ModuleType
 from typing import Literal
 
 import yaml
@@ -37,7 +35,7 @@ from ci_esta.ci_observability.waste.history import (
     was_read,
 )
 from ci_esta.git import git
-from ci_esta.resources import load_per_lane_inputs
+from ci_esta.resources import load_per_lane_inputs, parse_lanes_mapping, validate_input_paths
 from ci_esta.timing import format_duration
 
 PROG = "ci-esta replay"
@@ -130,45 +128,6 @@ def _verify_git_repo(root: Path) -> None:
         git(root, "rev-parse", "--git-dir", offline=True)
     except (OSError, subprocess.CalledProcessError) as error:
         raise ValueError(f"{root} is not a readable Git checkout") from error
-
-
-def _parse_input_paths(per_lane: ModuleType, raw_json: str | None) -> tuple[str, ...]:
-    if raw_json is None or not raw_json.strip():
-        return ()
-    try:
-        document = json.loads(raw_json)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"invalid JSON in --input-paths: {error.msg}") from error
-    if not isinstance(document, list):
-        raise ValueError("--input-paths must be a JSON array of path patterns")
-    return tuple(sorted({per_lane.validate_pattern(item, allow_globs=True) for item in document}))
-
-
-def _validate_lanes_map(raw: Mapping[object, object] | str) -> dict[str, str]:
-    if isinstance(raw, str):
-        try:
-            decoded = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"invalid JSON in --lanes: {error.msg}") from error
-        if not isinstance(decoded, dict):
-            raise ValueError("--lanes must be a non-empty JSON object mapping lane keys to job names")
-        raw = decoded
-    if not raw:
-        raise ValueError("--lanes must be a non-empty JSON object mapping lane keys to job names")
-    parsed: dict[str, str] = {}
-    seen_jobs: dict[str, str] = {}
-    for key, value in raw.items():
-        if not isinstance(key, str) or not key.strip():
-            raise ValueError("--lanes keys must be non-empty strings")
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"--lanes.{key} must be a non-empty GitHub job display name")
-        if value in seen_jobs:
-            raise ValueError(
-                f"--lanes maps both '{seen_jobs[value]}' and '{key}' to job '{value}'; job names must be distinct"
-            )
-        seen_jobs[value] = key
-        parsed[key] = value
-    return parsed
 
 
 def _strip_dot_slash(value: str) -> str:
@@ -415,7 +374,7 @@ def replay(
     if lane_input_paths is not None and lane_input_paths.strip():
         overrides = per_lane.parse_lane_input_paths(lane_input_paths)
 
-    explicit_global = _parse_input_paths(per_lane, input_paths)
+    explicit_global = validate_input_paths(input_paths, label="--input-paths") if input_paths is not None else ()
     if config is None and overrides is None and not explicit_global:
         raise ValueError("specify at least one of --lanes-config, --lane-input-paths, or --input-paths")
 
@@ -436,7 +395,7 @@ def replay(
         notes.append(f"No completed runs matched workflow '{normalized_workflow}'.")
 
     if lanes is not None:
-        lane_map = _validate_lanes_map(lanes)
+        lane_map = parse_lanes_mapping(lanes, require_distinct_jobs=True)
     else:
         candidate_keys: list[str] = []
         if config is not None:
@@ -825,7 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        parsed_lanes = _validate_lanes_map(args.lanes) if args.lanes is not None else None
+        parsed_lanes = parse_lanes_mapping(args.lanes, require_distinct_jobs=True) if args.lanes is not None else None
         lines = read_lines(args.history, sys.stdin)
         report = replay(
             lines,
