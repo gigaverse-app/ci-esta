@@ -321,3 +321,89 @@ def test_error(broken): pass
     found = junit.junit_counts(tmp_path / "report.xml")
     assert (found.total, found.passed, found.failed, found.skipped) == (5, 1, 2, 2)
     assert sorted(found.failed_names) == ["test_real::test_error", "test_real::test_fails"]
+
+
+TRACKED = [
+    "tests/test_a.py", "tests/base.py", "tests/v1.py", "tests/v1.2/test_d.py", "tests/v1.beta/test_e.py", "my-tests/test_h.py",
+    "pkg/tests/test_a.py", "pkg/tests/test_b.py", "other/tests/test_b.py", "src/login.py", "src/i.test.ts", "web/cart.test.ts",
+    "app/services.py", "cart/test_c.py", "src/cart.py", "src/a.b.test.ts", "tests/test_cart.py", "pytest.py",
+]
+NOT_LOADED = '<error message="collection failure"/>'
+
+
+def _failed_files(report: Path, tracked: list[str]) -> dict[str, int]:
+    return dict(junit.junit_counts(report, files=junit.TestFiles(tracked)).failed_files or {})
+
+
+@pytest.mark.parametrize("case, expected", [
+    pytest.param('classname="my-tests.test_h"', "my-tests/test_h.py", id="module"),
+    pytest.param('classname="pkg.tests.test_a.TestX.TestIn"', "pkg/tests/test_a.py", id="classes"),
+    pytest.param(f'classname="" name="pkg.tests.test_b">{NOT_LOADED}', "pkg/tests/test_b.py", id="file-not-loaded"),
+    pytest.param(f'classname="" name="services.cart">{NOT_LOADED}', None, id="folder-not-loaded-beside-a-file"),
+    pytest.param('classname="app.services.cart"', None, id="lower-case-is-no-class"),
+    pytest.param(f'classname="" name="cart">{NOT_LOADED}', None, id="not-loaded-could-be-a-folder"),
+    pytest.param('classname="" name="test_cart"><failure message="assert 1 == 2"/>', None, id="loaded-from-outside-the-root"),
+    pytest.param('classname="pytest" name="internal"><error message="internal error"/>', None, id="error-of-pytest-itself"),
+    pytest.param('classname="cart.TestX"', "src/cart.py", id="loaded-is-no-folder"),
+    pytest.param('classname="src/i.test.ts"', "src/i.test.ts", id="path-as-classname"),
+    pytest.param('classname="login" file="src/i.test.ts"', "src/i.test.ts", id="bun-file-before-classname"),
+    pytest.param(r'classname="x" file=".\src\i.test.ts"', "src/i.test.ts", id="bun-on-windows"),
+    pytest.param('classname="deep x &gt; login" name="each 1" file="cart.test.ts"', "web/cart.test.ts", id="bun-in-a-folder"),
+    pytest.param('classname="x" file="src/a/b.test.ts"', None, id="bun-folder-is-no-dot"),
+    pytest.param('classname="tests.test_a"', None, id="two-fit-top-and-below"),
+    pytest.param('classname="tests.test_b"', None, id="two-fit-below"),
+    pytest.param('classname="tests.v1.2.test_d"', "tests/v1.2/test_d.py", id="folder-with-a-dot"),
+    pytest.param('classname="tests.v1.2.test_gone"', None, id="number-is-no-class"),
+    pytest.param('classname="tests.v1.beta.test_gone"', None, id="folder-could-be-a-class"),
+    pytest.param('classname="login &gt; x"', None, id="not-a-module"),
+    pytest.param('name="login"', None, id="no-classname"),
+    pytest.param('classname="tests.test_nope.TestX" file="tests/base.py"', None, id="python-file-is-not-used"),
+    pytest.param('classname="login" file="/x/src/i.test.ts"', None, id="absolute-file"),
+    pytest.param("", None, id="no-attributes"),
+])
+def test_a_failed_test_has_a_file_only_when_exactly_one_fits(tmp_path: Path, case: str, expected: str | None) -> None:
+    attributes, _, inside = case.partition(">")
+    report = _write_junit(tmp_path, "report.xml",
+                          f"<testcase {attributes}>{inside or FAILED}</testcase><testcase {attributes}/>")
+    assert _failed_files(report, TRACKED) == ({expected: 1} if expected else {})
+    assert junit.junit_counts(report).failed == 1
+
+
+def test_files_of_failed_tests_are_bounded_and_the_ones_with_most_failures_stay(tmp_path: Path) -> None:
+    tracked = [f"tests/test_{number}.py" for number in range(1005)]
+    cases = [path[:-3].replace("/", ".") for path in [*tracked, tracked[-1]]]
+    report = _write_junit(tmp_path, "report.xml", "".join(_case("t", FAILED, f'classname="{case}"') for case in cases))
+    found = _failed_files(report, tracked)
+    assert len(found) == 1000 and next(iter(found.items())) == (tracked[-1], 2)
+
+
+@pytest.mark.parametrize("family", ["xunit1", "xunit2"])
+def test_real_pytest_failures_are_placed_where_pytest_collected_them(tmp_path: Path, family: str) -> None:
+    files = {
+        "sub/pytest.ini": f"[pytest]\njunit_family = {family}\naddopts = --doctest-glob=*.md --doctest-glob=*.txt\n",
+        "sub/docs/guide.md": ">>> 1\n2\n", "sub/docs/guide.py": "", "sub/tests/test_real.txt": ">>> 1\n2\n",
+        "sub/tests/base.py": "class Shared:\n    def test_inherited(self): assert False\n",
+        "sub/tests/test_broken.py": "import no_such_module_anywhere\n",
+        "sub/tests/cart/conftest.py": "import no_such_module_anywhere\n", "sub/tests/cart.py": "",
+        "sub/tests/test_real.py": """
+import pytest
+from base import Shared
+class TestIt(Shared): pass
+@pytest.mark.parametrize("value", ["a/b.py::c"])
+def test_each(value): assert False
+@pytest.fixture
+def broken(): raise OSError
+def test_error(broken): pass
+""",
+    }
+    _touch_test_files(tmp_path, *files)
+    for path, text in files.items():
+        (tmp_path / path).write_text(text)
+    ran = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=report.xml",
+                          "--continue-on-collection-errors", "sub"], cwd=tmp_path, capture_output=True, text=True)
+    assert "4 failed, 3 errors" in ran.stdout
+    # For a doctest in a text file, `xunit2` writes only `docs.guide.md`, which is no class `md` in `docs/guide.py`.
+    texts = {"sub/docs/guide.md": 1, "sub/tests/test_real.txt": 1} if family == "xunit1" else {}
+    assert _failed_files(tmp_path / "report.xml", [*files]) == {
+        "sub/tests/test_real.py": 3, "sub/tests/test_broken.py": 1, **texts,
+    }

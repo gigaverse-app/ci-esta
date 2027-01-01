@@ -42,7 +42,8 @@ ci-esta local-tests: This is information for people, not proof. CI does not read
 A failed run is recorded too. The command returns your test command's exit code, with one
 exception: when the tests returned 0 but no `passed` report could be kept, or pushed if you
 asked for that, it returns 125. It also returns 125 when it could not start the tests, and
-130 when you interrupt them. An interrupted run leaves no report.
+130 when you interrupt them. An interrupted run leaves no report, but its
+[claim](#say-what-a-change-can-affect) stays.
 
 The checkout must be clean before the run, so that the commit describes what is tested.
 CI-esta starts your command in the directory you are in. It starts no shell; for a pipe or
@@ -79,13 +80,86 @@ message, and it still counts. Change a file, and it does not.
 A small run that passes does not cover an earlier failure of the full one. Only the same
 command, run again in the same directory, does.
 
+## Say what a change can affect
+
+The author of a change often says which tests it can affect. `run` can keep that before the
+tests start, and show later which failures it held and which it missed.
+
+```sh
+uvx --from 'ci-esta>=1,<2' ci-esta local-tests run --push --affects tests/cart --why "Only the rounding changed" -- uv run pytest -q "--junitxml={junit}"
+```
+
+Use `--affects-nothing` when no test can be affected, and `--not-sure` when you do not know.
+These are different answers, and both are different from saying nothing. All three need a
+reason of at most 500 characters after `--why`.
+
+**Paths.** Give files and folders of the commit, relative to the directory you are in, like
+those of the test command. Name the tests, not the code that you changed: CI-esta does not
+notice a path without tests. A single test or a pattern such as `tests/*.py` is refused, if
+your shell did not expand it. A wrong path stops the command with code 125 before the tests.
+
+**State it once**, on the first run of a commit. Later runs on the same files are compared
+with it, also without these options. New files need a new claim. A claim cannot be changed; a
+second one stands beside the first.
+
+`run` shows the claim before the tests, and the comparison after them. `check` shows both:
+
+```text
+not passed: 1a2b3c4d5e6f
+claim 1: can affect tests/cart
+  why: Only the rounding changed
+  made when its clone held no result for these files
+  2026-12-31 10:02:05 UTC; for this commit; on origin
+- failed: uv run pytest -q --junitxml={junit}
+  exit code 1; 120 tests: 115 passed, 3 failed, 2 skipped
+  failed: tests.cart.test_total::test_sum
+  failed: tests.test_login::test_timeout
+  failed: tests.test_config::test_x
+  claim 1: of the failed tests 1 inside (tests/cart/test_total.py), 1 outside (tests/test_login.py), 1 can't be placed
+  2026-12-31 10:02:05 UTC, 1m 12s, Linux x86_64; for this commit; on origin
+A claim is what the author said. It changes no result, and a test outside it can fail for another reason than the change.
+Whether these commands run every test is not known.
+This is information for people, not proof. CI does not read it and skips nothing because of it.
+```
+
+| Words | Meaning |
+| --- | --- |
+| `inside`, `outside` | The failed test is in a file that the claim holds, or in another one. All failures count, not only the names shown |
+| `can't be placed` | CI-esta does not know which file the failed test is in |
+| `not put to the test` | No failed test is known. This does not say that the claim was right |
+| `not compared` | The author was not sure, it is not known which tests failed, or nothing shows that the claim was saved before this run |
+| `already held a result` | The clone of the author held a result for the same files before the claim was made |
+
+**A claim chooses nothing and proves nothing.** The whole command runs. `passed`, `not passed`
+and the exit codes do not depend on the claim. CI does not read it.
+
+What a claim does not tell you:
+
+- **An author can know more than CI-esta.** They can run the tests with another tool first and
+  claim afterwards. A failure on an earlier commit, or an interrupted run, may have told them
+  too. CI-esta knows only the results in the clone. In a clone of a single branch,
+  `git fetch origin local-test-reports` does not add any; `ci-esta local-tests check` does.
+- **The time is the clock of that machine**, and whoever can push can write a file.
+- **A test outside the claim can fail for another reason than the change.** It fails without
+  the change too, or only now and then. Look before you call the claim wrong.
+- **pytest does not name the file of a failed test in its report.** CI-esta looks for the one
+  file of the commit that fits. If several fit, or none, the test can't be placed. This happens
+  with `tests/test_a.py` beside `tools/tests/test_a.py`, or a doctest in a text file. Bun names
+  the file, from the directory it runs in.
+- **Only files of the commit are searched.** A failed test in a submodule or an ignored folder
+  can't be placed, or is put in a file of the commit with the same name.
+
 ## Look without CI-esta
 
 ```sh
 git fetch origin local-test-reports
 git grep -h . FETCH_HEAD -- ":/reports/$(git rev-parse HEAD)"        # reports for this commit
 git grep -l "$(git rev-parse 'HEAD^{tree}')" FETCH_HEAD -- :/reports  # also for another commit with the same files
+git grep -h . FETCH_HEAD -- ":/reports/claims/$(git rev-parse 'HEAD^{tree}')"  # claims for these files
 ```
+
+`git log --stat FETCH_HEAD` lists the newest commit first, so the commit of a claim stands below
+the commit of its report.
 
 On GitHub, switch to the branch `local-test-reports`, open `reports`, then the folder with
 the commit's id.
@@ -119,8 +193,13 @@ What a `passed` report does not tell you:
 
 One JSON file per run: the commit and its tree, the command, the directory, start and end,
 the exit code, whether the checkout changed, the number of tests, up to 20 names of failed
-tests, the operating system and the processor type. The output of the tests, the
-environment and the machine's name are not recorded.
+tests, the files of the failed tests with their number, the operating system and the
+processor type. The output of the tests, the environment and the machine's name are not
+recorded.
+
+One JSON file per claim: the commit, the time, the paths, the reason, and whether the clone
+already held a result for the same files. The report lists the claims that were stored before
+its tests started.
 
 **Secrets in the command.** CI-esta replaces with `***` what looks like one: the value of an
 environment variable, option or header with a name such as `token`, `secret`, `password` or
@@ -129,13 +208,14 @@ and your home directory `~`. This helps, but it misses others: a secret with an 
 name, a header without a space after the colon, or an option inside a quoted script. Put
 secrets in the environment, not in the command. The `recorded as` line shows what will be
 kept, before the tests start. Two commands that differ only in a hidden part count as the
-same command.
+same command. The reason of a claim is cleaned in the same way, so a word such as `token:`
+hides the rest of the sentence. The paths of a claim are kept as they are.
 
 **Your name.** Each report is a Git commit with your Git name and email, like every commit
 you make. If you have not set both, the tests do not start and Git says what is missing.
 
-**Earlier reports.** `--push` sends the whole branch, so also the reports that you kept only
-in your clone. The output says how many files went.
+**Earlier reports.** `--push` sends the whole branch, so also the reports and claims that you
+kept only in your clone. The output says how many files went.
 
 ## The branch
 

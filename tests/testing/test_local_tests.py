@@ -5,8 +5,6 @@ import os
 import platform
 import re
 import signal
-import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -22,6 +20,7 @@ from tests.testing.local_tests_repo import (  # noqa: F401
     command_that,
     encoded,
     ids,
+    interruptible_run,
     isolated_fixture,
     junit_xml,
     local_fixture,
@@ -294,13 +293,7 @@ except KeyboardInterrupt:
     time.sleep(0.5)
     open('../cleaned', 'w').close()
 """)
-    # A background job ignores Ctrl-C and its children inherit that, so take the default back first.
-    entry = "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler);" \
-            "from ci_esta.cli import main; sys.exit(main(sys.argv[1:]))"
-    process = subprocess.Popen(
-        [sys.executable, "-c", entry, "local-tests", "run", "--", *slow], cwd=project, start_new_session=True,
-        stderr=subprocess.PIPE, text=True,
-    )
+    process = interruptible_run(project, "--", *slow)
     deadline = time.monotonic() + 30
     while not (tmp_path / "ready").exists() and process.poll() is None and time.monotonic() < deadline:
         time.sleep(0.01)
