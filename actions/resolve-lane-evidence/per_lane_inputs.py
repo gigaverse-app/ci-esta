@@ -25,7 +25,7 @@ _ACTION_DIR = str(Path(__file__).resolve().parent)
 if _ACTION_DIR not in sys.path:
     sys.path.insert(0, _ACTION_DIR)
 
-from local_git import SHA_RE, BatchObjectReader, read_object  # noqa: E402
+from local_git import SHA_RE, BatchObjectReader, classify_commit_or_parent, read_object  # noqa: E402
 
 GLOB_CHARS = frozenset("*?[")
 JOB_INPUT_RE = re.compile(r"^(\.github/workflows/[^#]+)#([A-Za-z0-9_.-]+)$")
@@ -458,46 +458,23 @@ def match_lane_candidates(
             results: dict[str, dict[str, str]] = {key: {} for key in normalized_lanes}
             tree_cache: dict[str, list[TreeEntry] | None] = {}
 
-            def entries_for_commit(sha: str) -> tuple[list[TreeEntry] | None, list[dict[str, str]]]:
-                commit = reader.read("commit", sha)
-                if commit is None or "tree" not in commit:
-                    return None, []
-                tree_sha = commit["tree"]["sha"]
+            def load_tree(tree_sha: str) -> list[TreeEntry] | None:
                 if tree_sha not in tree_cache:
                     walked = _walk_local_tree(reader, tree_sha)
                     if walked is not None:
                         walked.sort(key=lambda item: item.path)
                     tree_cache[tree_sha] = walked
-                return tree_cache[tree_sha], commit["parents"]
+                return tree_cache[tree_sha]
 
             for sha in candidates:
-                if not SHA_RE.fullmatch(sha):
-                    for key in normalized_lanes:
-                        results[key][sha] = "unknown"
-                    continue
-                entries, parents = entries_for_commit(sha)
-                if entries is None:
-                    for key in normalized_lanes:
-                        results[key][sha] = "unknown"
-                    continue
-                parent_entries: list[TreeEntry] | None = None
-                parent_loaded = False
                 for key, pats in normalized_lanes.items():
-                    if signature(entries, pats) == target_sigs[key]:
-                        results[key][sha] = "match"
-                        continue
-                    if not parents:
-                        results[key][sha] = "mismatch"
-                        continue
-                    if not parent_loaded:
-                        parent_entries, _ = entries_for_commit(parents[0]["sha"])
-                        parent_loaded = True
-                    if parent_entries is None:
-                        results[key][sha] = "unknown"
-                    elif signature(parent_entries, pats) == target_sigs[key]:
-                        results[key][sha] = "match"
-                    else:
-                        results[key][sha] = "mismatch"
+                    target_sig = target_sigs[key]
+                    results[key][sha] = classify_commit_or_parent(
+                        reader,
+                        sha,
+                        load_tree,
+                        lambda entries, p=pats, expected=target_sig: signature(entries, p) == expected,
+                    )
             return results
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return unknown_map

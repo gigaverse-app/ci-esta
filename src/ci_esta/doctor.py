@@ -36,7 +36,7 @@ from ci_esta.ci_observability.waste.history import read_lines
 from ci_esta.ci_observability.waste.models import Cause, FixV1, WasteReportV1
 from ci_esta.ci_observability.waste.report import analyze as analyze_waste
 from ci_esta.timing import format_duration
-from ci_esta.workflow_contracts import is_ci_esta_action
+from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
 
 PROG = "ci-esta doctor"
 
@@ -129,7 +129,7 @@ def _is_guard_action(uses: str) -> bool:
     return (
         is_ci_esta_action(uses, "resolve-lane-evidence")
         or is_ci_esta_action(uses, "plan-work")
-        or uses.split("@", 1)[0].rstrip("/").lower() in _EXTERNAL_GUARD_ACTIONS
+        or normalize_uses_target(uses) in _EXTERNAL_GUARD_ACTIONS
     )
 
 

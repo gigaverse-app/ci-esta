@@ -44,7 +44,7 @@ def format_pr_evidence_marker(pull_request_number: int, head_sha: str) -> str:
     return f"PR evidence #{pull_request_number} head {head_sha}"
 
 
-def _normalize_uses_target(uses: object) -> str | None:
+def normalize_uses_target(uses: object) -> str | None:
     if not isinstance(uses, str):
         return None
     target = uses.split("@", 1)[0].rstrip("/").lower()
@@ -53,7 +53,7 @@ def _normalize_uses_target(uses: object) -> str | None:
 
 def is_ci_esta_action(uses: object, action_name: str) -> bool:
     """True when ``uses:`` invokes a CI-esta composite action (remote or local ``./`` path)."""
-    target = _normalize_uses_target(uses)
+    target = normalize_uses_target(uses)
     if target is None:
         return False
     suffix = f"/actions/{action_name.lower()}"
@@ -66,7 +66,7 @@ def is_ci_esta_action(uses: object, action_name: str) -> bool:
 
 def is_ci_esta_workflow(uses: object, workflow_file: str) -> bool:
     """True when ``uses:`` invokes a CI-esta reusable workflow (remote or local ``./`` path)."""
-    target = _normalize_uses_target(uses)
+    target = normalize_uses_target(uses)
     if target is None:
         return False
     suffix = f"/.github/workflows/{workflow_file.lower()}"

@@ -14,7 +14,7 @@ from ci_esta.testing.workflow_policy import (
     find_implicit_success_in_workflow,
     find_release_scope_issues_in_workflow,
 )
-from ci_esta.workflow_contracts import is_ci_esta_action
+from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 
 DEFAULT_GATE = "Validation gate"
@@ -122,8 +122,7 @@ def _is_reporting_only_job(job: object) -> bool:
         if is_ci_esta_action(uses, "ci-observability"):
             has_observability = True
             continue
-        target = uses.split("@", 1)[0].rstrip("/").lower()
-        if target not in _REPORTING_HELPER_ACTIONS:
+        if normalize_uses_target(uses) not in _REPORTING_HELPER_ACTIONS:
             return False
     return has_observability
 
