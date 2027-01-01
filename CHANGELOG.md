@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.55.0](https://github.com/gigaverse-app/ci-esta/compare/v1.54.1...v1.55.0) (2027-01-01)
+
+
+### Features
+
+* **adoption:** report waste that any workflow file shows ([#413](https://github.com/gigaverse-app/ci-esta/issues/413)) ([8cdf25e](https://github.com/gigaverse-app/ci-esta/commit/8cdf25eb0edb317c9050226dcdf228f0a56f4f1a))
+* harden onboarding guards, per-lane evidence, sticky PR resolution, doctor and scaffolds ([#421](https://github.com/gigaverse-app/ci-esta/issues/421)) ([812bbf1](https://github.com/gigaverse-app/ci-esta/commit/812bbf1cc762cdea23b275e1c5a0a2ff7befc72e))
+* **local-tests:** record a local test run beside the branch ([#418](https://github.com/gigaverse-app/ci-esta/issues/418)) ([b828f35](https://github.com/gigaverse-app/ci-esta/commit/b828f353286bd27075ba64282cc94e607a36abfd))
+* **observability:** price Namespace runners and six new GitHub labels ([#414](https://github.com/gigaverse-app/ci-esta/issues/414)) ([785e8fa](https://github.com/gigaverse-app/ci-esta/commit/785e8fa26b1871c91912342fc49825eb5651ceef))
+* **observability:** report wasted runner time with ci-esta waste ([#415](https://github.com/gigaverse-app/ci-esta/issues/415)) ([91b49bc](https://github.com/gigaverse-app/ci-esta/commit/91b49bc870996c2cfc6ff85e386583e98044f39e))
+* **testing:** list slow tests and repeated setup from recorded times ([#416](https://github.com/gigaverse-app/ci-esta/issues/416)) ([ed8f3bb](https://github.com/gigaverse-app/ci-esta/commit/ed8f3bbfaf138f0942067670734a5a0a77d0dd67))
+
+
+### Bug fixes
+
+* **skills:** make the setup skill's frontmatter valid YAML ([#417](https://github.com/gigaverse-app/ci-esta/issues/417)) ([86908b0](https://github.com/gigaverse-app/ci-esta/commit/86908b02686fcc4547a8980961a529360afa6b21))
+
 ## [1.54.1](https://github.com/gigaverse-app/ci-esta/compare/v1.54.0...v1.54.1) (2026-12-23)
 
 
