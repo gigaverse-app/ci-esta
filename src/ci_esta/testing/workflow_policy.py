@@ -88,6 +88,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 
 from ci_esta.testing.gha_expressions import unwrap_expression
+from ci_esta.workflow_contracts import is_ci_esta_action, missing_job_permissions
 from ci_esta.workflow_graph import job_needs
 
 
@@ -666,10 +667,7 @@ def assert_no_implicit_success_on_skipped_ancestors(
     )
 
 
-_RELEASE_SCOPE_REMOTE = "gigaverse-app/ci-esta/actions/release-scope"
-_RELEASE_SCOPE_REQUIRED_SCOPES = ("contents", "pull-requests")
-_GRANTED_PERMISSION_LEVELS = frozenset({"read", "write"})
-_READ_OR_WRITE_ALL = frozenset({"read-all", "write-all"})
+_RELEASE_SCOPE_REQUIRED_SCOPES = {"contents": "read", "pull-requests": "read"}
 _DIRECT_HEAD_REFS = frozenset(
     {
         "github.event.pull_request.head.sha",
@@ -702,15 +700,7 @@ class ReleaseScopeWiringIssue(_WorkflowJob):
 
 
 def _is_release_scope_step(step: dict[object, object]) -> bool:
-    uses = step.get("uses")
-    if not isinstance(uses, str):
-        return False
-    target = uses.split("@", 1)[0].rstrip("/").lower()
-    return (
-        target == _RELEASE_SCOPE_REMOTE
-        or target == "./actions/release-scope"
-        or (target.startswith("./") and target.endswith("/actions/release-scope"))
-    )
+    return is_ci_esta_action(step.get("uses"), "release-scope")
 
 
 def _only_workflow_call_trigger(document: WorkflowDocument) -> bool:
@@ -733,23 +723,17 @@ def _missing_release_scope_permissions(document: WorkflowDocument, job: dict[obj
     calls ``pulls.get`` and ``repos.getBranch``, requiring both
     ``contents: read`` and ``pull-requests: read``.
     """
-    if "permissions" in job:
-        effective = job["permissions"]
-    elif "permissions" in document:
-        effective = document["permissions"]
-    else:
-        return None if _only_workflow_call_trigger(document) else list(_RELEASE_SCOPE_REQUIRED_SCOPES)
-
-    if isinstance(effective, str) and effective.strip().lower() in _READ_OR_WRITE_ALL:
-        return []
-    if isinstance(effective, dict):
-        missing = [
-            scope
-            for scope in _RELEASE_SCOPE_REQUIRED_SCOPES
-            if str(effective.get(scope, "")).strip().lower() not in _GRANTED_PERMISSION_LEVELS
-        ]
-        return missing
-    return list(_RELEASE_SCOPE_REQUIRED_SCOPES)
+    if "permissions" not in job and "permissions" not in document and _only_workflow_call_trigger(document):
+        return None
+    return [
+        scope
+        for scope, _ in missing_job_permissions(
+            document,
+            job,
+            _RELEASE_SCOPE_REQUIRED_SCOPES,
+            default_grants_all=False,
+        )
+    ]
 
 
 def _is_root_checkout_step(step: dict[object, object]) -> bool:

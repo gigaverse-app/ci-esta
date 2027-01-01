@@ -20,6 +20,7 @@ from ci_esta.ci_observability.models import GitHubPRDetailsV1, GitHubRunV1
 from ci_esta.measurements import MeasurementIdentity
 from ci_esta.testing.timing_history import merge_observations
 from ci_esta.testing.timing_store import ImportedTimingSource, TimingHistory, observation_stamp
+from ci_esta.workflow_contracts import format_pr_evidence_marker
 
 
 class TimingMeasurements(BaseModel):
@@ -151,7 +152,7 @@ class MergedPRTimingCollector:
         if source is None:
             return PromotionDecision(status="rejected", reason="no eligible merged same-repository source")
         jobs = self.client.list_jobs(source.id, run_attempt=source.run_attempt)
-        marker = f"PR evidence #{pr.number} head {pr.head.sha}"
+        marker = format_pr_evidence_marker(pr.number, pr.head.sha)
         owned = any(step.name == marker and step.conclusion == "success" for job in jobs for step in job.steps)
         if not self.policy.automatic and not owned:
             return PromotionDecision(status="rejected", reason="missing successful PR ownership marker")

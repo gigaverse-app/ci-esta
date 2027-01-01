@@ -443,6 +443,9 @@ jobs:
           required-gates-json: '[{"kind":"actions_job","job_name":"GATE"}]'
           analyze-critical-path: 'true'
           post-sticky: 'false'
+          # When enabling post-sticky: 'true', grant `pull-requests: write` and optionally pass:
+          # pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
+          # (ci-observability@v1 also auto-resolves the PR when workflow_run.pull_requests is empty.)
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -457,7 +460,9 @@ jobs:
   It checks out and runs nothing from the observed run. Write `actions/upload-artifact` with the reference the
   repository already uses for it, SHA or tag; only the CI-esta action stays `@v1`. If the repository runs zizmor, add
   `# zizmor: ignore[dangerous-triggers]` above `workflow_run` with that reason. Post PR comments
-  (`post-sticky: 'true'`, `pull-requests: write`) only if the human asks for them.
+  (`post-sticky: 'true'`, `pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}`,
+  and `pull-requests: write`) only if the human asks for them; `ci-observability@v1` auto-resolves the PR when
+  GitHub omits `workflow_run.pull_requests`.
 - Full adoption selects the applicable capabilities above. For narrower reporting-only tasks, keep the requested scope. Do not reinterpret full adoption as reporting-only.
 
 *Check:* the repository's own workflow linters pass (`actionlint`, `zizmor` or pre-commit, whichever it uses), and

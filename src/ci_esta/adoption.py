@@ -12,7 +12,9 @@ import re
 import shlex
 import subprocess
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -20,6 +22,14 @@ from selective_deps import DependencyDeclarationError
 
 from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.path_lists import UnlistedFiles, unlisted_files
+from ci_esta.workflow_contracts import (
+    PR_EVIDENCE_STEP_EXPRESSION_PATTERN,
+    PR_EVIDENCE_STEP_TEMPLATE,
+    is_ci_esta_action,
+    is_ci_esta_workflow,
+    is_ci_observability_call,
+    missing_job_permissions,
+)
 from ci_esta.workflow_graph import WorkflowGraph, matrix_combinations, prerequisites
 from ci_esta.workflow_waste import workflow_waste
 
@@ -29,6 +39,7 @@ PACKING_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/
 GATE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/"
 PATH_LIST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#lists-that-decide-whether-a-check-runs"
 REUSE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/"
+OBSERVABILITY_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/"
 WASTE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/"
 FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
@@ -52,6 +63,83 @@ JUDGES_RESULTS = re.compile(r"needs\.(?:\*|[\w-]+)\.result|toJSON\(\s*needs\s*\)
 # Planners whose output decides which entries share a runner; a matrix read from one is already packed.
 PACKING_ACTIONS = ("gigaverse-app/ci-esta/actions/plan-runner-pools", "gigaverse-app/ci-esta/actions/plan-pytest-shards")
 SHA_REF = re.compile(r"@[0-9a-f]{40}$")
+_REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS = {"actions": "read", "pull-requests": "read"}
+_STICKY_REQUIRED_PERMISSIONS = {"pull-requests": "write", "actions": "read", "contents": "read"}
+_ADMISSION_GUARD_TOKENS = (".outputs.reused", ".outputs.lanes", ".outputs.admitted-lanes", ".outputs.matrix")
+
+
+def find_reuse_after_merge_permission_gaps(workflow: dict[object, object]) -> list[tuple[str, list[str]]]:
+    """Return ``(job_id, missing_scopes)`` for jobs calling ``resolve-lane-evidence`` with
+    ``reuse-after-merge: 'true'`` whose explicit ``permissions:`` omit ``actions: read`` or
+    ``pull-requests: read``.
+    """
+    raw_jobs = workflow.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return []
+    gaps: list[tuple[str, list[str]]] = []
+    for job_id, job in raw_jobs.items():
+        if not isinstance(job, dict):
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        uses_after_merge = any(
+            isinstance(step, dict)
+            and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
+            and isinstance(step.get("with"), dict)
+            and str(step["with"].get("reuse-after-merge", "")).strip().lower() == "true"
+            for step in steps
+        )
+        if not uses_after_merge:
+            continue
+        missing = [
+            scope
+            for scope, _ in missing_job_permissions(
+                workflow,
+                job,
+                _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS,
+                default_grants_all=True,
+            )
+        ]
+        if missing:
+            gaps.append((str(job_id), missing))
+    return gaps
+
+
+def _service_descriptions(services: object) -> list[str]:
+    """Describe container services declared on a job (dict, list, or compact scalar)."""
+    if isinstance(services, dict):
+        items: list[str] = []
+        for name, spec in services.items():
+            if isinstance(spec, dict) and spec.get("image"):
+                items.append(f"{name} ({spec['image']})")
+            elif isinstance(spec, str) and spec.strip():
+                items.append(f"{name} ({spec.strip()})")
+            else:
+                items.append(str(name))
+        return items
+    if isinstance(services, str) and services.strip():
+        return [services.strip()]
+    if isinstance(services, list):
+        return [str(entry) for entry in services if entry]
+    return []
+
+
+def _sticky_enabled(step: "_Step") -> bool:
+    """Return True when a ci-observability call statically enables sticky PR comments."""
+    if is_ci_esta_action(step.uses, "ci-observability"):
+        default = True
+    elif is_ci_esta_workflow(step.uses, "report.yml"):
+        default = False
+    else:
+        return False
+    raw_value = step.inputs.get("post-sticky")
+    if raw_value is None:
+        return default
+    text = str(raw_value).strip()
+    if "${{" in text:
+        return False
+    return text.lower() == "true"
 
 
 class _Step(BaseModel):
@@ -100,6 +188,58 @@ class Suggestion(BaseModel):
     guide: str = GUIDE
 
 
+@dataclass(frozen=True)
+class SuggestionMeta:
+    """Canonical priority, short title, and scaffold fix command for an adoption suggestion ID."""
+
+    priority: Literal["high", "medium", "low"]
+    title: str
+    fix_command: str | None = None
+
+
+SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
+    "reporting": SuggestionMeta("high", "Missing completed-run observer workflow", "ci-esta init observer"),
+    "sticky-concurrency": SuggestionMeta(
+        "high", "Staged PR report jobs lack a shared concurrency group", "ci-esta init observer"
+    ),
+    "sticky-permissions": SuggestionMeta(
+        "high", "Sticky PR reporter lacks required workflow permissions", "ci-esta init observer"
+    ),
+    "reuse-after-merge-permissions": SuggestionMeta(
+        "high", "reuse-after-merge lacks required read permissions", "ci-esta add evidence-reuse"
+    ),
+    "no-cancel-rule": SuggestionMeta("high", "Workflow does not cancel superseded runs"),
+    "push-and-pull-request": SuggestionMeta("high", "Workflow runs twice on pull request branches"),
+    "no-time-limit": SuggestionMeta("medium", "Jobs have no timeout-minutes limit"),
+    "install-without-cache": SuggestionMeta("medium", "Dependency installation runs without a cache"),
+    "gate-indirect": SuggestionMeta(
+        "high", "Aggregate gate reaches jobs through a failure-tolerant prerequisite"
+    ),
+    "reuse-receipt": SuggestionMeta(
+        "high", "Evidence reuse lacks a completion receipt step", "ci-esta add evidence-reuse"
+    ),
+    "reuse-no-lanes": SuggestionMeta(
+        "high", "Evidence reuse configured with empty lanes", "ci-esta add evidence-reuse"
+    ),
+    "reuse-ownership-marker": SuggestionMeta(
+        "high", "reuse-after-merge lacks PR evidence ownership marker", "ci-esta add evidence-reuse"
+    ),
+    "path-list-gap": SuggestionMeta("high", "Path filter omits files executed by the job"),
+    "release-refresh-timing": SuggestionMeta("high", "Release Please refresh races with main CI"),
+    "python-selection": SuggestionMeta("medium", "Python tests run without affected-test selection"),
+    "bun-reporting": SuggestionMeta("medium", "Bun tests run without CI-esta selection/reporting"),
+    "failed-first": SuggestionMeta("low", "Previous failures are not re-run first"),
+    "matrix-setup": SuggestionMeta("medium", "Matrix jobs may repeat setup across runners"),
+    "checkpoint-policy": SuggestionMeta(
+        "medium", "Copied full-run checkpoint policy", "ci-esta init weekly-checkpoint"
+    ),
+    "timing-feedback": SuggestionMeta("medium", "Timing history learned without shared restore"),
+    "merged-pr-timing-promotion": SuggestionMeta("medium", "Timing history not restored before planning"),
+    "history-restore": SuggestionMeta("medium", "Timing history written without a shared reader"),
+    "history-writer": SuggestionMeta("low", "Timing history restored without a shared writer"),
+}
+
+
 class JobSummary(BaseModel):
     id: str
     #: The check name GitHub shows, which `--gate` and `required-gates-json` take.
@@ -117,6 +257,8 @@ class JobSummary(BaseModel):
     #: Its steps read prerequisites' results; adding a job to `needs` is what a gap fix needs then.
     judges_results: bool = False
     runner_providers: dict[str, list[str]] = Field(default_factory=dict)
+    services: list[str] = Field(default_factory=list)
+    has_admission_guard: bool = False
 
 
 class WorkflowSummary(BaseModel):
@@ -274,6 +416,7 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
     provider_findings: list[Suggestion] = []
     planners = {job_id for job_id, job in parsed.jobs.items()
                 if any(step.uses.startswith(PACKING_ACTIONS) for step in job.steps)}
+    raw_jobs = raw.get("jobs") if isinstance(raw.get("jobs"), dict) else {}
     for job_id, job in parsed.jobs.items():
         needs = [job.needs] if isinstance(job.needs, str) else list(job.needs)
         commands = [command for step in job.steps if step.run for command in PYTHON_TESTS.findall(step.run)]
@@ -297,15 +440,21 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
             if labels:
                 providers[name] = labels
             provider_findings.extend(findings)
+        raw_job = raw_jobs.get(job_id) if isinstance(raw_jobs, dict) else None
+        services = _service_descriptions(raw_job.get("services")) if isinstance(raw_job, dict) else []
+        condition_text = str(job.condition or "")
+        has_admission_guard = any(token in condition_text for token in _ADMISSION_GUARD_TOKENS)
         jobs.append(JobSummary(
             id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, packed_by=packed_by,
             matrix_size=_matrix_size(matrix), test_commands=sorted(set(commands)), runs_after_failure=after_failure,
             gate_candidate=aggregates or (after_failure and len(needs) >= 2 and not reusable_call and not commands),
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
             runner_providers=providers,
+            services=services,
+            has_admission_guard=has_admission_guard,
         ))
     reporters = {job_id: job.concurrency for job_id, job in parsed.jobs.items()
-                 if any(step.uses.split("@", 1)[0].endswith("actions/ci-observability") for step in job.steps)}
+                 if any(is_ci_esta_action(step.uses, "ci-observability") for step in job.steps)}
     groups = {str(group.get("group") if isinstance(group, dict) else group) for group in reporters.values()}
     if any(step.inputs.get("sticky-phase") for job in parsed.jobs.values() for step in job.steps) and (len(groups) > 1 or groups == {"None"}):
         provider_findings.append(Suggestion(
@@ -313,7 +462,46 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
             advice=f"{source}: {', '.join(reporters)} edit one pull request comment in stages without sharing one `concurrency` "
                    "group, so an older page can replace a newer one. Give every job that writes the comment, the completed-run "
                    "observer included, the same group with `cancel-in-progress: false`."))
-    summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=_triggers(raw), jobs=jobs)
+    triggers = _triggers(raw)
+    if set(triggers) != {"workflow_call"}:
+        for job_id, job in parsed.jobs.items():
+            raw_job = raw_jobs.get(job_id) if isinstance(raw_jobs, dict) else None
+            if not isinstance(raw_job, dict):
+                continue
+            if not any(step.uses and _sticky_enabled(step) for step in (job, *job.steps)):
+                continue
+            missing_sticky = missing_job_permissions(
+                raw, raw_job, _STICKY_REQUIRED_PERMISSIONS, default_grants_all=True
+            )
+            if missing_sticky:
+                needed = ", ".join(f"`{scope}: {level}`" for scope, level in missing_sticky)
+                provider_findings.append(Suggestion(
+                    id="sticky-permissions",
+                    evidence=[source],
+                    guide=OBSERVABILITY_GUIDE,
+                    advice=(
+                        f"{source}: job '{job_id}' runs ci-observability with sticky PR comments enabled "
+                        f"(`post-sticky` defaults to `'true'` on the action) without {needed} in its "
+                        "effective `permissions:` (job-level `permissions:` replaces workflow-level "
+                        "`permissions:`). Grant `pull-requests: write`, `actions: read`, and "
+                        "`contents: read`, or set `post-sticky: 'false'`."
+                    ),
+                ))
+    for job_id, missing in find_reuse_after_merge_permission_gaps(raw):
+        scopes = ", ".join(f"`{scope}: read`" for scope in missing)
+        provider_findings.append(Suggestion(
+            id="reuse-after-merge-permissions",
+            evidence=[source],
+            guide=REUSE_GUIDE,
+            advice=(
+                f"{source}: job '{job_id}' calls resolve-lane-evidence with `reuse-after-merge: 'true'` "
+                f"without {scopes} in its effective `permissions:` (job-level `permissions:` replaces "
+                "workflow-level `permissions:`). Without `pull-requests: read` and `actions: read`, "
+                "merged-PR discovery fails with 403 on `commits/{sha}/pulls` or workflow run lookups "
+                "and reruns every lane."
+            ),
+        ))
+    summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=triggers, jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])
         summary.outside_gate = [job.id for job in jobs if job.id not in reached]
@@ -430,6 +618,20 @@ def _read(path: Path) -> str:
         return ""
 
 
+def primary_workflow(report: AdoptionReport) -> WorkflowSummary | None:
+    """Pick the main validation workflow, excluding ``workflow_run`` observers."""
+    non_observers = [flow for flow in report.workflows if "workflow_run" not in flow.triggers]
+    if not non_observers:
+        return None
+    candidates = (
+        [flow for flow in non_observers if "pull_request" in flow.triggers and flow.runs_tests]
+        or [flow for flow in non_observers if flow.runs_tests]
+        or [flow for flow in non_observers if "pull_request" in flow.triggers]
+        or non_observers
+    )
+    return max(candidates, key=lambda item: (bool(item.gates), len(item.jobs), item.source))
+
+
 def _next_steps(report: AdoptionReport) -> list[str]:
     candidates = [flow for flow in report.workflows if "pull_request" in flow.triggers and flow.runs_tests] or [
         flow for flow in report.workflows if flow.runs_tests]
@@ -521,13 +723,14 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
                 advise("matrix-setup", f"{flow.source}: '{job.id}' runs {', '.join(job.test_commands)} in {size}. "
                        "If the report shows per-job setup comparable to test time, pack several matrix entries per "
                        "runner with plan-runner-pools.", [flow.source], PACKING_GUIDE)
-    if report.files and not (ci("ci-observability") or uses("gigaverse-app/ci-esta/.github/workflows/report.yml")):
+    if report.files and not any(is_ci_observability_call(item.uses) for item in report.actions):
         observed = [flow.source for flow in report.workflows if flow.runs_tests] or report.files[:1]
         advise("reporting", "No completed-run reporter found. Measure with `ci-esta report` first (see next steps); "
                "add the observer workflow once the change can merge to the default branch.", observed)
-    evidence = ci("resolve-lane-evidence")
-    # A called workflow names its step after the receipt the caller passes in, as `inputs.<name>receipt`.
-    if evidence and not any(re.search(r"(?:outputs|inputs)\.[a-z0-9_-]*receipt(?![a-z0-9_-])", name)
+    evidence = [item for item in report.actions if is_ci_esta_action(item.uses, "resolve-lane-evidence")]
+    # A called workflow names its step after the receipt the caller passes in, as `inputs.<name>receipt`
+    # or `fromJSON(needs.plan.outputs.receipts).<lane>` in per-lane mode.
+    if evidence and not any(re.search(r"(?:outputs|inputs)\.[a-z0-9_-]*receipts?(?![a-z0-9_-])", name)
                             for _, name in job_steps):
         advise("reuse-receipt", "resolve-lane-evidence is wired, but no job step is named after its receipt output. Without a final successful step named with the receipt, no run can ever be reused.", [item.source for item in evidence])
     laneless = [item.source for item in evidence if _is_empty_map(item.inputs.get("lanes"))]
@@ -543,9 +746,17 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
                "for tool configuration and lock files the job reads, which this check does not judge.",
                [item.workflow], PATH_LIST_GUIDE)
     after_merge = [item for item in evidence if str(item.inputs.get("reuse-after-merge", "")).lower() == "true"]
-    marker = re.compile(r"PR evidence #\$\{\{\s*github\.event\.pull_request\.number\s*\}\}")
-    if after_merge and not any(marker.search(name) for _, name in job_steps):
-        advise("reuse-ownership-marker", "Reuse after a merge is enabled, but no top-level job step is named 'PR evidence #<number> head <sha>'. GitHub often omits a run's pull request, and without the marker the push after a merge rejects every PR run and reruns all lanes.", [item.source for item in after_merge])
+    if after_merge and not any(PR_EVIDENCE_STEP_EXPRESSION_PATTERN.search(name) for _, name in job_steps):
+        advise(
+            "reuse-ownership-marker",
+            "Reuse after a merge is enabled, but no top-level job step matches "
+            f'`name: "{PR_EVIDENCE_STEP_TEMPLATE}"` '
+            "(quote the value in YAML so `#` is not parsed as a comment). "
+            "GitHub often omits a run's pull request, and without the marker the push after a merge "
+            "rejects every PR run and reruns all lanes.",
+            [item.source for item in after_merge],
+            REUSE_GUIDE,
+        )
     version_only = [item for item in evidence if str(item.inputs.get("reuse-version-only-release", "")).lower() == "true"]
     releasers = {item.source for item in [*uses("googleapis/release-please-action"), *ci("release-please")]}
     on_push = sorted(flow.source for flow in report.workflows
