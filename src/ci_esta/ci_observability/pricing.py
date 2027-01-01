@@ -47,13 +47,15 @@ GITHUB_SKU_PRICES = {
     "windows_4_core_gpu": "0.102",
 }
 
+# Labels verified 2026-12-29 against https://docs.github.com/en/actions/reference/runners/github-hosted-runners
 STANDARD_LABEL_SKUS = {
-    **dict.fromkeys(("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04"), "actions_linux"),
-    **dict.fromkeys(("ubuntu-22.04-arm", "ubuntu-24.04-arm"), "actions_linux_arm"),
+    **dict.fromkeys(("ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"), "actions_linux"),
+    **dict.fromkeys(("ubuntu-22.04-arm", "ubuntu-24.04-arm", "ubuntu-26.04-arm"), "actions_linux_arm"),
     "ubuntu-slim": "actions_linux_slim",
-    **dict.fromkeys(("windows-latest", "windows-2022", "windows-2025"), "actions_windows"),
-    "windows-11-arm": "actions_windows_arm",
-    **dict.fromkeys(("macos-latest", "macos-14", "macos-15", "macos-15-intel", "macos-26"), "actions_macos"),
+    **dict.fromkeys(("windows-latest", "windows-2022", "windows-2025", "windows-2025-vs2026"), "actions_windows"),
+    **dict.fromkeys(("windows-11-arm", "windows-11-vs2026-arm"), "actions_windows_arm"),
+    **dict.fromkeys(("macos-latest", "macos-14", "macos-15", "macos-15-intel", "macos-26", "macos-26-intel",
+                     "xcode-27"), "actions_macos"),
 }
 OFFICIAL_LABEL_SKUS = {
     **STANDARD_LABEL_SKUS,

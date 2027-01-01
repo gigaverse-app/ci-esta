@@ -12,7 +12,8 @@ attempt is [rounded up to a microdollar](https://usejog.com/docs/costs/) before
 summing. Explicit label mappings win and keep their per-minute rules. Unknown
 or ambiguous timed jobs withhold the total. See [runner pricing](github-actions-observability.md)
 for mixed runs, overrides and adding another provider. Reporting never changes
-where jobs run.
+where jobs run. To compare Jog with GitHub and Namespace, see
+[Choose a runner provider](runner-providers.md).
 
 ## Host telemetry and right-sizing via Jog's API
 

@@ -41,9 +41,12 @@ from tests.ci_observability.sizing_builders import (
     make_sizing_sample,
     make_step_samples,
 )
+from tests.ci_observability.test_jog_support import _jog_report
 from tests.test_cli import run_without_selection
 
 BENCHMARKS_DIR = Path(__file__).resolve().parents[2] / "docs" / "benchmarks"
+NAMESPACE_LABEL = "nscloud-ubuntu-24.04-amd64-4x8"
+NAMESPACE_NAME = "nsc-runner-abc123"
 
 
 def _saved_benchmark_reports() -> list[CiObservabilityReportV1]:
@@ -1155,3 +1158,86 @@ def test_filtered_attempts_still_block_unsafe_downsizes(killed_runner: str, pass
     candidate = next(c for c in decision.candidates if c.target.runner_label == "jog-4vcpu")
     assert not candidate.eligible
     assert any(g.code == GuardCode.OOM_KILLS_OBSERVED for g in candidate.guards)
+
+
+@pytest.mark.parametrize("label,sibling", [
+    ("ubuntu-26.04", "ubuntu-24.04"), ("ubuntu-26.04-arm", "ubuntu-24.04-arm"),
+    ("windows-2025-vs2026", "windows-2025"), ("windows-11-vs2026-arm", "windows-11-arm"),
+    ("xcode-27", "macos-26"), ("macos-26-intel", "macos-15-intel"),
+])
+def test_new_standard_labels_size_like_their_siblings(label: str, sibling: str) -> None:
+    new, known = (resolve_runner_spec([name], repository_private=True, pricing_plugins=()) for name in (label, sibling))
+    assert new.runner_label == label
+    assert new.model_copy(update={"runner_label": sibling}) == known
+
+
+@pytest.mark.parametrize("plugins", [("namespace",), ("auto",), ()])
+def test_namespace_has_no_sizing_price_or_cores(plugins: tuple[str, ...]) -> None:
+    spec = resolve_runner_spec([NAMESPACE_LABEL], runner_name=NAMESPACE_NAME, pricing_plugins=plugins,
+                               observed_cores=4.0)
+    assert (spec.runner_label, spec.provider, spec.family) == (NAMESPACE_LABEL, "custom", "custom")
+    assert spec.cores is None and spec.usd_per_minute is None
+    assert spec.billing_unit == BillingUnit.UNKNOWN
+    assert charge_runner_spec(spec, 61.0) is None
+
+
+def test_an_explicit_rate_still_prices_a_namespace_label_in_sizing() -> None:
+    rate = RunnerSkuRateV1(sku="custom", runner_label=NAMESPACE_LABEL, usd_per_minute=Decimal("0.006"),
+                           allocated_cores=4)
+    spec = resolve_runner_spec([NAMESPACE_LABEL], runner_name=NAMESPACE_NAME, rates=[rate])
+    assert (spec.cores, spec.usd_per_minute, spec.billing_unit) == (4.0, Decimal("0.006"), BillingUnit.PER_MINUTE)
+    assert charge_runner_spec(spec, 61.0) == Decimal("0.012")
+
+
+def test_selecting_jog_by_name_still_prices_it_in_sizing() -> None:
+    spec = resolve_runner_spec(["jog-8vcpu"], pricing_plugins=("jog",))
+    assert (spec.provider, spec.cores, spec.billing_unit) == ("jog", 8.0, BillingUnit.PER_SECOND)
+    assert charge_runner_spec(spec, 61.0) == Decimal("0.004474")
+
+
+@pytest.mark.parametrize("plugins", [("namespace",), ("auto",)])
+def test_saved_namespace_report_is_not_repriced(plugins: tuple[str, ...]) -> None:
+    report = _jog_report([NAMESPACE_LABEL], runner_name=NAMESPACE_NAME, pricing_plugins=("namespace",))
+    assert report.runner_cost.estimated_cost_usd == Decimal("0.006")
+    sample, = extract_report_samples(report, pricing_plugins=plugins)
+    assert sample.provider == "custom"
+    assert sample.estimated_cost_usd is None and sample.allocated_cores is None
+
+
+def test_a_cheaper_namespace_history_is_never_recommended() -> None:
+    """The same job ran for less on Namespace, but sizing cannot replay that provider's billing."""
+    label = "nscloud-ubuntu-24.04-amd64-1x2"
+    earlier = make_sizing_cohort(6, start_run_id=1, start_job_id=10, runner_label=label, runner_name=NAMESPACE_NAME,
+                                 wall_seconds=60.0)
+    current = make_sizing_cohort(6, start_hour=15, runner_label="ubuntu-latest", runner_name="GitHub Actions 1")
+    decision, = analyze_sizing([*earlier, *current], pricing_plugins=("auto", "namespace")).decisions
+    assert decision.outcome.current_runner == "ubuntu-latest"
+    assert decision.outcome.current_cost_per_pass_usd == Decimal("0.012")
+    candidate = next(c for c in decision.candidates if c.target.runner_label == label)
+    assert not candidate.eligible
+    assert any(g.code == GuardCode.UNPRICED_RUNNER and g.severity == GuardSeverity.BLOCKER for g in candidate.guards)
+    assert decision.outcome.target_runner != label
+
+
+def test_namespace_cores_cannot_make_it_an_oom_upsize() -> None:
+    """An upsize after an OOM kill needs no price, so known cores alone would make Namespace eligible."""
+    label = "nscloud-ubuntu-24.04-amd64-16x32"
+    earlier = [
+        sample.model_copy(update={"allocated_cores": 16.0})
+        for sample in make_sizing_cohort(2, start_run_id=1, start_job_id=10, runner_label=label,
+                                         runner_name=NAMESPACE_NAME)
+    ]
+    current = make_sizing_cohort(6, start_hour=15, runner_label="jog-8vcpu", memory_kills=1)
+    decision, = analyze_sizing([*earlier, *current], policy=SizingPolicyV1(allow_cross_provider=True),
+                               pricing_plugins=("auto", "namespace")).decisions
+    assert decision.outcome.current_runner == "jog-8vcpu"
+    assert not next(c for c in decision.candidates if c.target.runner_label == label).eligible
+    assert decision.outcome.target_runner != label
+
+
+def test_enabling_namespace_does_not_change_jog_sizing() -> None:
+    samples = make_sizing_cohort(6, runner_label="jog-8vcpu")
+    jog_only = analyze_sizing(samples, pricing_plugins=("auto",))
+    both = analyze_sizing(samples, pricing_plugins=("auto", "namespace"))
+    assert jog_only.decisions[0].outcome.current_cost_per_pass_usd == Decimal("0.0088")
+    assert both.model_dump_json() == jog_only.model_dump_json()

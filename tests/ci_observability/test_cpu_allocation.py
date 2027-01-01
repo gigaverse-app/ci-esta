@@ -12,6 +12,12 @@ from ci_esta.ci_observability.report import _observe_job
     (["ubuntu-latest"], True, 2), (["ubuntu-latest"], False, 4),
     (["ubuntu-latest"], None, None), (["ubuntu-slim"], None, 1),
     (["self-hosted", "ubuntu-latest"], True, None), (["custom"], None, 6),
+    (["ubuntu-26.04"], True, 2), (["ubuntu-26.04"], False, 4),
+    (["ubuntu-26.04-arm"], True, 2), (["ubuntu-26.04-arm"], False, 4),
+    (["windows-2025-vs2026"], True, 2), (["windows-2025-vs2026"], False, 4),
+    (["windows-11-vs2026-arm"], True, 2), (["windows-11-vs2026-arm"], False, 4),
+    (["xcode-27"], True, None), (["xcode-27"], False, None),
+    (["macos-26-intel"], True, None), (["macos-26-intel"], False, None),
 ])
 def test_reservations_without_cpu_samples(labels, private, expected):
     start, end = [datetime.fromtimestamp(t, UTC) for t in (100, 115)]

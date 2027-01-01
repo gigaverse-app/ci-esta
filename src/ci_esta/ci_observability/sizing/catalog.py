@@ -16,7 +16,7 @@ from ci_esta.ci_observability.pricing import (
     resolve_rate,
     standard_cores,
 )
-from ci_esta.ci_observability.providers import PluginRate
+from ci_esta.ci_observability.providers import PLUGINS, PluginRate, plugin_rate
 from ci_esta.ci_observability.providers.jog import JogRate
 from ci_esta.ci_observability.providers.jog_catalog import JOG_RATES, jog_cores, jog_memory_bytes
 from ci_esta.ci_observability.sizing.models import BillingUnit, RunnerSpecV1
@@ -112,6 +112,12 @@ def _github_cores(label: str, base_sku: str | None, repository_private: bool | N
     return float(std) if std is not None else None
 
 
+def _priced_outside_sizing(labels: Sequence[str], repository_private: bool | None) -> bool:
+    """Sizing replays only Jog's and GitHub's billing rules; another plugin's runner stays unpriced here."""
+    others = tuple(name for name in PLUGINS if name != JogRate.name)
+    return len(labels) == 1 and plugin_rate(labels[0], others, repository_private) is not None
+
+
 def resolve_runner_spec(
     labels: Sequence[str],
     *,
@@ -130,6 +136,9 @@ def resolve_runner_spec(
         rate = resolve_rate(normalized_labels, runner_name, rates, repository_private, pricing_plugins)
     except ValueError:
         rate = None
+    if (rate is None or isinstance(rate, PluginRate)) and _priced_outside_sizing(normalized_labels, repository_private):
+        # Core counts alone could make the runner an upsize target, so drop them with the price.
+        rate = observed_cores = None
 
     primary_label = (
         rate.runner_label

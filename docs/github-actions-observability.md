@@ -189,14 +189,37 @@ For example, a 61-second `jog-8vcpu` job costs an estimated $0.004474 before
 credits. Explicit label mappings override the catalog and keep per-minute
 billing. Mixed runs sum the individual charges. An unknown timed runner
 still withholds the total. Rounded minutes remain a GitHub comparison.
-Per-second jobs contribute no minute-rounding waste. Use `estimated_cost_usd`
-for the provider-aware estimate and `raw_runner_seconds` for elapsed usage.
+Plugin-priced jobs add nothing to minute-rounding waste, which measures GitHub's
+rule. Use `estimated_cost_usd` for the provider-aware estimate and
+`raw_runner_seconds` for elapsed usage.
+
+To estimate [Namespace](https://namespace.so/pricing) costs, set
+`runner-pricing-plugins: namespace`. It prices one exact
+[`nscloud-{os}-{arch}-{shape}` label](https://namespace.so/docs/reference/github-actions/runner-configuration)
+per job: Ubuntu 20.04, 22.04, 24.04 and 26.04 on amd64 and arm64, and Windows 2022
+on amd64, in shapes `1x2`, `2x4`, `2x8`, `4x8`, `4x16`, `8x16`, `8x32`, `16x32`,
+`16x64` and `32x64` (vCPUs x GB of memory). The suffixes `-with-cache`,
+`-with-features` and `-with-builders` are accepted in that order. A minute costs
+$0.0015 times the larger of vCPUs and half the memory in GB, doubled on Windows.
+That is the pay-as-you-go rate checked on 2026-12-29. Each job counts as at least
+one minute, and [a remainder of 15 seconds or less is dropped](https://namespace.so/docs/architecture/compute/machine-shapes):
+75 seconds is 1 minute and 76 seconds is 2. The estimate covers machine minutes only.
+
+Labels without a shape or architecture, `namespace-profile-*` labels, macOS,
+64-vCPU machines, machines over 64 GB and any other shape or spelling stay unpriced.
+So does a job with more than one label, including a cache-tag or feature label.
+Map one of its labels under [Explicit runner rates](#explicit-runner-rates) to
+price it; that counts every started minute. `auto` also needs a runner name
+beginning with `nsc-runner-`, a format Namespace does not document, so
+`namespace` is the dependable setting. See [Choose a runner provider](runner-providers.md).
 
 To contribute another provider, implement the internal `PluginRate` contract
 in `src/ci_esta/ci_observability/providers/` and register it in `PLUGINS`.
 Supply a unique name, billing unit, dated source, exact label lookup, optional
 core count and a per-attempt USD calculation. The v1 report identifies the
-provider as `name:sku`. For name-based detection, define `runner_prefix`. Set
+provider as `name:sku`. A SKU name starts with a lowercase letter and allows only
+lowercase letters, digits, `_` and `-`, up to 64 characters. `ci-esta sizing`
+prices only Jog, GitHub and explicit rates. For name-based detection, define `runner_prefix`. Set
 `dedicated_vm` only when host counters describe the job. A provider may attach
 a `ProviderEvidence` model for optional collection, offline rendering and
 Prometheus metrics. Job IDs join observations to attempts. Test missing data,
@@ -218,7 +241,7 @@ runner-sku-rates-json: >-
 
 Omitting `usd_per_minute` uses the built-in
 [GitHub list rates](https://docs.github.com/en/billing/reference/actions-runner-pricing)
-(verified 2026-10-24). Recognized single-label standard runners are priced without
+(verified 2026-10-24; standard labels last checked 2026-12-29). Recognized single-label standard runners are priced without
 configuration; known public repositories use their free standard-runner rate.
 When visibility is absent, the rate is explicitly a list-price estimate.
 The catalog covers standard runners and GitHub's published x64, arm64, macOS and

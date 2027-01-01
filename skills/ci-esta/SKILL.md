@@ -554,7 +554,7 @@ Human actions: merge; required check; settings
 - Test selection and completion-receipt reuse are different savings; attribute each to what produced it.
 - Unknown timings and unknown prices stay unknown, never zero. Rounded minutes and dollars are estimates, not
   invoices; use `runner-sku-rates-json` with real rates for larger runners. Enable `runner-pricing-plugins: auto`
-  to price Jog jobs by the second when their runner names and labels match. Then pass a read-only `JOG_TOKEN` to include Jog host CPU/memory/disk/I/O telemetry and
+  to price Jog jobs by the second when their runner names and labels match, or `namespace` for exact Namespace labels. Then pass a read-only `JOG_TOKEN` to include Jog host CPU/memory/disk/I/O telemetry and
   30-day right-sizing advice (`ci-esta jog advice`). Both `setup-cached-uv` and `setup-cached-bun` default to
   `cache-backend: auto`, using native Jog archives with `zstd` on Jog and `actions/cache` elsewhere. Set
   `cache-backend: actions` to retain existing stock archives on Jog. Exact `.venv` hits skip uv's download cache.
