@@ -111,14 +111,16 @@ class StepFindingV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     id: Literal["container-init-overhead", "setup-dominated-ci", "cache-overhead"]
-    priority: Literal["high", "medium", "low"]
-    title: str
-    advice: str
-    runner_seconds: float = Field(ge=0)
+    bucket: StepBucket
+    total_seconds: float = Field(ge=0)
+    total_step_seconds: float = Field(ge=0)
+    median_seconds: float | None = Field(default=None, ge=0)
+    share: float | None = Field(default=None, ge=0, le=1)
+    tests_seconds: float | None = Field(default=None, ge=0)
+    tests_share: float | None = Field(default=None, ge=0, le=1)
     runs: int = Field(ge=0)
     jobs: int = Field(ge=0)
     evidence: list[str] = Field(default_factory=list)
-    command: str | None = None
 
 
 class StepBreakdownV1(BaseModel):
@@ -258,20 +260,13 @@ def _detect_findings(acc: _StepAccumulator, total_step_seconds: float) -> list[S
             findings.append(
                 StepFindingV1(
                     id="container-init-overhead",
-                    priority="high",
-                    title="Container initialization burns significant runner time",
-                    advice=(
-                        f"Container startup steps took a {median_init:.1f}s median per job "
-                        f"({total_init:.0f}s total across {len(acc.container_init_per_job):,} job(s)). "
-                        "Replace heavy Docker service containers with a runner-local native service where "
-                        "applicable, or gate the job with `resolve-lane-evidence` so unaffected runs skip container "
-                        "startup."
-                    ),
-                    runner_seconds=round(total_init, 1),
+                    bucket=StepBucket.CONTAINERS,
+                    total_seconds=round(total_init, 1),
+                    total_step_seconds=round(total_step_seconds, 1),
+                    median_seconds=round(median_init, 1),
                     runs=len(acc.container_init_run_ids),
                     jobs=len(acc.container_init_per_job),
                     evidence=_top_evidence(acc.container_init_evidence),
-                    command="ci-esta add evidence-reuse",
                 )
             )
 
@@ -296,15 +291,12 @@ def _detect_findings(acc: _StepAccumulator, total_step_seconds: float) -> list[S
         findings.append(
             StepFindingV1(
                 id="setup-dominated-ci",
-                priority="high",
-                title="Non-test setup dominates measured step time",
-                advice=(
-                    f"Containers, environment setup/install, and caching consumed {setup_share * 100:.1f}% "
-                    f"({non_test_setup:.0f}s of {total_step_seconds:.0f}s across {acc.jobs_with_steps:,} job(s)), "
-                    f"while tests accounted for {tests_share * 100:.1f}% ({tests_seconds:.0f}s). "
-                    "Caching, native services/containers, or packing jobs onto fewer runners will beat test selection."
-                ),
-                runner_seconds=round(non_test_setup, 1),
+                bucket=StepBucket.SETUP_INSTALL,
+                total_seconds=round(non_test_setup, 1),
+                total_step_seconds=round(total_step_seconds, 1),
+                share=round(setup_share, 4),
+                tests_seconds=round(tests_seconds, 1),
+                tests_share=round(tests_share, 4),
                 runs=len(acc.step_run_ids),
                 jobs=acc.jobs_with_steps,
                 evidence=_top_evidence(acc.step_evidence),
@@ -318,14 +310,10 @@ def _detect_findings(acc: _StepAccumulator, total_step_seconds: float) -> list[S
         findings.append(
             StepFindingV1(
                 id="cache-overhead",
-                priority="medium",
-                title="Cache restore and save steps consume a large share of CI time",
-                advice=(
-                    f"Cache steps consumed {cache_share * 100:.1f}% ({cache_seconds:.0f}s of "
-                    f"{total_step_seconds:.0f}s across {cache_jobs:,} job(s)). "
-                    "Measure cold vs warm cache hit rates and trim oversized cache paths or split volatile entries."
-                ),
-                runner_seconds=round(cache_seconds, 1),
+                bucket=StepBucket.CACHE,
+                total_seconds=round(cache_seconds, 1),
+                total_step_seconds=round(total_step_seconds, 1),
+                share=round(cache_share, 4),
                 runs=len(acc.cache_run_ids),
                 jobs=cache_jobs,
                 evidence=_top_evidence(acc.cache_evidence),

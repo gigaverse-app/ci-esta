@@ -35,17 +35,22 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from ci_esta.adoption import REVIEWED_FILE, SUGGESTION_METADATA, AdoptionReport, Suggestion
 from ci_esta.adoption import inspect as inspect_adoption
-from ci_esta.ci_observability.github import GitHubActionsClient, GitHubGraphQLError, token_from_environment
-from ci_esta.ci_observability.github_limits import GitHubRateLimitError, MeteredTransport
-from ci_esta.ci_observability.run_history import JobCache, JobDetail, RunHistoryCollector
-from ci_esta.ci_observability.run_history_cli import default_cache, moment, positive
+from ci_esta.ci_observability.github import GitHubGraphQLError, token_from_environment
+from ci_esta.ci_observability.github_limits import GitHubRateLimitError
+from ci_esta.ci_observability.run_history import JobDetail
+from ci_esta.ci_observability.run_history_cli import (
+    default_cache,
+    moment,
+    open_run_history_session,
+    positive,
+    serialize_run_line,
+)
 from ci_esta.ci_observability.step_breakdown import StepBreakdownV1, StepFindingV1, analyze_step_breakdown
 from ci_esta.ci_observability.waste.amounts import dollars
 from ci_esta.ci_observability.waste.causes import TITLES as WASTE_TITLES
@@ -271,24 +276,71 @@ def _from_waste(fixes: Sequence[FixV1]) -> list[DoctorFindingV1]:
     ]
 
 
-def _from_step_findings(findings: Sequence[StepFindingV1]) -> list[DoctorFindingV1]:
-    return [
-        DoctorFindingV1(
-            rank=0,
-            id=item.id,
-            source=FindingSource.MEASURED,
-            priority=Priority(item.priority),
-            title=item.title,
-            advice=item.advice,
-            evidence=list(item.evidence),
-            runner_seconds=item.runner_seconds,
-            runs=item.runs,
-            jobs=item.jobs,
-            command=item.command,
+def _format_step_finding(item: StepFindingV1) -> tuple[Priority, str, str, str | None]:
+    if item.id == "container-init-overhead":
+        median_value = item.median_seconds or 0.0
+        return (
+            Priority.HIGH,
+            "Container initialization burns significant runner time",
+            (
+                f"Container startup steps took a {median_value:.1f}s median per job "
+                f"({item.total_seconds:.0f}s total across {item.jobs:,} job(s)). "
+                "Replace heavy Docker service containers with a runner-local native service where "
+                "applicable, or gate the job with `resolve-lane-evidence` so unaffected runs skip container "
+                "startup."
+            ),
+            "ci-esta add evidence-reuse",
         )
-        for item in findings
-        if item.runner_seconds > 0
-    ]
+    if item.id == "setup-dominated-ci":
+        share_pct = (item.share or 0.0) * 100.0
+        tests_pct = (item.tests_share or 0.0) * 100.0
+        tests_sec = item.tests_seconds or 0.0
+        return (
+            Priority.HIGH,
+            "Non-test setup dominates measured step time",
+            (
+                f"Containers, environment setup/install, and caching consumed {share_pct:.1f}% "
+                f"({item.total_seconds:.0f}s of {item.total_step_seconds:.0f}s across {item.jobs:,} job(s)), "
+                f"while tests and checks accounted for {tests_pct:.1f}% ({tests_sec:.0f}s). "
+                "Caching, native services/containers, or packing jobs onto fewer runners will beat test selection."
+            ),
+            None,
+        )
+    share_pct = (item.share or 0.0) * 100.0
+    return (
+        Priority.MEDIUM,
+        "Cache restore and save steps consume a large share of CI time",
+        (
+            f"Cache steps consumed {share_pct:.1f}% ({item.total_seconds:.0f}s of "
+            f"{item.total_step_seconds:.0f}s across {item.jobs:,} job(s)). "
+            "Measure cold vs warm cache hit rates and trim oversized cache paths or split volatile entries."
+        ),
+        None,
+    )
+
+
+def _from_step_findings(findings: Sequence[StepFindingV1]) -> list[DoctorFindingV1]:
+    result: list[DoctorFindingV1] = []
+    for item in findings:
+        if item.total_seconds <= 0:
+            continue
+        priority, title, advice, command = _format_step_finding(item)
+        result.append(
+            DoctorFindingV1(
+                rank=0,
+                id=item.id,
+                source=FindingSource.MEASURED,
+                priority=priority,
+                title=title,
+                advice=advice,
+                evidence=list(item.evidence),
+                runner_seconds=item.total_seconds,
+                runs=item.runs,
+                jobs=item.jobs,
+                command=command,
+            )
+        )
+    return result
 
 
 def _finding_sort_key(item: DoctorFindingV1) -> tuple[object, ...]:
@@ -334,19 +386,18 @@ def _collect_live_lines(
     transport: httpx.BaseTransport | None = None,
 ) -> list[RunLineV1]:
     """Collect recent runs with runner/step details via RunHistoryCollector + JobCache (Invariant I2 & I4)."""
-    meter = MeteredTransport(transport, notify=lambda message: print(f"{PROG}: {message}", file=sys.stderr, flush=True))
-    client = GitHubActionsClient(repository, token, api_url, transport=meter)
-    cache = JobCache(cache_dir / (urlsplit(api_url).hostname or "") / repository.lower())
-    collector = RunHistoryCollector(client, cache)
-    try:
+    notify = lambda message: print(f"{PROG}: {message}", file=sys.stderr, flush=True)  # noqa: E731
+    with open_run_history_session(
+        repository,
+        token,
+        api_url,
+        cache_dir,
+        transport=transport,
+        notify=notify,
+    ) as (client, collector, _meter):
         runs = client.runs_created_between(since, datetime.now(timezone.utc), limit=limit)
         collected = collector.with_jobs(runs, JobDetail.RUNNERS)
-    finally:
-        client.close()
-    return [
-        RunLineV1.model_validate({"repository": repository, **item.model_dump(mode="json", exclude_unset=True)})
-        for item in collected
-    ]
+    return [RunLineV1.model_validate(serialize_run_line(repository, item)) for item in collected]
 
 
 def _analyze_run_lines(

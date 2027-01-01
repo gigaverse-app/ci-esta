@@ -13,3 +13,10 @@ distinct:
       TreeEntry is a stdlib-only Git tree leaf (path, mode, sha) inside the standalone resolve-lane-evidence action,
       whereas GitHubReferencedWorkflowV1 is a Pydantic model for GitHub Actions referenced_workflows metadata
       (path, sha, ref); they belong to independent runtimes and domains.
+  - symbol: "src/ci_esta/resources.py::load_per_lane_inputs"
+    from:
+      - "scripts/ci/check_release_version.py::_load_normalized_name"
+    reason: >-
+      scripts/ci/check_release_version.py runs as a standalone stdlib-only release check before ci_esta is installed,
+      so it cannot import ci_esta.resources; load_per_lane_inputs is the cached wheel/checkout resource loader with
+      sys.modules caching, sys.path scoping, and rollback.
