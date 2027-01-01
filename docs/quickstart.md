@@ -37,6 +37,46 @@ execution. The [adoption checklist](tutorials/adoption-checklist.md) covers the 
 capabilities and their acceptance checks. The reporting and caching recipes below
 are components of that setup, not a replacement for it.
 
+## Diagnose and scaffold in one command
+
+Run `ci-esta doctor` in your repository to combine static adoption checks,
+workflow bottlenecks (such as unguarded `services:` container startup or missing
+`reuse-after-merge`), and optional measured run-history waste into one ranked
+report:
+
+```bash
+ci-esta doctor --root .
+ci-esta doctor --root . --history runs.jsonl --json
+```
+
+When `--history` (JSONL saved by `ci-esta runs`) is provided, measured waste
+findings are ranked first by avoidable runner seconds, followed by static
+bottleneck and adoption findings with the exact `ci-esta init` / `ci-esta add`
+command to fix each applicable item.
+
+Generate ready-to-use workflows and copy-paste snippets with `ci-esta init` or
+its alias `ci-esta add <feature>`:
+
+- `ci-esta init observer` — generates `.github/workflows/observe-ci.yml` with
+  `workflow_run: types: [requested, completed]`, shared per-job `concurrency`
+  (`cancel-in-progress: false`), and auto-detected `--workflow-name` and
+  `--gate`. Defaults to `--sticky` (`post-sticky: 'true'` and
+  `pull-requests: write`); pass `--no-sticky` for summary-only reporting
+  (`post-sticky: 'false'` and `pull-requests: read`).
+- `ci-esta add evidence-reuse` — prints a copy-paste YAML snippet for
+  `resolve-lane-evidence@v1` with read-only permissions and a properly
+  YAML-quoted `PR evidence #...` ownership marker step.
+- `ci-esta add lint-ci-code` — prints a `collect-ci-changes@v1` +
+  `lint-ci-code@v1` job snippet.
+- `ci-esta add measure-runner-cpu` — prints the `measure-runner-cpu@v1` step
+  snippet.
+- `ci-esta init weekly-checkpoint` — delegates directly to `ci-esta checkpoint`
+  to generate `.github/workflows/weekly-checkpoint.yml`.
+
+All scaffold commands print to stdout by default (`--dry-run` behavior). Pass
+`--write` (for standalone workflow features) or `--output PATH` to save to disk;
+existing files are never overwritten unless `--force` is passed.
+
 ## Report a completed workflow
 
 Save this as `.github/workflows/observe-ci.yml`. Change `CI` to the name of your

@@ -78,17 +78,62 @@ def workflow_document(config: Checkpoint, cron: str) -> dict[str, Any]:
     }
 
 
+def parse_workflows(raw: str) -> list[str]:
+    """Accept a JSON array (`["ci.yml"]`) or plain/comma-separated filenames (`ci.yml,e2e.yml`)."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("--workflows must not be empty")
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"--workflows: invalid JSON: {error}") from error
+        if not isinstance(parsed, list) or any(not isinstance(item, str) for item in parsed):
+            raise ValueError("--workflows: JSON value must be an array of workflow filenames")
+        return parsed
+    return [part.strip() for part in text.split(",")]
+
+
+_parse_workflows = parse_workflows
+
+
+def _parse_inputs(raw: str) -> dict[str, Any]:
+    """Parse ``--inputs`` as a JSON object."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"--inputs: invalid JSON: {error}") from error
+    if not isinstance(parsed, dict):
+        raise ValueError("--inputs: expected a JSON object")
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["run", "init"])
-    parser.add_argument("--workflows", default=os.environ.get("CHECKPOINT_WORKFLOWS", '["ci.yml"]'))
+    parser.add_argument(
+        "--workflows",
+        default=os.environ.get("CHECKPOINT_WORKFLOWS", '["ci.yml"]'),
+        help='Workflow filename(s): plain/comma-separated (ci.yml,e2e.yml) or JSON array (["ci.yml"])',
+    )
     parser.add_argument("--ref", default=os.environ.get("CHECKPOINT_REF", ""))
-    parser.add_argument("--inputs", default=os.environ.get("CHECKPOINT_INPUTS", "{}"))
+    parser.add_argument(
+        "--inputs",
+        default=os.environ.get("CHECKPOINT_INPUTS", "{}"),
+        help="JSON object of workflow_dispatch inputs",
+    )
     parser.add_argument("--dry-run", action="store_true", default=os.environ.get("CHECKPOINT_DRY_RUN") == "true")
     parser.add_argument("--cron", default="17 3 * * 1")
     parser.add_argument("--output", type=Path, default=Path(".github/workflows/weekly-checkpoint.yml"))
     args = parser.parse_args(argv)
-    config = Checkpoint(workflows=json.loads(args.workflows), ref=args.ref, inputs=json.loads(args.inputs))
+    try:
+        config = Checkpoint(
+            workflows=_parse_workflows(args.workflows),
+            ref=args.ref,
+            inputs=_parse_inputs(args.inputs),
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if args.command == "init":
         document = yaml.safe_dump(workflow_document(config, args.cron), sort_keys=False)
         if args.dry_run:

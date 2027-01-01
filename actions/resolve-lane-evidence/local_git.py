@@ -11,7 +11,10 @@ import os
 import re
 import subprocess
 import sys
-from typing import TypedDict
+from collections.abc import Callable
+from typing import TypedDict, TypeVar
+
+T = TypeVar("T")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 HARDENED_GIT_ENV = {
@@ -169,6 +172,9 @@ class _BatchObjectReader:
         return decoded
 
 
+BatchObjectReader = _BatchObjectReader
+
+
 def _resolve_entries(
     reader: _BatchObjectReader, tree_sha: str, checked_paths: list[str]
 ) -> dict[str, tuple[str, str]] | None:
@@ -189,6 +195,40 @@ def _resolve_entries(
             current_tree = found["sha"]
         entries[rel] = (found["mode"], found["sha"]) if found is not None else ("-", "missing")
     return entries
+
+
+def classify_commit_or_parent(
+    reader: BatchObjectReader,
+    sha: str,
+    load_tree: Callable[[str], T | None],
+    matches: Callable[[T], bool],
+) -> str:
+    """Classify a candidate commit (or its first parent for release-only pushes).
+
+    Returns ``'match'``, ``'mismatch'``, or ``'unknown'``. A candidate is only marked
+    ``'mismatch'`` when both the commit and its first parent (if any) are SHA-verified
+    locally and fail ``matches(...)``.
+    """
+    if not SHA_RE.fullmatch(sha):
+        return "unknown"
+    commit = reader.read("commit", sha)
+    if commit is None or "tree" not in commit:
+        return "unknown"
+    tree_data = load_tree(commit["tree"]["sha"])
+    if tree_data is None:
+        return "unknown"
+    if matches(tree_data):
+        return "match"
+    parents = commit["parents"]
+    if not parents:
+        return "mismatch"
+    parent_commit = reader.read("commit", parents[0]["sha"])
+    if parent_commit is None or "tree" not in parent_commit:
+        return "unknown"
+    parent_data = load_tree(parent_commit["tree"]["sha"])
+    if parent_data is None:
+        return "unknown"
+    return "match" if matches(parent_data) else "mismatch"
 
 
 def match_inventory_candidates(
@@ -218,37 +258,15 @@ def match_inventory_candidates(
         if target_entries is None:
             return {sha: "unknown" for sha in candidates}
 
+        def load_tree(tree_sha: str) -> dict[str, tuple[str, str]] | None:
+            return _resolve_entries(reader, tree_sha, checked_paths)
+
         results: dict[str, str] = {}
         for sha in candidates:
-            if sha in results:
-                continue
-            commit = reader.read("commit", sha)
-            if commit is None or "tree" not in commit:
-                results[sha] = "unknown"
-                continue
-            entries = _resolve_entries(reader, commit["tree"]["sha"], checked_paths)
-            if entries is None:
-                results[sha] = "unknown"
-                continue
-            if entries == target_entries:
-                results[sha] = "match"
-                continue
-            # A version-only release push binds its receipt to sha^1; check it before excluding.
-            parents = commit["parents"]
-            if not parents:
-                results[sha] = "mismatch"
-                continue
-            parent_commit = reader.read("commit", parents[0]["sha"])
-            if parent_commit is None or "tree" not in parent_commit:
-                results[sha] = "unknown"
-                continue
-            parent_entries = _resolve_entries(reader, parent_commit["tree"]["sha"], checked_paths)
-            if parent_entries is None:
-                results[sha] = "unknown"
-            elif parent_entries == target_entries:
-                results[sha] = "match"
-            else:
-                results[sha] = "mismatch"
+            if sha not in results:
+                results[sha] = classify_commit_or_parent(
+                    reader, sha, load_tree, lambda entries: entries == target_entries
+                )
         return results
 
 

@@ -103,9 +103,27 @@ def main(argv: list[str] | None = None) -> int:
     for name, plugin in PLUGINS.items():
         if plugin.cli_help:
             commands.add_parser(name, add_help=False, help=plugin.cli_help)
+    commands.add_parser("doctor", add_help=False,
+                        help="Unified CI diagnosis: measured run waste, workflow bottlenecks, and adoption fixes")
+    commands.add_parser("init", add_help=False,
+                        help="Generate CI-esta workflows or snippets (observer, evidence-reuse, weekly-checkpoint, ...)")
+    commands.add_parser("add", add_help=False,
+                        help="Alias for `ci-esta init <feature>` to scaffold a CI-esta capability")
     commands.add_parser("checkpoint", add_help=False, help="Install or dispatch scheduled full-validation workflows")
     if argv is None:
         argv = sys.argv[1:]
+    if argv[:1] == ["doctor"]:
+        from ci_esta.doctor import main as doctor
+
+        return doctor(argv[1:])
+    if argv[:1] == ["init"]:
+        from ci_esta.scaffold import main as scaffold
+
+        return scaffold(argv[1:], prog="ci-esta init", require_feature=False)
+    if argv[:1] == ["add"]:
+        from ci_esta.scaffold import main as scaffold
+
+        return scaffold(argv[1:], prog="ci-esta add", require_feature=True)
     if argv[:1] == ["checkpoint"]:
         from ci_esta.checkpoint import main as checkpoint
 

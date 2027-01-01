@@ -39,6 +39,11 @@ from ci_esta.ci_observability.models import (
     RunnerSkuRateV1,
     StickyPhase,
 )
+from ci_esta.ci_observability.pr_resolution import (
+    PR_EVENTS,
+    resolve_pull_request_number,
+    sticky_error_detail,
+)
 from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction, fetch_prediction
 from ci_esta.ci_observability.providers import EXTENSION, collect_evidence, evidence_jobs, parse_plugins
 from ci_esta.ci_observability.report import (
@@ -122,7 +127,9 @@ class ActionConfig(BaseModel):
             run_id=int(os.environ["INPUT_RUN_ID"]),
             run_attempt=int(os.environ["INPUT_RUN_ATTEMPT"]),
             commit_sha=os.environ["INPUT_COMMIT_SHA"],
-            pull_request_number=int(pull_request) if pull_request else None,
+            pull_request_number=(
+                int(pull_request) if pull_request and pull_request.lower() != "null" else None
+            ),
             gate_selectors=GATE_SELECTORS_ADAPTER.validate_json(os.environ.get("INPUT_REQUIRED_GATES_JSON", "[]")),
             repository_signals=repository_signals,
             extensions=extensions,
@@ -376,49 +383,104 @@ def _usual_time(client: GitHubActionsClient, config: ActionConfig, run: GitHubRu
 
 def publish_progress(client: GitHubActionsClient, config: ActionConfig, observed_at: datetime) -> None:
     """The start job has no dependency on planning. Plan runs after all planners."""
-    if not config.post_sticky or config.pull_request_number is None:
+    if not config.post_sticky:
         return
     source = client.get_run(config.run_id)
     if (source.run_attempt != config.run_attempt or source.status == "completed"
             or config.commit_sha and source.head_sha != config.commit_sha
             or config.sticky_workflow and source.name != config.sticky_workflow):
         return
+    if config.pull_request_number is None and source.event is not None and source.event not in PR_EVENTS:
+        return
 
     jobs: list[GitHubJobV1] = []
+    if config.sticky_phase == StickyPhase.PLAN:
+        jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
+
+    pull_request_number = config.pull_request_number
+    if pull_request_number is None:
+        resolution = resolve_pull_request_number(client, source, jobs)
+        pull_request_number = resolution.number
+        if pull_request_number is None:
+            if resolution.reason is not None:
+                print(f"::warning::CI observability sticky skipped: {resolution.reason}")
+            return
+
     selection, measurements, unproven = None, [], []
     extensions = {PREDICTION_EXTENSION: _usual_time(client, config, source)}
     if config.sticky_phase == StickyPhase.PLAN:
         from ci_esta.ci_observability.efficiency import collect_measurements
 
-        jobs = client.list_jobs(source.id, include_all_attempts=False, run_attempt=source.run_attempt)
         measurements, unproven = collect_measurements(client, source, jobs)
         if record := read_lane_record(client, source, jobs, measurements):
             extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         selection = _test_selection(client, config, source)
     report = build_report(
-        repository=config.repository, pull_request_number=config.pull_request_number, run=source, latest_jobs=jobs,
+        repository=config.repository, pull_request_number=pull_request_number, run=source, latest_jobs=jobs,
         billing_jobs=[], commit_statuses=[], gate_selectors=[], observed_at=observed_at, extensions=extensions,
         test_selection=selection).model_copy(update={"measurements": measurements, "measurement_errors": unproven})
     marker = sticky_marker(config.sticky_key)
-    client.upsert_sticky(config.pull_request_number, marker, render_markdown(report, marker, phase=config.sticky_phase),
-                         sticky_snapshot(report, config.sticky_phase), head_sha=source.head_sha)
+    comment_id = client.upsert_sticky(
+        pull_request_number,
+        marker,
+        render_markdown(report, marker, phase=config.sticky_phase),
+        sticky_snapshot(report, config.sticky_phase),
+        head_sha=source.head_sha,
+    )
+    if comment_id is None and client.last_sticky_skip_reason is not None:
+        print(f"::notice::CI progress sticky skipped: {client.last_sticky_skip_reason}")
 
 
-def run(config: ActionConfig, observed_at: datetime) -> int:
-    started = perf_counter()
-    client = GitHubActionsClient(config.repository, config.github_token, config.api_url,
-                                workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
+def _load_attempt_jobs(
+    client: GitHubActionsClient,
+    config: ActionConfig,
+    run_metadata: GitHubRunV1,
+    *,
+    older_attempt: bool,
+    errors: list[str],
+) -> list[GitHubJobV1]:
+    try:
+        latest_jobs = client.list_jobs(config.run_id, include_all_attempts=False)
+        needs_exact_attempt = older_attempt or any(job.run_attempt != config.run_attempt for job in latest_jobs)
+        if needs_exact_attempt:
+            latest_jobs = client.list_jobs(
+                config.run_id, include_all_attempts=False, run_attempt=config.run_attempt
+            )
+        if any(job.run_attempt != config.run_attempt for job in latest_jobs):
+            raise ValueError("job attempts do not match the requested report identity")
+        # The generic job listing can lag a workflow_run:completed event.
+        # Use the exact-attempt endpoint once; preserve the useful original
+        # snapshot if refreshing fails, with its inconsistency made visible.
+        if not needs_exact_attempt and run_metadata.status == "completed" and (
+            not latest_jobs or any(job.status != "completed" for job in latest_jobs)
+        ):
+            try:
+                refreshed = client.list_jobs(
+                    config.run_id, include_all_attempts=False, run_attempt=config.run_attempt
+                )
+                if latest_jobs and not refreshed:
+                    raise ValueError("refreshed job list is empty")
+                if any(job.run_attempt != config.run_attempt for job in refreshed):
+                    raise ValueError("refreshed job attempts do not match the requested report identity")
+                latest_jobs = refreshed
+            except Exception as error:
+                errors.append(f"completed source run job refresh unavailable: {error}")
+        if run_metadata.status == "completed" and any(job.status != "completed" for job in latest_jobs):
+            errors.append("completed source run still has nonterminal jobs after exact-attempt refresh")
+        return latest_jobs
+    except Exception as error:
+        errors.append(f"latest-attempt jobs unavailable: {error}")
+        return []
+
+
+def _collect_report(
+    client: GitHubActionsClient,
+    config: ActionConfig,
+    observed_at: datetime,
+) -> tuple[CiObservabilityReportV1, int | None, str | None, FullSuiteReferenceV1 | None]:
     errors: list[str] = []
-    reference_to_record: FullSuiteReferenceV1 | None = None
-    run_metadata = None
-    if config.sticky_phase in (StickyPhase.START, StickyPhase.PLAN):
-        try:
-            publish_progress(client, config, observed_at)
-        except Exception as error:
-            print(f"::warning::CI progress unavailable ({type(error).__name__})")
-        finally:
-            client.close()
-        return 0
+    pull_request_number = config.pull_request_number
+    sticky_skip_reason: str | None = None
     try:
         run_metadata = client.get_run(config.run_id)
         older_attempt = run_metadata.run_attempt != config.run_attempt
@@ -429,37 +491,16 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         ):
             raise ValueError("source run attempt/head does not match the requested report identity")
         job_dependencies = config.job_dependencies
-        try:
-            latest_jobs = client.list_jobs(config.run_id, include_all_attempts=False)
-            needs_exact_attempt = older_attempt or any(job.run_attempt != config.run_attempt for job in latest_jobs)
-            if needs_exact_attempt:
-                latest_jobs = client.list_jobs(
-                    config.run_id, include_all_attempts=False, run_attempt=config.run_attempt
-                )
-            if any(job.run_attempt != config.run_attempt for job in latest_jobs):
-                raise ValueError("job attempts do not match the requested report identity")
-            # The generic job listing can lag a workflow_run:completed event.
-            # Use the exact-attempt endpoint once; preserve the useful original
-            # snapshot if refreshing fails, with its inconsistency made visible.
-            if not needs_exact_attempt and run_metadata.status == "completed" and (
-                not latest_jobs or any(job.status != "completed" for job in latest_jobs)
-            ):
-                try:
-                    refreshed = client.list_jobs(
-                        config.run_id, include_all_attempts=False, run_attempt=config.run_attempt
-                    )
-                    if latest_jobs and not refreshed:
-                        raise ValueError("refreshed job list is empty")
-                    if any(job.run_attempt != config.run_attempt for job in refreshed):
-                        raise ValueError("refreshed job attempts do not match the requested report identity")
-                    latest_jobs = refreshed
-                except Exception as error:
-                    errors.append(f"completed source run job refresh unavailable: {error}")
-            if run_metadata.status == "completed" and any(job.status != "completed" for job in latest_jobs):
-                errors.append("completed source run still has nonterminal jobs after exact-attempt refresh")
-        except Exception as error:
-            latest_jobs = []
-            errors.append(f"latest-attempt jobs unavailable: {error}")
+        latest_jobs = _load_attempt_jobs(
+            client, config, run_metadata, older_attempt=older_attempt, errors=errors
+        )
+        wants_sticky = config.post_sticky and (
+            not config.sticky_workflow or run_metadata.name == config.sticky_workflow
+        )
+        if pull_request_number is None and wants_sticky:
+            resolution = resolve_pull_request_number(client, run_metadata, latest_jobs)
+            pull_request_number = resolution.number
+            sticky_skip_reason = resolution.reason
         from ci_esta.ci_observability.efficiency import collect_measurements
 
         # Both reads depend on the validated attempt snapshot. Keep workflow expansion
@@ -494,14 +535,14 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         billing_jobs = [*billing_jobs, *(job for child in children for job in child.jobs)]
         overlapping_prior_runs: list[GitHubRunJobsV1] = []
         if (
-            config.pull_request_number is not None
+            pull_request_number is not None
             and run_metadata.workflow_id is not None
             and run_metadata.head_branch is not None
         ):
             try:
                 prior_runs = client.list_overlapping_prior_runs(
                     run_metadata,
-                    config.pull_request_number,
+                    pull_request_number,
                 )
                 for prior_run in prior_runs:
                     try:
@@ -528,7 +569,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         extensions.pop("ci-esta.publisher-job-id", None)
         extensions.pop("ci-esta.run-conclusion", None)
         extensions.pop(PREDICTION_EXTENSION, None)
-        if config.post_sticky and config.pull_request_number is not None:
+        if config.post_sticky and pull_request_number is not None:
             extensions[PREDICTION_EXTENSION] = _usual_time(client, config, run_metadata)
         if run_metadata.conclusion:
             extensions["ci-esta.run-conclusion"] = run_metadata.conclusion
@@ -538,7 +579,7 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
             extensions[LANES_EXTENSION] = record.model_dump(mode="json", by_alias=True)
         report = build_report(
             repository=config.repository,
-            pull_request_number=config.pull_request_number,
+            pull_request_number=pull_request_number,
             run=run_metadata,
             latest_jobs=latest_jobs,
             billing_jobs=billing_jobs,
@@ -605,17 +646,71 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         report = report.model_copy(update={"billing_jobs": allocated_jobs, "latest_attempt_jobs": latest_with_cpu})
         report = with_operation_markers(report, job_markers)
         reference_to_record = _own_reference(report, config, run_metadata, observed_at)
+        return report, pull_request_number, sticky_skip_reason, reference_to_record
     except Exception as error:
         report = build_unavailable_report(
             repository=config.repository,
             run_id=config.run_id,
             run_attempt=config.run_attempt,
             head_sha=config.commit_sha,
-            pull_request_number=config.pull_request_number,
+            pull_request_number=pull_request_number,
             observed_at=observed_at,
             error=f"report collection unavailable: {error}",
             repository_signals=config.repository_signals,
         )
+        return report, pull_request_number, sticky_skip_reason, None
+
+
+def _publish_sticky_report(
+    client: GitHubActionsClient,
+    config: ActionConfig,
+    report: CiObservabilityReportV1,
+    *,
+    marker: str,
+    markdown: str,
+    pull_request_number: int | None,
+    sticky_skip_reason: str | None,
+) -> None:
+    if not (
+        config.post_sticky
+        and (not config.sticky_workflow or report.provenance.workflow_name == config.sticky_workflow)
+    ):
+        return
+    if pull_request_number is not None:
+        try:
+            comment_id = client.upsert_sticky(
+                pull_request_number,
+                marker,
+                markdown,
+                sticky_snapshot(report),
+                head_sha=report.provenance.head_sha,
+            )
+            if comment_id is None and client.last_sticky_skip_reason is not None:
+                print(f"::notice::CI observability sticky skipped: {client.last_sticky_skip_reason}")
+        except Exception as error:
+            print(f"::warning::CI observability sticky unavailable: {sticky_error_detail(error)}")
+    elif sticky_skip_reason is not None:
+        print(f"::warning::CI observability sticky skipped: {sticky_skip_reason}")
+
+
+def run(config: ActionConfig, observed_at: datetime) -> int:
+    started = perf_counter()
+    client = GitHubActionsClient(config.repository, config.github_token, config.api_url,
+                                workflow_source_token=config.workflow_source_token, snapshot_artifacts=True)
+    if config.sticky_phase in (StickyPhase.START, StickyPhase.PLAN):
+        try:
+            publish_progress(client, config, observed_at)
+        except httpx.HTTPStatusError as error:
+            print(f"::warning::CI progress unavailable ({sticky_error_detail(error)})")
+        except Exception as error:
+            print(f"::warning::CI progress unavailable ({type(error).__name__})")
+        finally:
+            client.close()
+        return 0
+
+    report, pull_request_number, sticky_skip_reason, reference_to_record = _collect_report(
+        client, config, observed_at
+    )
 
     if history := os.environ.get("INPUT_RUNNER_SIZING_HISTORY", "").strip():
         try:
@@ -637,18 +732,15 @@ def run(config: ActionConfig, observed_at: datetime) -> int:
         _write_reference(config, reference_to_record)
 
     rendered = perf_counter()
-    if (config.post_sticky and config.pull_request_number is not None
-            and (not config.sticky_workflow or report.provenance.workflow_name == config.sticky_workflow)):
-        try:
-            client.upsert_sticky(
-                config.pull_request_number,
-                marker,
-                markdown,
-                sticky_snapshot(report),
-                head_sha=report.provenance.head_sha,
-            )
-        except Exception as error:
-            print(f"::warning::CI observability sticky unavailable: {error}")
+    _publish_sticky_report(
+        client,
+        config,
+        report,
+        marker=marker,
+        markdown=markdown,
+        pull_request_number=pull_request_number,
+        sticky_skip_reason=sticky_skip_reason,
+    )
     client.close()
     print(json.dumps({"reporter_seconds": {"collect": round(collected - started, 3),
                                            "render": round(rendered - collected, 3),

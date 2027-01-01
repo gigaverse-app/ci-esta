@@ -6,3 +6,10 @@ distinct:
     reason: >-
       GitHubRunJobsV1 is the collector's strict result, while RunLineV1 reads saved `ci-esta runs` lines that
       may lack jobs or attempts and may carry fields of a newer version, so either can change without the other.
+  - symbol: "actions/resolve-lane-evidence/per_lane_inputs.py::TreeEntry"
+    from:
+      - "src/ci_esta/ci_observability/models.py::GitHubReferencedWorkflowV1"
+    reason: >-
+      TreeEntry is a stdlib-only Git tree leaf (path, mode, sha) inside the standalone resolve-lane-evidence action,
+      whereas GitHubReferencedWorkflowV1 is a Pydantic model for GitHub Actions referenced_workflows metadata
+      (path, sha, ref); they belong to independent runtimes and domains.

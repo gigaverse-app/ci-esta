@@ -22,10 +22,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from ci_esta.ci_observability.models import (
+    GitHubCommitPullV1,
     GitHubCommitStatusV1,
     GitHubJobV1,
     GitHubPRDetailsV1,
-    GitHubPullRequestV1,
     GitHubRunJobsV1,
     GitHubRunV1,
     StickyPhase,
@@ -139,6 +139,7 @@ class GitHubActionsClient:
         self._repository = repository
         self._workflow_source_token = workflow_source_token
         self._default_branch: str | None = None
+        self.last_sticky_skip_reason: str | None = None
         # A one-shot report needs a consistent snapshot. Timing collectors poll for late uploads.
         self._snapshot_artifacts = snapshot_artifacts
         self._run_artifacts: dict[int, list[GitHubArtifactV1]] = {}
@@ -310,12 +311,12 @@ class GitHubActionsClient:
         response.raise_for_status()
         return GitHubPRDetailsV1.model_validate_json(response.content)
 
-    def pulls_for_commit(self, sha: str) -> list[GitHubPullRequestV1]:
-        def page(number: int) -> list[GitHubPullRequestV1]:
+    def pulls_for_commit(self, sha: str) -> list[GitHubCommitPullV1]:
+        def page(number: int) -> list[GitHubCommitPullV1]:
             response = self._client.get(f"/repos/{self._repository}/commits/{sha}/pulls",
                                        params={"per_page": 100, "page": number})
             response.raise_for_status()
-            return TypeAdapter(list[GitHubPullRequestV1]).validate_json(response.content)
+            return TypeAdapter(list[GitHubCommitPullV1]).validate_json(response.content)
         return collect_pages(page)
 
     def recent_closed_pulls(self, since: datetime, *, max_pages: int = 10) -> list[GitHubPRDetailsV1]:
@@ -528,13 +529,28 @@ class GitHubActionsClient:
         head_sha: str | None = None,
     ) -> int | None:
         """Call inside the PR publication concurrency group, including for the first POST."""
+        self.last_sticky_skip_reason = None
         if head_sha is not None:
             run = self.get_run(snapshot.run_id)
             if (run.id, run.run_attempt, run.head_sha) != (snapshot.run_id, snapshot.run_attempt, head_sha):
+                self.last_sticky_skip_reason = (
+                    f"run {snapshot.run_id} identity changed "
+                    f"(expected attempt {snapshot.run_attempt} at {head_sha[:7]}, "
+                    f"observed attempt {run.run_attempt} at {run.head_sha[:7]})"
+                )
                 return None
-            if self.pull_request(pull_request_number).head.sha != head_sha:
+            pr_head_sha = self.pull_request(pull_request_number).head.sha
+            if pr_head_sha != head_sha:
+                self.last_sticky_skip_reason = (
+                    f"pull request #{pull_request_number} head moved from "
+                    f"{head_sha[:7]} to {pr_head_sha[:7]}"
+                )
                 return None
             if snapshot.phase != StickyPhase.FINISHED and run.status == "completed":
+                self.last_sticky_skip_reason = (
+                    f"run {snapshot.run_id} already completed before "
+                    f"{snapshot.phase.value} comment could be published"
+                )
                 return None
 
         def matching(comments):

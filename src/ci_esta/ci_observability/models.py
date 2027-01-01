@@ -195,7 +195,14 @@ class GitHubPRRefV1(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     ref: str
     sha: str
-    repo: GitHubPRRepositoryV1 | None
+    repo: GitHubPRRepositoryV1 | None = None
+
+
+class GitHubCommitPullV1(GitHubPullRequestV1):
+    """Commit-to-PR association entry returned by GET /commits/{sha}/pulls."""
+
+    state: str | None = None
+    head: GitHubPRRefV1 | None = None
 
 
 class GitHubPRDetailsV1(GitHubPullRequestV1):

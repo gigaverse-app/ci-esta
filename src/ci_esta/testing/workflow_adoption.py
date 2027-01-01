@@ -8,11 +8,13 @@ from pathlib import Path
 
 import yaml
 
+from ci_esta.adoption import find_reuse_after_merge_permission_gaps
 from ci_esta.testing.lane_inference import EXTENDS, resolve
 from ci_esta.testing.workflow_policy import (
     find_implicit_success_in_workflow,
     find_release_scope_issues_in_workflow,
 )
+from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 
 DEFAULT_GATE = "Validation gate"
@@ -42,8 +44,8 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
         raise ValueError("The gate must validate all direct needs: needs: ${{ toJSON(needs) }}, without required")
     if lanes is None and not mapping and not any(lane_references(str(job.get("if", ""))) for job in jobs.values()):
         # A plain gate: no job is selected by lanes, so every job must reach the gate and succeed.
-        _check_every_job_reaches(jobs, gate_id)
-        _check_no_unmapped_skips(jobs, gate_id)
+        reached = _check_every_job_reaches(jobs, gate_id)
+        _check_no_unmapped_skips(jobs, gate_id, reached)
         _check_workflow_wiring_invariants(workflow.name, parsed)
         return "Aggregate-gate contract passed: every job reaches the gate (no lanes)"
     document = json.loads(lanes.read_text()) if lanes is not None else None
@@ -65,8 +67,8 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
             raise ValueError(f"Gate lane mapping differs from execution routing for {name}")
     if set(mapping) - set(needs):
         raise ValueError("Gate mapping refers to a job outside its prerequisites")
-    _check_every_job_reaches(jobs, gate_id)
-    _check_no_unmapped_skips(jobs, gate_id)
+    reached = _check_every_job_reaches(jobs, gate_id)
+    _check_no_unmapped_skips(jobs, gate_id, reached)
     _check_reuse_coverage(parsed.get("env") or {}, jobs, planner)
     _check_workflow_wiring_invariants(workflow.name, parsed)
     return "Workflow lane and aggregate-gate contracts passed"
@@ -86,27 +88,73 @@ def _check_workflow_wiring_invariants(workflow_name: str, parsed: dict[object, o
     if scope_issues:
         listed = "; ".join(f"{issue.job_id} ({issue.code}: {issue.detail})" for issue in scope_issues)
         raise ValueError(f"actions/release-scope wiring issues will force fail-closed fallback: {listed}")
+    reuse_permission_gaps = find_reuse_after_merge_permission_gaps(parsed)
+    if reuse_permission_gaps:
+        listed = "; ".join(
+            f"{job_id} (missing: {', '.join(f'{scope}: read' for scope in missing)})"
+            for job_id, missing in reuse_permission_gaps
+        )
+        raise ValueError(
+            f"resolve-lane-evidence with reuse-after-merge: 'true' is missing required permissions: {listed}. "
+            "Grant pull-requests: read and actions: read in the job's effective permissions"
+        )
 
 
-def _check_every_job_reaches(jobs: dict, gate_id: str) -> None:
+_REPORTING_HELPER_ACTIONS = frozenset({"actions/checkout", "actions/upload-artifact"})
+
+
+def _is_reporting_only_job(job: object) -> bool:
+    """True when a job only invokes ``ci-observability`` (plus optional checkout/upload-artifact, no ``run:``)."""
+    if not isinstance(job, dict):
+        return False
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+    has_observability = False
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        if step.get("run") is not None:
+            return False
+        uses = step.get("uses")
+        if not isinstance(uses, str) or not uses.strip():
+            return False
+        if is_ci_esta_action(uses, "ci-observability"):
+            has_observability = True
+            continue
+        if normalize_uses_target(uses) not in _REPORTING_HELPER_ACTIONS:
+            return False
+    return has_observability
+
+
+def _check_every_job_reaches(jobs: dict, gate_id: str) -> set[str]:
+    """Ensure every validation job reaches the gate; exempt reporting-only ``ci-observability`` jobs.
+
+    ENFORCEMENT: Reporting jobs should stay outside the validation gate so reporting never becomes
+    a prerequisite of the validation it measures, while any non-reporting job outside the gate fails.
+    """
     visited = prerequisites({name: job_needs(job) for name, job in jobs.items()}, [gate_id])
-    if visited != set(jobs):
-        raise ValueError(f"Validation jobs outside the aggregate gate: {sorted(set(jobs) - visited)}")
+    outside = sorted(name for name in set(jobs) - visited if not _is_reporting_only_job(jobs[name]))
+    if outside:
+        raise ValueError(f"Validation jobs outside the aggregate gate: {outside}")
+    return visited
 
 
 #: Conditions that only wait for the job's needs; they never skip a job whose needs succeeded.
 STATUS_ONLY = re.compile(r"^\s*(?:\$\{\{)?\s*(?:always\(\)|success\(\)|!\s*cancelled\(\))\s*(?:\}\})?\s*$")
 
 
-def _check_no_unmapped_skips(jobs: dict, gate_id: str) -> None:
+def _check_no_unmapped_skips(jobs: dict, gate_id: str, reached: set[str] | None = None) -> None:
     """
     The gate requires every job that no lane selects, so such a job must not have a condition that can skip it:
     a push-only or label-gated job makes the gate fail on every run that skips it. A lane's jobs are mapped.
     """
+    gated_jobs = set(jobs) if reached is None else reached
     conditional = {
         name: str(job["if"])
         for name, job in jobs.items()
         if name != gate_id
+        and name in gated_jobs
         and "if" in job
         and not STATUS_ONLY.match(str(job["if"]))
         and not lane_references(str(job["if"]))

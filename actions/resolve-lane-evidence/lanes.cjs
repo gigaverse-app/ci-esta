@@ -2,10 +2,10 @@ const { DEFAULT_MAX_AGE_HOURS, classifyApiError, summarizeLaneDecision } = requi
 
 // Resolve independent evidence lanes concurrently while preserving per-jobName PR -> trusted ordering
 // and deterministic output order.
-function jobMeasurements(lane, run, jobs) {
+function jobMeasurements(lane, run, jobs, receipt = null) {
   return jobs.map((job) => {
     const seconds = (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 1000;
-    return {
+    const entry = {
       lane,
       job: job.name,
       source_run_id: run.id,
@@ -14,6 +14,8 @@ function jobMeasurements(lane, run, jobs) {
       source_job_id: job.id,
       source_seconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
     };
+    if (receipt) entry.receipt = receipt;
+    return entry;
   });
 }
 
@@ -25,6 +27,7 @@ async function resolveLanes({
   resolvePr,
   resolveTrusted,
   core,
+  receipt = null,
   maxAgeHours = DEFAULT_MAX_AGE_HOURS,
   nowMs = Date.now(),
   prNumber = null,
@@ -129,7 +132,7 @@ async function resolveLanes({
       if (verdict.proof.jobs.length === 1) {
         jobCompletions?.set(key, verdict.proof.jobs[0].completed_at ?? null);
       }
-      measuredLanes.push(...jobMeasurements(key, verdict.proof.run, verdict.proof.jobs));
+      measuredLanes.push(...jobMeasurements(key, verdict.proof.run, verdict.proof.jobs, receipt));
     }
   }
   return { reused, measuredLanes, decisions };
