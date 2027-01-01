@@ -24,7 +24,10 @@ inputs:
     required: false
     default: ""
   pull-request-number:
-    description: Pull request number for sticky publication; empty disables the sticky.
+    description: >
+      Pull request number for sticky publication. When empty and post-sticky is
+      true on a pull request run, resolved from observed run metadata, PR
+      evidence step markers, or commit-to-PR lookup.
     required: false
     default: ""
   analyze-critical-path:

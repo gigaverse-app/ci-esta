@@ -180,6 +180,20 @@ class GitHubPullRequestV1(BaseModel):
     number: int
 
 
+class GitHubPullRefSummaryV1(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    ref: str | None = None
+    sha: str | None = None
+
+
+class GitHubCommitPullV1(GitHubPullRequestV1):
+    """Commit-to-PR association entry returned by GET /commits/{sha}/pulls."""
+
+    state: str | None = None
+    head: GitHubPullRefSummaryV1 | None = None
+
+
 class RunWithoutAttemptV1(GitHubRunV1):
     """A run read through GraphQL, which does not say how often the run was attempted."""
 
