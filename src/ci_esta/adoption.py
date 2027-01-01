@@ -66,6 +66,9 @@ SHA_REF = re.compile(r"@[0-9a-f]{40}$")
 _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS = {"actions": "read", "pull-requests": "read"}
 _STICKY_REQUIRED_PERMISSIONS = {"pull-requests": "write", "actions": "read", "contents": "read"}
 _ADMISSION_GUARD_TOKENS = (".outputs.reused", ".outputs.lanes", ".outputs.admitted-lanes", ".outputs.matrix")
+# A matrix expression in runs-on (e.g. `${{ matrix.os }}`) targets distinct runners and cannot be packed onto one.
+_MATRIX_RUNS_ON = re.compile(r"\$\{\{[^}]*\bmatrix(?:\.|\[)", re.IGNORECASE)
+_PYTHON_SELECTION_TRIGGERS = frozenset({"pull_request", "push"})
 
 
 def find_reuse_after_merge_permission_gaps(workflow: dict[object, object]) -> list[tuple[str, list[str]]]:
@@ -208,6 +211,9 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     "reuse-after-merge-permissions": SuggestionMeta(
         "high", "reuse-after-merge lacks required read permissions", "ci-esta add evidence-reuse"
     ),
+    "service-container-overhead": SuggestionMeta(
+        "high", "Service container initialization overhead", "ci-esta add evidence-reuse"
+    ),
     "no-cancel-rule": SuggestionMeta("high", "Workflow does not cancel superseded runs"),
     "push-and-pull-request": SuggestionMeta("high", "Workflow runs twice on pull request branches"),
     "no-time-limit": SuggestionMeta("medium", "Jobs have no timeout-minutes limit"),
@@ -248,6 +254,8 @@ class JobSummary(BaseModel):
     #: Concrete matrix combinations, or None when the matrix is computed at run time.
     matrix_size: int | None = None
     matrix: bool = False
+    #: `runs-on` references `${{ matrix.* }}`, so matrix cells need distinct runners and cannot be packed.
+    matrix_runner: bool = False
     test_commands: list[str] = Field(default_factory=list)
     #: The job whose plan-runner-pools or plan-pytest-shards output builds this job's matrix, if any.
     packed_by: str | None = None
@@ -444,8 +452,10 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
         services = _service_descriptions(raw_job.get("services")) if isinstance(raw_job, dict) else []
         condition_text = str(job.condition or "")
         has_admission_guard = any(token in condition_text for token in _ADMISSION_GUARD_TOKENS)
+        matrix_runner = bool(_MATRIX_RUNS_ON.search(str(job.runs_on or "")))
         jobs.append(JobSummary(
-            id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, packed_by=packed_by,
+            id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, matrix_runner=matrix_runner,
+            packed_by=packed_by,
             matrix_size=_matrix_size(matrix), test_commands=sorted(set(commands)), runs_after_failure=after_failure,
             gate_candidate=aggregates or (after_failure and len(needs) >= 2 and not reusable_call and not commands),
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
@@ -685,7 +695,17 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     # plan-work is CI-esta's own lane selector, with the same `lanes` output as plan-lanes. It selects the
     # jobs of the workflow that calls it, so the pytest runs of other workflows are still unselected.
     planned = {item.source for item in ci("plan-work")}
-    unselected = [path for path in python if path not in planned]
+    triggers_by_source = {flow.source: set(flow.triggers) for flow in report.workflows}
+    _manual_only_triggers = frozenset({"workflow_dispatch", "schedule"})
+    unselected = [
+        path
+        for path in python
+        if path not in planned
+        and (
+            not (triggers := triggers_by_source.get(path))
+            or not triggers.issubset(_manual_only_triggers)
+        )
+    ]
     if unselected and not selectors:
         advise("python-selection", "No shared Python selector call found. Consider file selection before collection or whole-lane selection before provisioning services; inspect existing scripts first. Measure first: selection pays only when tests, not setup, dominate the critical path.", unselected)
     runners = [path for path, command in commands if PYTHON_TESTS.search(command) or BUN_TESTS.search(command)]
@@ -717,7 +737,7 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
                            f"green. Add {', '.join(hidden)} to the gate's needs and prove it with a failing probe.",
                            [flow.source], GATE_GUIDE)
         for job in flow.jobs:
-            if (job.test_commands and job.matrix and not job.packed_by
+            if (job.test_commands and job.matrix and not job.packed_by and not job.matrix_runner
                     and (job.matrix_size is None or job.matrix_size >= 3)):
                 size = "a run-time matrix" if job.matrix_size is None else f"{job.matrix_size} matrix jobs"
                 advise("matrix-setup", f"{flow.source}: '{job.id}' runs {', '.join(job.test_commands)} in {size}. "
