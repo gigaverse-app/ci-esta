@@ -41,6 +41,17 @@ inputs:
       tree. Include workflow, setup scripts, dependency locks and upstream revision pins.
       Unchanged inputs still require a proven passing lane; a path match alone never skips.
     default: '[]'
+  lanes-config:
+    description: >-
+      Optional repository-relative path to a lane config JSON file (for example
+      .github/ci-lanes.json). Reads global_inputs and lanes.<lane>.inputs to compute
+      per-lane receipts and resolve each lane against its own declared paths and globs.
+    default: ''
+  lane-input-paths:
+    description: >-
+      Optional JSON object mapping lane keys to arrays of repository-relative paths or
+      globs. Merged with global_inputs from lanes-config and any explicit input-paths.
+    default: ''
   reuse-after-merge:
     description: Reuse matching PR receipts on first-attempt branch pushes; requires complete input-paths.
     default: 'false'
@@ -85,6 +96,12 @@ outputs:
       Completion step name binding the tested inputs, the execution context and the receipt
       format. Name each covered job's final successful step with it.
     value: ${{ steps.resolve.outputs.receipt }}
+  receipts:
+    description: >-
+      JSON object mapping each lane key to its completion step receipt name. In per-lane
+      mode (lanes-config or lane-input-paths), each lane gets a receipt bound to its own
+      declared inputs; otherwise every lane maps to the shared receipt.
+    value: ${{ steps.resolve.outputs.receipts }}
   admitted-lanes:
     description: >-
       planned-lanes with every lane whose lane-keys are all proven set to false; planned-lanes
@@ -116,6 +133,8 @@ runs:
         LANE_KEYS: ${{ inputs.lane-keys }}
         EVIDENCE_EXECUTION_CONTEXT: ${{ inputs.execution-context }}
         EVIDENCE_INPUT_PATHS: ${{ inputs.input-paths }}
+        EVIDENCE_LANES_CONFIG: ${{ inputs.lanes-config }}
+        EVIDENCE_LANE_INPUT_PATHS: ${{ inputs.lane-input-paths }}
         REUSE_AFTER_MERGE: ${{ inputs.reuse-after-merge }}
         REUSE_VERSION_ONLY_RELEASE: ${{ inputs.reuse-version-only-release }}
         TESTED_MERGE_SHA: ${{ github.sha }}
@@ -148,6 +167,7 @@ runs:
           const keys = JSON.parse(process.env.SELECTION_KEYS || '[]');
           let executionContext = process.env.EVIDENCE_EXECUTION_CONTEXT || '';
           core.setOutput('reused', '{}');
+          core.setOutput('receipts', '{}');
           core.setOutput('matrix', JSON.stringify(pendingMatrix(Object.keys(lanes), {})));
           // Every exit reports the planned lanes; only proven reuse below can turn a lane off.
           const admit = (proof) => process.env.PLANNED_LANES
@@ -185,139 +205,209 @@ runs:
             return;
           }
           const { testedIdentity, inventoryIdentity, validationReceipt, localInventoryMatches } = require(`${process.env.GITHUB_ACTION_PATH}/inputs.cjs`);
+          const { validatePerLaneInputs, runPerLaneMode } = require(`${process.env.GITHUB_ACTION_PATH}/per_lane.cjs`);
           const shared = process.env.DEPENDENCY_TOKEN ? getOctokit(process.env.DEPENDENCY_TOKEN) : null;
-          let tested;
-          const paths = JSON.parse(process.env.EVIDENCE_INPUT_PATHS || '[]');
           const evidenceCache = new Map();
           const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
           const afterMerge = process.env.REUSE_AFTER_MERGE === 'true';
+          const releaseVersion = process.env.REUSE_VERSION_ONLY_RELEASE === 'true';
           const {proofTarget} = require(`${process.env.GITHUB_ACTION_PATH}/merged.cjs`);
-          // Gate merged/release target discovery on freshness.ok so invalid max-age-hours
-          // never queries GitHub APIs or shifts receipts onto a base commit.
-          const target = freshness.ok
-            ? await proofTarget({github,context,core,paths,evidenceCache,actionPath:process.env.GITHUB_ACTION_PATH,
-                sha:process.env.TESTED_MERGE_SHA,attempt,
-                afterMerge,
-                releaseVersion:process.env.REUSE_VERSION_ONLY_RELEASE === 'true'})
-            : {pr: context.payload.pull_request, sha: process.env.TESTED_MERGE_SHA, releaseOnly: false, prReason: null};
-          core.setOutput('release-only', target.releaseOnly);
-
-          try {
-            tested = paths.length
-              ? await inventoryIdentity(github, shared, context.repo, target.sha, paths)
-              : await testedIdentity(github, shared, context.repo, process.env.TESTED_MERGE_SHA, core);
-          } catch (error) {
-            // The SHA still pins the tree and parents exactly, so it stays sound; it only
-            // cannot match a re-created merge of the same tree.
-            core.warning(`Could not read tested merge ${process.env.TESTED_MERGE_SHA} (${error.message}); only runs of this exact merge commit can be reused.`);
-            tested = `commit ${process.env.TESTED_MERGE_SHA}`;
-          }
-          const receipt = validationReceipt(tested, executionContext);
-          core.setOutput('receipt', receipt);
-
-          const pr = target.pr;
-          const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
-          const eligibility = classifyEventEligibility({
-            eventName: context.eventName,
-            ref: context.ref,
-            attempt,
-            afterMerge,
-            pathsCount: paths.length,
-            pr,
-            repoFullName,
+          const perLaneCheck = await validatePerLaneInputs({
+            lanesConfig: process.env.EVIDENCE_LANES_CONFIG,
+            laneInputPaths: process.env.EVIDENCE_LANE_INPUT_PATHS,
           });
+          if (!perLaneCheck.ok) {
+            core.setOutput('release-only', false);
+            core.setOutput('receipt', '');
+            core.setOutput('receipts', '{}');
+            logWarn(`${perLaneCheck.reason}; executing all lanes fresh without reuse.`);
+            emitDecisions(buildPreSearchDecisions(lanes, {
+              reasonCode: perLaneCheck.reasonCode,
+              reason: perLaneCheck.reason,
+              maxAgeHours: freshness.ok ? freshness.hours : null,
+            }));
+            return;
+          }
 
+          let paths;
+          try {
+            paths = JSON.parse(process.env.EVIDENCE_INPUT_PATHS || '[]');
+          } catch (error) {
+            if (!perLaneCheck.perLane) throw error;
+            const reason = `invalid JSON in input-paths: ${error.message}`;
+            core.setOutput('release-only', false);
+            core.setOutput('receipt', '');
+            core.setOutput('receipts', '{}');
+            logWarn(`${reason}; executing all lanes fresh without reuse.`);
+            emitDecisions(buildPreSearchDecisions(lanes, {
+              reasonCode: 'invalid_lane_input_paths',
+              reason,
+              maxAgeHours: freshness.ok ? freshness.hours : null,
+            }));
+            return;
+          }
+
+          let measurementReceipt = '';
           let decisions;
-          if (!freshness.ok) {
-            logWarn(`${freshness.reason}; executing fresh without reuse.`);
-            decisions = buildPreSearchDecisions(lanes, {
-              reasonCode: 'invalid_max_age_hours',
-              reason: freshness.reason,
-              maxAgeHours: null,
-            });
-          } else if (!eligibility.eligible) {
-            decisions = buildPreSearchDecisions(lanes, {
-              reasonCode: eligibility.reasonCode,
-              reason: eligibility.reason,
-              maxAgeHours: freshness.hours,
-            });
-          } else {
-            const maxAgeHours = freshness.hours;
-            const checkPr = Boolean(pr?.head?.repo?.full_name === repoFullName);
-            const defaultBranch = context.payload.repository?.default_branch || null;
-            const {evidenceSearch} = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/search.cjs`);
-            const search = evidenceSearch(github, context, evidenceCache);
-            const canLocalMatch = paths.length > 0 && tested.startsWith('inventory-v1 ');
-            const inputMatcher = canLocalMatch
-              ? (candidateShas) => {
-                  const unique = [...new Set(candidateShas.filter(Boolean))].sort();
-                  const key = `local-inventory-match:${target.sha}:${unique.join(',')}`;
-                  if (!evidenceCache.has(key)) {
-                    evidenceCache.set(
-                      key,
-                      localInventoryMatches(target.sha, paths, unique, { ignorePinFiles: Boolean(shared) }),
-                    );
-                  }
-                  return evidenceCache.get(key);
-                }
-              : null;
-            const { resolveLanes } = require(`${process.env.GITHUB_ACTION_PATH}/lanes.cjs`);
-            const { resolveIncrementalPrBase } = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/resolve.cjs`);
-            const { trustedPushProof } = require(`${process.env.GITHUB_ACTION_PATH}/trusted.cjs`);
-            const resolved = await resolveLanes({
+          if (perLaneCheck.perLane) {
+            const outcome = await runPerLaneMode({
+              github, shared, context, core, logWarn,
+              actionPath: process.env.GITHUB_ACTION_PATH,
               lanes,
+              laneKeysRaw: process.env.LANE_KEYS || '{}',
+              inputPaths: paths,
+              lanesConfigPath: perLaneCheck.lanesConfig,
+              laneInputPathsRaw: process.env.EVIDENCE_LANE_INPUT_PATHS || '',
+              executionContext,
+              freshness,
+              attempt,
+              afterMerge,
+              releaseVersion,
+              testedMergeSha: process.env.TESTED_MERGE_SHA,
+              workspace: process.env.GITHUB_WORKSPACE || '',
+              evidenceCache,
               jobCompletions,
-              checkPr,
-              checkTrusted: true,
-              core,
-              maxAgeHours,
-              nowMs: search.nowMs,
-              prNumber: pr?.number ?? null,
-              releaseOnly: target.releaseOnly,
-              defaultBranch,
-              prSkipDiagnostic: target.prReason || {
-                checked: false,
-                reason_code: 'source_not_checked',
-                detail: 'no same-repository pull request context available',
-              },
-              resolvePr: (jobName, onReuse, onDecision) => resolveIncrementalPrBase({
-                github, context, core, evidenceCache, fallbackBaseSha: pr.base.sha, headSha: pr.head.sha,
-                headRef: pr.head.ref, pullRequestNumber: pr.number, pullRequestCreatedAt: pr.created_at,
-                evidenceJobName: jobName, evidenceStepName: receipt,
-                sameHeadOnly: true, maxAgeHours,
-                conservativeFailures: paths.length > 0 || executionContext !== '',
-                onReuse,
-                onDecision,
-              }),
-              resolveTrusted: (jobName, onDecision) => trustedPushProof({
-                github, context, core, jobName, receipt, maxAgeHours,
-                inputMatcher,
-                cache: evidenceCache,
-                onDecision,
-              }),
             });
-            Object.assign(reused, resolved.reused);
-            measuredLanes.push(...resolved.measuredLanes);
-            decisions = resolved.decisions;
-            search.audit(core, 'complete', Object.keys(lanes));
+            if (outcome.earlyExit) {
+              emitDecisions(outcome.decisions);
+              return;
+            }
+            Object.assign(reused, outcome.reused);
+            measuredLanes.push(...outcome.measuredLanes);
+            measurementReceipt = outcome.measurementReceipt;
+            decisions = outcome.decisions;
+          } else {
+            let tested;
+            // Gate merged/release target discovery on freshness.ok so invalid max-age-hours
+            // never queries GitHub APIs or shifts receipts onto a base commit.
+            const target = freshness.ok
+              ? await proofTarget({github,context,core,paths,evidenceCache,actionPath:process.env.GITHUB_ACTION_PATH,
+                  sha:process.env.TESTED_MERGE_SHA,attempt,
+                  afterMerge,
+                  releaseVersion})
+              : {pr: context.payload.pull_request, sha: process.env.TESTED_MERGE_SHA, releaseOnly: false, prReason: null};
+            core.setOutput('release-only', target.releaseOnly);
+
+            try {
+              tested = paths.length
+                ? await inventoryIdentity(github, shared, context.repo, target.sha, paths)
+                : await testedIdentity(github, shared, context.repo, process.env.TESTED_MERGE_SHA, core);
+            } catch (error) {
+              // The SHA still pins the tree and parents exactly, so it stays sound; it only
+              // cannot match a re-created merge of the same tree.
+              core.warning(`Could not read tested merge ${process.env.TESTED_MERGE_SHA} (${error.message}); only runs of this exact merge commit can be reused.`);
+              tested = `commit ${process.env.TESTED_MERGE_SHA}`;
+            }
+            const receipt = validationReceipt(tested, executionContext);
+            measurementReceipt = receipt;
+            core.setOutput('receipt', receipt);
+            core.setOutput('receipts', JSON.stringify(Object.fromEntries(Object.keys(lanes).map((key) => [key, receipt]))));
+
+            const pr = target.pr;
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            const eligibility = classifyEventEligibility({
+              eventName: context.eventName,
+              ref: context.ref,
+              attempt,
+              afterMerge,
+              pathsCount: paths.length,
+              pr,
+              repoFullName,
+            });
+
+            if (!freshness.ok) {
+              logWarn(`${freshness.reason}; executing fresh without reuse.`);
+              decisions = buildPreSearchDecisions(lanes, {
+                reasonCode: 'invalid_max_age_hours',
+                reason: freshness.reason,
+                maxAgeHours: null,
+              });
+            } else if (!eligibility.eligible) {
+              decisions = buildPreSearchDecisions(lanes, {
+                reasonCode: eligibility.reasonCode,
+                reason: eligibility.reason,
+                maxAgeHours: freshness.hours,
+              });
+            } else {
+              const maxAgeHours = freshness.hours;
+              const checkPr = Boolean(pr?.head?.repo?.full_name === repoFullName);
+              const defaultBranch = context.payload.repository?.default_branch || null;
+              const {evidenceSearch} = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/search.cjs`);
+              const search = evidenceSearch(github, context, evidenceCache);
+              const canLocalMatch = paths.length > 0 && tested.startsWith('inventory-v1 ');
+              const inputMatcher = canLocalMatch
+                ? (candidateShas) => {
+                    const unique = [...new Set(candidateShas.filter(Boolean))].sort();
+                    const key = `local-inventory-match:${target.sha}:${unique.join(',')}`;
+                    if (!evidenceCache.has(key)) {
+                      evidenceCache.set(
+                        key,
+                        localInventoryMatches(target.sha, paths, unique, { ignorePinFiles: Boolean(shared) }),
+                      );
+                    }
+                    return evidenceCache.get(key);
+                  }
+                : null;
+              const { resolveLanes } = require(`${process.env.GITHUB_ACTION_PATH}/lanes.cjs`);
+              const { resolveIncrementalPrBase } = require(`${process.env.GITHUB_ACTION_PATH}/../resolve-incremental-pr-base/resolve.cjs`);
+              const { trustedPushProof } = require(`${process.env.GITHUB_ACTION_PATH}/trusted.cjs`);
+              const resolved = await resolveLanes({
+                lanes,
+                jobCompletions,
+                checkPr,
+                checkTrusted: true,
+                core,
+                maxAgeHours,
+                nowMs: search.nowMs,
+                prNumber: pr?.number ?? null,
+                releaseOnly: target.releaseOnly,
+                defaultBranch,
+                prSkipDiagnostic: target.prReason || {
+                  checked: false,
+                  reason_code: 'source_not_checked',
+                  detail: 'no same-repository pull request context available',
+                },
+                resolvePr: (jobName, onReuse, onDecision) => resolveIncrementalPrBase({
+                  github, context, core, evidenceCache, fallbackBaseSha: pr.base.sha, headSha: pr.head.sha,
+                  headRef: pr.head.ref, pullRequestNumber: pr.number, pullRequestCreatedAt: pr.created_at,
+                  evidenceJobName: jobName, evidenceStepName: receipt,
+                  sameHeadOnly: true, maxAgeHours,
+                  conservativeFailures: paths.length > 0 || executionContext !== '',
+                  onReuse,
+                  onDecision,
+                }),
+                resolveTrusted: (jobName, onDecision) => trustedPushProof({
+                  github, context, core, jobName, receipt, maxAgeHours,
+                  inputMatcher,
+                  cache: evidenceCache,
+                  onDecision,
+                }),
+              });
+              Object.assign(reused, resolved.reused);
+              measuredLanes.push(...resolved.measuredLanes);
+              decisions = resolved.decisions;
+              search.audit(core, 'complete', Object.keys(lanes));
+            }
           }
           emitDecisions(decisions);
           core.setOutput('reused', JSON.stringify(reused));
           core.setOutput('matrix', JSON.stringify(pendingMatrix(Object.keys(lanes), reused)));
           core.setOutput('admitted-lanes', admit(reused));
-          try {
-            const fs = require('fs');
-            const path = require('path');
-            const suffix = require('crypto').createHash('sha256').update(process.env.EVIDENCE_LANES).digest('hex').slice(0, 12);
-            const name = `ci-esta-reuse-${process.env.GITHUB_JOB}-${suffix}-${process.env.GITHUB_RUN_ATTEMPT}`;
-            const file = path.join(process.env.RUNNER_TEMP, `${name}.json`);
-            fs.writeFileSync(file, JSON.stringify({schema_version: 'ci-esta/reuse/v1',
-              run_id: context.runId, run_attempt: attempt,
-              head_sha: context.payload.pull_request?.head.sha || context.sha, receipt, execution_context: executionContext, lanes: measuredLanes}));
-            core.setOutput('measurement-path', file);
-            core.setOutput('measurement-name', name);
-          } catch (error) {
-            core.warning(`Reuse measurements unavailable: ${error.message}`);
+          if (measurementReceipt) {
+            try {
+              const fs = require('fs');
+              const path = require('path');
+              const suffix = require('crypto').createHash('sha256').update(process.env.EVIDENCE_LANES).digest('hex').slice(0, 12);
+              const name = `ci-esta-reuse-${process.env.GITHUB_JOB}-${suffix}-${process.env.GITHUB_RUN_ATTEMPT}`;
+              const file = path.join(process.env.RUNNER_TEMP, `${name}.json`);
+              fs.writeFileSync(file, JSON.stringify({schema_version: 'ci-esta/reuse/v1',
+                run_id: context.runId, run_attempt: attempt,
+                head_sha: context.payload.pull_request?.head.sha || context.sha, receipt: measurementReceipt, execution_context: executionContext, lanes: measuredLanes}));
+              core.setOutput('measurement-path', file);
+              core.setOutput('measurement-name', name);
+            } catch (error) {
+              core.warning(`Reuse measurements unavailable: ${error.message}`);
+            }
           }
     - name: Publish reuse measurements
       if: steps.resolve.outputs.measurement-path != ''

@@ -137,6 +137,7 @@ class ReusedLane(BaseModel):
     source_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     source_job_id: int = Field(ge=1)
     source_seconds: float | None = Field(default=None, ge=0)
+    receipt: str | None = Field(default=None, min_length=1, max_length=1000)
 
 
 class ReuseMeasurement(MeasurementIdentity):

@@ -57,9 +57,9 @@ async function mergedPullRequest({github, context, sha, branch, attempt, core, e
   }
 }
 
-async function proofTarget({github, context, core, actionPath, paths, sha, attempt, afterMerge, releaseVersion, evidenceCache = new Map()}) {
+async function proofTarget({github, context, core, actionPath, paths, hasScopedInputs, sha, attempt, afterMerge, releaseVersion, evidenceCache = new Map()}) {
   const ordinary = {pr:context.payload.pull_request, sha, releaseOnly:false, prReason:null};
-  if (attempt !== 1 || !paths.length) return ordinary;
+  if (attempt !== 1 || !(hasScopedInputs ?? paths.length > 0)) return ordinary;
   const push = afterMerge && context.eventName === 'push' && context.ref?.startsWith('refs/heads/');
   if (push) {
     ordinary.pr = await mergedPullRequest({

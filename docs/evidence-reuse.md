@@ -108,7 +108,55 @@ or head. This prevents a broader failed suite from being hidden by an older
 narrower pass, and the reverse. Missing context defaults to the existing receipt
 behavior for jobs whose complete work is fixed by their declared Git inputs.
 
-The optional `input-paths` array binds exact repository-relative files or directories instead of the entire tree. Include source, tests, workflows, setup scripts, lockfiles, configuration, generated-input sources, and pinned tools that can affect the verdict. Globs, absolute paths and ambiguous path segments are rejected.
+The optional `input-paths` array binds exact repository-relative files or directories instead of the entire tree. Include source, tests, workflows, setup scripts, lockfiles, configuration, generated-input sources, and pinned tools that can affect the verdict. Globs, absolute paths and ambiguous path segments are rejected when using `input-paths` alone.
+
+### Per-lane inputs (`lanes-config`, `lane-input-paths`, and `receipts`)
+
+When a workflow runs independent lanes (such as `studio`, `site`, `python`, `e2e`, and `docker`),
+a single shared `input-paths` list ties every lane to one receipt, so an edit inside one lane
+invalidates unrelated lanes and duplicates path lists from `.github/ci-lanes.json`.
+
+Pass `lanes-config` and/or `lane-input-paths` to compute a dedicated receipt per lane:
+
+- **`lanes-config`**: optional repository-relative path to a lane config JSON file (for example
+  `.github/ci-lanes.json`), read from the immutable tested commit. Each lane binds explicit closed
+  `global_inputs` plus its own `lanes.<lane>.inputs`. Lanes declaring test-discovery `roots` (which
+  expand transitively through imports), `unaffected_by`, dynamic `rules`, or `extends` without
+  explicit `global_inputs` fail closed so production source or workflow edits can never be missed.
+- **`lane-input-paths`**: optional JSON object mapping each lane key to an array of
+  repository-relative paths or globs (such as `frontend/studio/**` or `Dockerfile`). When combined
+  with `lanes-config` or `input-paths`, patterns are merged (`global_inputs` + `input-paths` + lane
+  inputs).
+- **`receipts` output**: JSON object mapping each lane key to its completion step receipt name
+  (`{"docker":"Validated inputs ...","studio":"Validated inputs ..."}`). Omitting both
+  `lanes-config` and `lane-input-paths` preserves the exact existing single `receipt` output (and
+  populates `receipts` with that same shared receipt for every lane key).
+
+Each lane resolves its prior passing proof independently against its own receipt and declared
+inputs, and records its own entry from `needs.plan.outputs.receipts`:
+
+```yaml
+# In your planner job, after checkout:
+- uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
+  id: evidence
+  with:
+    lanes: '{"studio":"Studio","docker":"Docker"}'
+    lanes-config: .github/ci-lanes.json
+    # Optional inline additions/overrides merged with global_inputs / input-paths:
+    # lane-input-paths: '{"docker":["render.yaml"]}'
+
+# Forward steps.evidence.outputs.receipts and steps.evidence.outputs.reused as job outputs.
+# In the Docker job, after all required checks succeed:
+- name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').docker || 'Uncached validation completed' }}
+  run: 'true'
+```
+
+Per-lane resolution fails closed whenever inputs cannot be proven: a missing, unreadable, or
+malformed `lanes-config`, malformed `lane-input-paths`, an undeclared lane key, a truncated or
+unreadable Git tree, or declared lane/global patterns that match no files in the commit tree
+execute fresh without reuse (with `invalid_lanes_config`, `missing_lanes_config`,
+`invalid_lane_input_paths`, `missing_lane_inputs`, `missing_git_paths`, or `git_tree_unavailable`
+in `decisions`).
 
 CI-esta cannot infer external dependencies, changed services, floating container tags, changed secrets or an incomplete input declaration. Use whole-tree identity unless you can audit the narrower set. Pin external inputs and keep scheduled full runs for state outside Git. An identical Git identity is evidence of identical declared inputs, not proof that the universe is unchanged.
 

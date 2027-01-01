@@ -61,13 +61,14 @@ def collect_measurements(client: GitHubActionsClient, run: GitHubRunV1, jobs: li
             if isinstance(item, ReuseMeasurement):
                 lanes = []
                 for lane in item.lanes:
+                    lane_receipt = lane.receipt or item.receipt
                     current = [job for job in jobs if job_family(job.name) == job_family(lane.job)]
                     if not current:
                         errors.append(f"{artifact.name} / {lane.lane}: its job is not listed in this run")
                     if not current or any(
                         job.conclusion != "skipped" and not (
                             job.status == "completed" and job.conclusion == "success"
-                            and _receipt_step(job, item.receipt, "skipped")
+                            and _receipt_step(job, lane_receipt, "skipped")
                         ) for job in current
                     ):
                         continue
@@ -87,7 +88,7 @@ def collect_measurements(client: GitHubActionsClient, run: GitHubRunV1, jobs: li
                             or source.workflow_id != run.workflow_id or source.id == run.id
                             or proof is None or proof.run_attempt != lane.source_attempt
                             or proof.name != lane.job or proof.conclusion != "success"
-                            or (aggregate and not _receipt_step(proof, item.receipt, "success"))):
+                            or (aggregate and not _receipt_step(proof, lane_receipt, "success"))):
                             raise ValueError("reuse source job does not match admitted evidence")
                         seconds = None
                         # The gate's own duration does not measure the child
@@ -235,8 +236,21 @@ def render_avoided_work(report: CiObservabilityReportV1) -> str:
                  "Reuse evidence was not recorded. Skipped jobs alone do not prove reuse.", ""]
     for item in report.measurements:
         if isinstance(item, ReuseMeasurement) and item.lanes:
-            body += [f"Receipt: {markdown.code(item.receipt)}.",
-                     f"Execution context: {markdown.code(item.execution_context or 'default')}.", ""]
+            per_lane_receipts = [
+                (lane.lane, lane.receipt) for lane in item.lanes if lane.receipt is not None
+            ]
+            unique_lane_receipts = list(dict.fromkeys(receipt for _, receipt in per_lane_receipts))
+            if len(unique_lane_receipts) > 1:
+                listed = ", ".join(
+                    f"{markdown.code(lane_name)}: {markdown.code(receipt)}"
+                    for lane_name, receipt in per_lane_receipts
+                )
+                body += [f"Receipts: {listed}.",
+                         f"Execution context: {markdown.code(item.execution_context or 'default')}.", ""]
+            else:
+                displayed = unique_lane_receipts[0] if unique_lane_receipts else item.receipt
+                body += [f"Receipt: {markdown.code(displayed)}.",
+                         f"Execution context: {markdown.code(item.execution_context or 'default')}.", ""]
     if caches or not operations:
         body += ["#### Environment caching", ""]
     if caches:

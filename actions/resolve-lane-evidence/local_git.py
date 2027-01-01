@@ -169,6 +169,9 @@ class _BatchObjectReader:
         return decoded
 
 
+BatchObjectReader = _BatchObjectReader
+
+
 def _resolve_entries(
     reader: _BatchObjectReader, tree_sha: str, checked_paths: list[str]
 ) -> dict[str, tuple[str, str]] | None:
