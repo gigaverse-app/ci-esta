@@ -36,6 +36,11 @@ HARMLESS = re.compile(
     r"|(?:source|\.) \S*activate|#.*")
 # A tool for the machine, not the repository's dependencies.
 GLOBAL_INSTALL = re.compile(r" (?:-g|--global(?:=true)?|--location[= ]global)(?: |$)")
+# Jobs whose ID or display name marks a deploy or publish job (or a non-verification release job)
+# should not reuse a dependency cache.
+_DEPLOY_OR_PUBLISH_JOB = re.compile(r"(?:^|[^a-z0-9])(deploy|publish)(?:[^a-z0-9]|$)", re.IGNORECASE)
+_RELEASE_JOB = re.compile(r"(?:^|[^a-z0-9])release(?:[^a-z0-9]|$)", re.IGNORECASE)
+_VERIFICATION_JOB = re.compile(r"(?:^|[^a-z0-9])(test|tests|verify|check|lint|scope|audit)(?:[^a-z0-9]|$)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,10 @@ def workflow_waste(documents: Mapping[str, object]) -> Iterator[Waste]:
                         f"{source}: {_quoted(unlimited)} {'has' if len(unlimited) == 1 else 'have'} no `timeout-minutes`, so a "
                         "job that hangs can run for GitHub's default of 6 hours. Set about twice the longest time the job "
                         "takes: a limit that is too low stops good runs.")
-        uncached = [name for name, job in jobs.items() if _installs_uncached(job)]
+        uncached = [
+            name for name, job in jobs.items()
+            if not _is_publish_or_deploy_job(name, job) and _installs_uncached(job)
+        ]
         if uncached:
             yield Waste("install-without-cache", source,
                         f"{source}: {_quoted(uncached)} install{'s' if len(uncached) == 1 else ''} dependencies and no step "
@@ -155,6 +163,17 @@ def _reaching(documents: Mapping[str, object], marked) -> set[str]:
     while added := {source for source in calls.keys() - reaching if calls[source] & reaching}:
         reaching |= added
     return reaching
+
+
+def _is_publish_or_deploy_job(job_id: str, job: dict) -> bool:
+    """Whether the job ID or display name indicates a deploy, publish, or release job (not a test/verify job)."""
+    name = job.get("name")
+    candidates = (job_id, name) if isinstance(name, str) and name else (job_id,)
+    if any(_DEPLOY_OR_PUBLISH_JOB.search(text) for text in candidates):
+        return True
+    if any(_VERIFICATION_JOB.search(text) for text in candidates):
+        return False
+    return any(_RELEASE_JOB.search(text) for text in candidates)
 
 
 def _installs_uncached(job: dict) -> bool:

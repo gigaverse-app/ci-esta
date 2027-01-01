@@ -46,13 +46,20 @@ report:
 
 ```bash
 ci-esta doctor --root .
+ci-esta doctor --root . --repository OWNER/REPO --since 14d
 ci-esta doctor --root . --history runs.jsonl --json
+ci-esta doctor --root . --fail-on high --fail-on-stale-reviews
+ci-esta check-repo --root . --strict
 ```
 
-When `--history` (JSONL saved by `ci-esta runs`) is provided, measured waste
-findings are ranked first by avoidable runner seconds, followed by static
-bottleneck and adoption findings with the exact `ci-esta init` / `ci-esta add`
-command to fix each applicable item.
+When `--repository` (live cached collection via `GH_TOKEN`) or `--history`
+(JSONL saved by `ci-esta runs --runners --since 14d`) is provided, `doctor`
+ranks measured avoidable waste first, followed by intra-job step bottlenecks
+(`containers`, `setup_install`, `cache`, `build`, `tests`, plus queue time),
+and static findings with the exact `ci-esta init` / `ci-esta add` fix commands.
+Use `ci-esta check-repo --root .` locally before pushing or in CI to enforce
+all static workflow-policy, permission, gate, and `lanes-config` contracts in
+under a second.
 
 Generate ready-to-use workflows and copy-paste snippets with `ci-esta init` or
 its alias `ci-esta add <feature>`:
