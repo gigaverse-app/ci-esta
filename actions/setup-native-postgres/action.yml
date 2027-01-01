@@ -1,0 +1,65 @@
+name: Start native PostgreSQL
+description: Start a fast, ephemeral runner-local PostgreSQL cluster on Linux without Docker container startup overhead.
+inputs:
+  version:
+    description: PostgreSQL major version (for example 15, 16, or 17). Empty selects the highest version installed under /usr/lib/postgresql.
+    default: ''
+  install-missing:
+    description: Install the requested PostgreSQL major version via apt-get when not already installed ('true' or 'false').
+    default: 'true'
+  database:
+    description: Name of the database to create.
+    default: 'ci_test'
+  user:
+    description: Name of the PostgreSQL superuser role to configure.
+    default: 'postgres'
+  password:
+    description: Password for the configured PostgreSQL role.
+    default: 'postgres'
+  port:
+    description: TCP port on 127.0.0.1 for PostgreSQL to listen on (1024-65535).
+    default: '5432'
+  data-dir:
+    description: Directory for the ephemeral PGDATA cluster. Must be traversable by the postgres OS user (do not use RUNNER_TEMP under /home/runner).
+    default: '/tmp/ci-pgdata'
+  export-env:
+    description: Export DATABASE_URL to GITHUB_ENV ('true' or 'false').
+    default: 'true'
+outputs:
+  host:
+    description: PostgreSQL listen host (127.0.0.1).
+    value: ${{ steps.start.outputs.host }}
+  port:
+    description: PostgreSQL TCP port.
+    value: ${{ steps.start.outputs.port }}
+  database:
+    description: Created database name.
+    value: ${{ steps.start.outputs.database }}
+  user:
+    description: Configured database user.
+    value: ${{ steps.start.outputs.user }}
+  url:
+    description: PostgreSQL connection URL (postgresql://...).
+    value: ${{ steps.start.outputs.url }}
+  version:
+    description: Resolved PostgreSQL major version.
+    value: ${{ steps.start.outputs.version }}
+  data-dir:
+    description: Path to the initialized PGDATA directory.
+    value: ${{ steps.start.outputs.data-dir }}
+runs:
+  using: composite
+  steps:
+    - id: start
+      shell: bash
+      env:
+        NATIVE_PG_VERSION: ${{ inputs.version }}
+        NATIVE_PG_INSTALL_MISSING: ${{ inputs.install-missing }}
+        NATIVE_PG_DATABASE: ${{ inputs.database }}
+        NATIVE_PG_USER: ${{ inputs.user }}
+        NATIVE_PG_PASSWORD: ${{ inputs.password }}
+        NATIVE_PG_PORT: ${{ inputs.port }}
+        NATIVE_PG_DATA_DIR: ${{ inputs.data-dir }}
+        NATIVE_PG_EXPORT_ENV: ${{ inputs.export-env }}
+        NATIVE_PG_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$NATIVE_PG_ACTION_PATH/start.sh"

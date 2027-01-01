@@ -35,7 +35,7 @@ from selective_deps import DependencyDeclarationError
 from ci_esta.adoption import REVIEWED_FILE
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.extras import SELECTION_INSTALL, SELECTION_MODULES
-from ci_esta.resources import load_per_lane_inputs
+from ci_esta.resources import load_per_lane_inputs, validate_input_paths
 from ci_esta.testing.workflow_policy import (
     find_base_branch_filtered_triggers,
     find_cancel_immune_jobs,
@@ -454,22 +454,16 @@ def _parse_static_input_paths(
     per_lane: object, value: object, environment: dict[str, object]
 ) -> tuple[tuple[str, ...], bool, str | None]:
     """Return ``(paths, is_dynamic, error)`` for a literal ``input-paths`` JSON array."""
+    del per_lane
     if isinstance(value, list):
-        raw_list = value
+        source: object = value
     else:
         text, is_dynamic = _resolve_static_input_text(value, environment)
         if text is None:
             return (), is_dynamic, None
-        try:
-            raw_list = json.loads(text)
-        except ValueError as error:
-            return (), False, f"input-paths: invalid JSON ({error})"
-    if not isinstance(raw_list, list):
-        return (), False, "input-paths: expected a JSON array of path patterns"
+        source = text
     try:
-        validated = tuple(
-            sorted({per_lane.validate_pattern(item, allow_globs=True) for item in raw_list})  # type: ignore[attr-defined]
-        )
+        validated = validate_input_paths(source, label="input-paths")
     except ValueError as error:
         return (), False, f"input-paths: {error}"
     return validated, False, None

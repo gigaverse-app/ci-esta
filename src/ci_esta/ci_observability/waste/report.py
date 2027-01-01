@@ -11,7 +11,15 @@ from ci_esta.ci_observability.waste.amounts import estimate_bill, per_30_days, p
 from ci_esta.ci_observability.waste.causes import Claim, find_claims
 from ci_esta.ci_observability.waste.code_history import CodeHistory, CodeReader
 from ci_esta.ci_observability.waste.groups import worth_a_look
-from ci_esta.ci_observability.waste.history import RunLineV1, Work, is_unbilled, unique_runs, was_read, worked_jobs
+from ci_esta.ci_observability.waste.history import (
+    RunLineV1,
+    Work,
+    is_unbilled,
+    single_repository,
+    unique_runs,
+    was_read,
+    worked_jobs,
+)
 from ci_esta.ci_observability.waste.models import AmountV1, MissingFactV1, PeriodV1, Plan, WasteReportV1
 from ci_esta.ci_observability.waste.ranking import rank_fixes
 
@@ -59,14 +67,7 @@ def analyze(lines: Iterable[RunLineV1], *, reader: CodeReader | None = None, def
     )
 
 
-def _repository(lines: Sequence[RunLineV1]) -> str:
-    if not lines:
-        raise ValueError("no runs in the input")
-    names = {line.repository.lower(): line.repository for line in reversed(lines)}
-    if len(names) > 1:
-        first, second = sorted(names.values())[:2]
-        raise ValueError(f"the input mixes repositories {first} and {second}; report one at a time")
-    return lines[0].repository
+_repository = single_repository
 
 
 def _code_history(reader: CodeReader, lines: Sequence[RunLineV1], branch: str | None) -> CodeHistory:

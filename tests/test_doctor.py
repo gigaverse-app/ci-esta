@@ -614,7 +614,7 @@ def test_doctor_step_breakdown_detects_container_setup_and_cache_overhead_and_ra
     assert measured[0].runner_seconds == 522.0
     assert measured[1].runner_seconds == 210.0
     assert measured[2].runner_seconds == 150.0
-    assert "runner-local native service" in measured[2].advice
+    assert "gigaverse-app/ci-esta/actions/setup-native-postgres@v1" in measured[2].advice
     assert "resolve-lane-evidence" in measured[2].advice
     assert measured[2].jobs == 6
 

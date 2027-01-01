@@ -50,6 +50,7 @@ ci-esta doctor --root . --repository OWNER/REPO --since 14d
 ci-esta doctor --root . --history runs.jsonl --json
 ci-esta doctor --root . --fail-on high --fail-on-stale-reviews
 ci-esta check-repo --root . --strict
+ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict
 ```
 
 When `--repository` (live cached collection via `GH_TOKEN`) or `--history`
@@ -59,7 +60,10 @@ ranks measured avoidable waste first, followed by intra-job step bottlenecks
 and static findings with the exact `ci-esta init` / `ci-esta add` fix commands.
 Use `ci-esta check-repo --root .` locally before pushing or in CI to enforce
 all static workflow-policy, permission, gate, and `lanes-config` contracts in
-under a second.
+under a second. Before enabling per-lane reuse on a live workflow, run
+`ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict`
+to quantify counterfactual runner savings over real Git history and catch any
+missing inputs that would have hidden a real historical failure.
 
 Generate ready-to-use workflows and copy-paste snippets with `ci-esta init` or
 its alias `ci-esta add <feature>`:

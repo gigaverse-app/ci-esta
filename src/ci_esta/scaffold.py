@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ci_esta.adoption import AdoptionReport, primary_workflow
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.checkpoint import Checkpoint, parse_workflows, workflow_document
+from ci_esta.resources import parse_lanes_mapping
 from ci_esta.workflow_contracts import PR_EVIDENCE_STEP_TEMPLATE
 
 OBSERVER_DEFAULT_PATH = ".github/workflows/observe-ci.yml"
@@ -290,18 +291,6 @@ def _render_measure_runner_cpu() -> str:
     )
 
 
-def _parse_lanes_option(raw: str) -> dict[str, str]:
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict) or not parsed or not all(
-        isinstance(key, str) and isinstance(value, str) and JOB_ID_PATTERN.fullmatch(key) and value.strip()
-        for key, value in parsed.items()
-    ):
-        raise ValueError(
-            "--lanes must be a non-empty JSON object mapping valid job IDs to exact job display names"
-        )
-    return parsed
-
-
 def generate(
     feature: Feature,
     *,
@@ -442,7 +431,7 @@ def build_parser(*, prog: str = "ci-esta init", require_feature: bool = False) -
 def main(argv: list[str] | None = None, *, prog: str = "ci-esta init", require_feature: bool = False) -> int:
     args = build_parser(prog=prog, require_feature=require_feature).parse_args(argv)
     try:
-        parsed_lanes = _parse_lanes_option(args.lanes) if args.lanes is not None else None
+        parsed_lanes = parse_lanes_mapping(args.lanes, key_pattern=JOB_ID_PATTERN) if args.lanes is not None else None
         parsed_workflows = parse_workflows(args.workflows) if args.workflows is not None else None
         result = generate(
             Feature(args.feature),

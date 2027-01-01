@@ -70,6 +70,17 @@ def _parse(text: str, place: str) -> RunLineV1:
         raise ValueError(f"{place}: not a line of `ci-esta runs` output: {problem}") from None
 
 
+def single_repository(lines: Sequence[RunLineV1]) -> str:
+    """Return the single repository name in ``lines`` or fail when empty or mixed."""
+    if not lines:
+        raise ValueError("no runs in the input")
+    names = {line.repository.lower(): line.repository for line in reversed(lines)}
+    if len(names) > 1:
+        first, second = sorted(names.values())[:2]
+        raise ValueError(f"the input mixes repositories {first} and {second}; report one at a time")
+    return lines[0].repository
+
+
 def unique_runs(lines: Iterable[RunLineV1]) -> list[RunLineV1]:
     """One line per run, oldest run first: the newest reading of it, then the most detailed one."""
     best: dict[int, RunLineV1] = {}

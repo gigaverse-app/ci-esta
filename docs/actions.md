@@ -102,6 +102,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/collect-pytest-changes@v1` | [collect-pytest-changes](../actions/collect-pytest-changes/action.yml) |
 | `gigaverse-app/ci-esta/actions/coverage-policy@v1` | [coverage-policy](../actions/coverage-policy/action.yml) |
 | `gigaverse-app/ci-esta/actions/current-pr-head@v1` | [current-pr-head](../actions/current-pr-head/action.yml) |
+| `gigaverse-app/ci-esta/actions/docker-stage-key@v1` | [docker-stage-key](../actions/docker-stage-key/action.yml) |
 | `gigaverse-app/ci-esta/actions/learn-test-timings@v1` | [learn-test-timings](../actions/learn-test-timings/action.yml) |
 | `gigaverse-app/ci-esta/actions/promote-merged-pr-timings@v1` | [promote-merged-pr-timings](../actions/promote-merged-pr-timings/action.yml) |
 | `gigaverse-app/ci-esta/actions/lint-ci-code@v1` | [lint-ci-code](../actions/lint-ci-code/action.yml) |
@@ -134,6 +135,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/plan-work@v1` | [plan-work](../actions/plan-work/action.yml) |
 | `gigaverse-app/ci-esta/actions/semgrep-scan-ci-code@v1` | [semgrep-scan-ci-code](../actions/semgrep-scan-ci-code/action.yml) |
 | `gigaverse-app/ci-esta/actions/setup-cached-uv@v1` | [setup-cached-uv](../actions/setup-cached-uv/action.yml) |
+| `gigaverse-app/ci-esta/actions/setup-native-postgres@v1` | [setup-native-postgres](../actions/setup-native-postgres/action.yml) |
 | `gigaverse-app/ci-esta/actions/setup-python-uv@v1` | [setup-python-uv](../actions/setup-python-uv/action.yml) |
 | `gigaverse-app/ci-esta/actions/test-impact@v1` | [test-impact](../actions/test-impact/action.yml) |
 | `gigaverse-app/ci-esta/actions/trivy-scan-ci-code@v1` | [trivy-scan-ci-code](../actions/trivy-scan-ci-code/action.yml) |

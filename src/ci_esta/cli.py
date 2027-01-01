@@ -107,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Unified CI diagnosis: measured run waste, workflow bottlenecks, and adoption fixes")
     commands.add_parser("check-repo", add_help=False,
                         help="Run all static CI-esta workflow, policy, gate, and lanes-config checks before pushing")
+    commands.add_parser("replay", add_help=False,
+                        help="Simulate proposed lane/input reuse over saved history and detect hidden failures")
     commands.add_parser("init", add_help=False,
                         help="Generate CI-esta workflows or snippets (observer, evidence-reuse, weekly-checkpoint, ...)")
     commands.add_parser("add", add_help=False,
@@ -122,6 +124,10 @@ def main(argv: list[str] | None = None) -> int:
         from ci_esta.check_repo import main as check_repo
 
         return check_repo(argv[1:])
+    if argv[:1] == ["replay"]:
+        from ci_esta.replay import main as replay
+
+        return replay(argv[1:])
     if argv[:1] == ["init"]:
         from ci_esta.scaffold import main as scaffold
 
