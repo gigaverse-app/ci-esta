@@ -285,9 +285,9 @@ def _format_step_finding(item: StepFindingV1) -> tuple[Priority, str, str, str |
             (
                 f"Container startup steps took a {median_value:.1f}s median per job "
                 f"({item.total_seconds:.0f}s total across {item.jobs:,} job(s)). "
-                "Replace heavy Docker service containers with a runner-local native service where "
-                "applicable, or gate the job with `resolve-lane-evidence` so unaffected runs skip container "
-                "startup."
+                "Replace heavy Docker service containers with `gigaverse-app/ci-esta/actions/setup-native-postgres@v1` "
+                "(or another runner-local native service) where applicable, or gate the job with "
+                "`resolve-lane-evidence` so unaffected runs skip container startup."
             ),
             "ci-esta add evidence-reuse",
         )

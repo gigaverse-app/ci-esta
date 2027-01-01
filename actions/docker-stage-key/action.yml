@@ -1,0 +1,38 @@
+name: Compute stage-scoped Docker cache key
+description: Compute a deterministic SHA-256 cache key scoped to the transitive Dockerfile stage closure of requested targets and their build-context inputs.
+inputs:
+  dockerfile:
+    description: Path to the Dockerfile.
+    default: 'Dockerfile'
+  context:
+    description: Path to the Docker build context directory.
+    default: '.'
+  targets:
+    description: Newline- or comma-separated Dockerfile target stage names to include.
+    required: true
+  extra-files:
+    description: Optional newline- or comma-separated extra build-context file paths to include in the hash.
+    default: ''
+  prefix:
+    description: Optional prefix prepended to the key output (<prefix>-<hash>).
+    default: ''
+outputs:
+  hash:
+    description: 64-character lowercase hex SHA-256 digest of the transitive stage closure and build-context inputs.
+    value: ${{ steps.compute.outputs.hash }}
+  key:
+    description: Cache key (<prefix>-<hash> when prefix is set, otherwise <hash>).
+    value: ${{ steps.compute.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: compute
+      shell: bash
+      env:
+        STAGE_KEY_DOCKERFILE: ${{ inputs.dockerfile }}
+        STAGE_KEY_CONTEXT: ${{ inputs.context }}
+        STAGE_KEY_TARGETS: ${{ inputs.targets }}
+        STAGE_KEY_EXTRA_FILES: ${{ inputs.extra-files }}
+        STAGE_KEY_PREFIX: ${{ inputs.prefix }}
+        STAGE_KEY_ACTION_PATH: ${{ github.action_path }}
+      run: python3 "$STAGE_KEY_ACTION_PATH/stage_key.py" --from-env

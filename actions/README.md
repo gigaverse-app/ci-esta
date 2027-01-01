@@ -41,6 +41,8 @@ Each piece is matched to the shape of the shared work:
 | `setup-python-uv` | composite action | backend-common test and type-check workflows |
 | `setup-cached-uv` | composite action | portable exact environment restore, repair and locked synchronization |
 | [`service-container`](service-container/README.md) | composite action | overlap image downloads with dependency setup while requiring health before tests |
+| [`setup-native-postgres`](setup-native-postgres/README.md) | composite action | start runner-local PostgreSQL on ephemeral Linux runners without Docker pull overhead |
+| [`docker-stage-key`](docker-stage-key/README.md) | composite action | stage-scoped Dockerfile closure SHA-256 cache key for multi-stage image builds |
 | [`postgres-client`](../docs/postgres-client.md) | composite action | version-matched PostgreSQL dump/restore on Linux Docker runners |
 | `publish-prometheus-snapshot` | composite action | bounded CI/build metric producers |
 | [`measure-runner-cpu`](../docs/runners-and-diagnostics.md) | JavaScript action | Dedicated Linux VM CPU time from job setup through cleanup |
