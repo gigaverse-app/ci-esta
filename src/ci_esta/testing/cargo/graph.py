@@ -38,16 +38,6 @@ except PackageNotFoundError:
 if TYPE_CHECKING:
     from pytest_selective.ci import Lane
 
-    from ci_esta.testing.cargo.workspace import CargoTarget
-
-CargoUnits = Literal["tests", "all"]
-CHECK_ENVIRONMENT = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml")
-
-
-def _environment(units: CargoUnits) -> tuple[str, ...]:
-    return CARGO_ENVIRONMENT_NAMES + (CHECK_ENVIRONMENT if units == "all" else ())
-
-
 CI_TEST = re.compile(r"\.github/tests/test_[a-zA-Z0-9_]+\.py")
 _MODULE_GRAPH_SOURCE = "Cargo module dependency graph (cargo-selective) and shared dependency declarations"
 _PACKAGE_GRAPH_SOURCE = "Cargo package dependency graph and shared dependency declarations"
@@ -60,6 +50,14 @@ _RUST_MANIFEST_CONCAT = re.compile(
     rf'^\s*concat\s*!\s*[(\[{{]\s*env\s*!\s*[(\[{{]\s*"CARGO_MANIFEST_DIR"\s*[)\]}}]\s*,\s*{_RUST_STRING_LIT}\s*,?\s*[)\]}}]\s*,?\s*$'
 )
 _DELIM_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+CargoUnits = Literal["tests", "all"]
+CHECK_ENVIRONMENT = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml")
+
+
+def _environment(units: CargoUnits) -> tuple[str, ...]:
+    return CARGO_ENVIRONMENT_NAMES + (CHECK_ENVIRONMENT if units == "all" else ())
 
 
 class GraphGenerator(BaseModel):
@@ -442,6 +440,8 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
 
 def _validate_graph_targets(graph: CargoGraph, workspace: CargoWorkspace, *, units: CargoUnits = "tests") -> None:
     """Compare identities, including multiple targets with the same root."""
+
+    from ci_esta.testing.cargo.workspace import CargoTarget
 
     def inventory(targets: Iterable[CargoTarget | GraphTarget]):
         return {
