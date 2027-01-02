@@ -1596,3 +1596,53 @@ def test_per_lane_receipt_mismatch_has_zero_false_positives(tmp_path: Path, kwar
     _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
 
     assert "per-lane-receipt-mismatch" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+def test_overbroad_global_inputs_flags_github_workflows_and_actions_catchalls(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/workflows/**", ".github/actions/**"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(lanes_config=".github/ci-lanes.json")
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "overbroad-global-inputs"]
+    assert len(matches) == 1
+    assert ".github/workflows/**" in matches[0].advice
+    assert ".github/actions/**" in matches[0].advice
+
+
+def test_per_lane_receipt_mismatch_flags_single_lane_keys_group_with_distinct_cell_inputs(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "linux": {"inputs": ["src/**"]},
+                    "windows": {"inputs": ["src/**", "scripts/windows/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(
+        lanes='{"linux":"Tests (Linux)","windows":"Tests (Windows)"}',
+        lane_keys='{"tests":["linux","windows"]}',
+        lanes_config=".github/ci-lanes.json",
+        plan_outputs={"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+        backend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+        frontend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    assert "per-lane-receipt-mismatch" in {item.id for item in inspect_adoption(tmp_path).suggestions}

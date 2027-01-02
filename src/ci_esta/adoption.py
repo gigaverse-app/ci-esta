@@ -132,7 +132,21 @@ _REF_EQ_BRANCH = re.compile(
 )
 
 
-_OVERBROAD_CI_GLOBALS = frozenset({".github", ".github/*", ".github/**", "*", "**"})
+_OVERBROAD_CI_GLOBALS = frozenset(
+    {
+        ".github",
+        ".github/*",
+        ".github/**",
+        ".github/workflows",
+        ".github/workflows/*",
+        ".github/workflows/**",
+        ".github/actions",
+        ".github/actions/*",
+        ".github/actions/**",
+        "*",
+        "**",
+    }
+)
 _OVERBROAD_DOC_GLOBALS = frozenset(
     {
         "readme.md",
@@ -718,6 +732,31 @@ def _distinct_lane_count(inputs: dict[object, object], env_map: dict[str, object
     return len(lanes_map)
 
 
+def _has_multiple_receipt_scopes(
+    inputs: dict[object, object],
+    env_map: dict[str, object],
+    parsed_config: object | None,
+) -> bool:
+    """True when per-lane mode can produce distinct receipts across declared lanes."""
+    lanes_map, lanes_dynamic, lanes_error = parse_static_json_map(inputs.get("lanes"), env_map, "lanes")
+    if lanes_dynamic or lanes_error or not lanes_map or len(lanes_map) < 2:
+        return False
+    if parsed_config is not None and hasattr(parsed_config, "lanes"):
+        lane_defs = getattr(parsed_config, "lanes")
+        if isinstance(lane_defs, dict):
+            distinct_patterns: set[tuple[str, ...]] = set()
+            all_known = True
+            for key in lanes_map:
+                lane_entry = lane_defs.get(key)
+                if lane_entry is None or not hasattr(lane_entry, "patterns"):
+                    all_known = False
+                    break
+                distinct_patterns.add(tuple(sorted(set(lane_entry.patterns))))
+            if all_known:
+                return len(distinct_patterns) >= 2
+    return _distinct_lane_count(inputs, env_map) >= 2
+
+
 def _has_per_lane_inputs(inputs: dict[object, object], env_map: dict[str, object]) -> bool:
     """True when ``resolve-lane-evidence`` configures ``lanes-config`` or non-empty ``lane-input-paths``."""
     raw_config = inputs.get("lanes-config")
@@ -815,7 +854,12 @@ def _find_per_lane_receipt_mismatch(
     missing_plural_output = bool(singular_job_outputs) and not plural_job_outputs
 
     plural_names = set(plural_job_outputs) | {"receipts"}
-    singular_names = set(singular_job_outputs) | ({"receipt"} - plural_names)
+    # Only include the default "receipt" output name when the planner does not explicitly bind
+    # "receipt" to a different step (e.g. a separate single-lane resolve-lane-evidence step).
+    receipt_output_value = str(plan_outputs.get("receipt") or "")
+    other_step_owns_receipt = bool(receipt_output_value) and not singular_step_ref.search(receipt_output_value)
+    default_singular = set() if other_step_owns_receipt else ({"receipt"} - plural_names)
+    singular_names = set(singular_job_outputs) | default_singular
     raw_jobs = raw.get("jobs") if isinstance(raw.get("jobs"), dict) else {}
     downstream_singular_jobs: list[str] = []
     if singular_names:
@@ -901,15 +945,12 @@ def _find_lane_scoping_findings(
                 )
             )
 
-        if per_lane_mode and distinct_lanes >= 2:
-            mismatch = _find_per_lane_receipt_mismatch(source, raw, job_id, job, step)
-            if mismatch is not None:
-                findings.append(mismatch)
-
+        parsed_config = None
         config_text, config_dynamic = resolve_static_input_text(inputs.get("lanes-config"), env_map)
         if config_text is not None and not config_dynamic:
-            normalized_path, parsed_config, error_kind, _ = load_repo_lanes_config(root, config_text)
-            if error_kind is None and normalized_path is not None and parsed_config is not None:
+            normalized_path, loaded_config, error_kind, _ = load_repo_lanes_config(root, config_text)
+            if error_kind is None and normalized_path is not None and loaded_config is not None:
+                parsed_config = loaded_config
                 if normalized_path not in seen_configs:
                     seen_configs.add(normalized_path)
                     broad_ci, broad_docs = _classify_overbroad_globals(parsed_config.global_inputs)
@@ -927,6 +968,11 @@ def _find_lane_scoping_findings(
                                 ),
                             )
                         )
+
+        if per_lane_mode and _has_multiple_receipt_scopes(inputs, env_map, parsed_config):
+            mismatch = _find_per_lane_receipt_mismatch(source, raw, job_id, job, step)
+            if mismatch is not None:
+                findings.append(mismatch)
 
         if per_lane_mode and inputs.get("input-paths") is not None:
             inline_paths, inline_dynamic, inline_error = parse_static_input_paths(inputs.get("input-paths"), env_map)
