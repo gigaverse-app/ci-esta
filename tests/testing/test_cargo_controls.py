@@ -838,6 +838,110 @@ def test_package_graph_scans_cross_package_include_str_and_path_attr(tmp_path: P
 
 
 @requires_cargo_nextest
+def test_package_graph_nested_mod_behind_path_char_raw_strings_and_all_include_delimiters(tmp_path: Path):
+    """GV R3 #1 & Architect R3 #1: nested mod behind #[path], char/raw string literals, and []/{} include!."""
+    repo = tmp_path / "cross-edge"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, ".gitignore", "target/\n")
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/a", "crates/b"]\nresolver = "2"\n')
+    write(repo, "crates/a/Cargo.toml", '[package]\nname = "crate-a"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/Cargo.toml", '[package]\nname = "crate-b"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/src/lib.rs", "#[test] fn b_ok() {}\n")
+    write(repo, "crates/b/tests/common/mod.rs", "pub mod util;\n")
+    write(repo, "crates/b/tests/common/util.rs", "pub const N: i32 = 1;\n")
+    write(repo, "crates/b/data/bracket.txt", "ok-b")
+    write(repo, "crates/b/data/brace.txt", "ok-c")
+    write(
+        repo,
+        "crates/a/src/lib.rs",
+        "#[allow(dead_code)] const QUOTE: char = '\"';\n"
+        '#[allow(dead_code)] const RAW: &str = r"C:\\";\n'
+        '#[allow(dead_code)] const GLOB: &str = "glob/*";\n'
+        '#[path = "../../b/tests/common/mod.rs"]\nmod common;\n'
+        'const BRACKET: &str = include_str!["../../b/data/bracket.txt"];\n'
+        'const BRACE: &str = include_str!{"../../b/data/brace.txt"};\n'
+        '#[test] fn a_ok() { assert_eq!(common::util::N, 1); assert_eq!(BRACKET, "ok-b"); assert_eq!(BRACE, "ok-c"); }\n',
+    )
+    write(
+        repo,
+        "crates/a/tests/it.rs",
+        '#[path = "../../b/tests/common/mod.rs"]\nmod common;\n'
+        "#[test] fn it_ok() { assert_eq!(common::util::N, 1); }\n",
+    )
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    base = commit(repo)
+
+    # 1. Editing nested b/tests/common/util.rs selects BOTH crate-a lib AND crate-a/tests/it.rs and fails!
+    write(repo, "crates/b/tests/common/util.rs", "pub const N: i32 = 2;\n")
+    commit(repo)
+    r_mod = run_cargo_tests(CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "o-mod", selector="package"))
+    assert r_mod.exit_code != 0
+    assert set(r_mod.failed_files or []) == {"crates/a/src/lib.rs", "crates/a/tests/it.rs"}
+
+    # 2. Editing bracket-delimited include_str![...] after '"' and r"C:\" selects crate-a and fails!
+    write(repo, "crates/b/tests/common/util.rs", "pub const N: i32 = 1;\n")
+    head2 = commit(repo)
+    write(repo, "crates/b/data/bracket.txt", "broken-b")
+    commit(repo)
+    r_bracket = run_cargo_tests(CargoRunRequest(cwd=repo, base=head2, output_directory=tmp_path / "o-brk", selector="package"))
+    assert r_bracket.exit_code != 0
+    assert r_bracket.failed_files == ["crates/a/src/lib.rs"]
+
+    # 3. Editing brace-delimited include_str!{...} selects crate-a and fails!
+    write(repo, "crates/b/data/bracket.txt", "ok-b")
+    head4 = commit(repo)
+    write(repo, "crates/b/data/brace.txt", "broken-c")
+    commit(repo)
+    r_brace = run_cargo_tests(CargoRunRequest(cwd=repo, base=head4, output_directory=tmp_path / "o-brc", selector="package"))
+    assert r_brace.exit_code != 0
+    assert r_brace.failed_files == ["crates/a/src/lib.rs"]
+
+
+@requires_cargo_nextest
+def test_saved_shard_plan_rejects_partial_archive_omitting_testless_binaries(tmp_path: Path):
+    """GV R3 #2: saved full shard plan fails closed if a partial archive drops binaries at the same SHA."""
+    repo, _base = _init_rust_workspace(tmp_path)
+    full_archive = tmp_path / "full.tar.zst"
+    partial_archive = tmp_path / "partial-core-app.tar.zst"
+    subprocess.run(
+        ["cargo", "nextest", "archive", "--workspace", "--archive-file", str(full_archive)],
+        cwd=repo, check=True, capture_output=True,
+    )
+    # Partial archive has all 4 matching test cases (core-lib + app-crate) but omits devutil and cli-notests!
+    subprocess.run(
+        ["cargo", "nextest", "archive", "-p", "core-lib", "-p", "app-crate", "--archive-file", str(partial_archive)],
+        cwd=repo, check=True, capture_output=True,
+    )
+    plan_dir = tmp_path / "full-plan"
+    assert (
+        cargo_cli_main(
+            [
+                "plan-shards", "--repo", str(repo), "--shards", "2",
+                "--archive-file", str(full_archive), "--output-dir", str(plan_dir),
+            ]
+        )
+        == 0
+    )
+    plan_file = plan_dir / "shard-plan.json"
+
+    # Both indexed shards and sequential execution against the partial archive MUST fail closed!
+    for shard_index in (1, 2, None):
+        res = run_cargo_tests(
+            CargoRunRequest(
+                cwd=repo,
+                full=True,
+                archive_file=str(partial_archive),
+                shard_plan=plan_file,
+                shard_index=shard_index,
+                output_directory=tmp_path / f"out-part-{shard_index}",
+            )
+        )
+        assert res.exit_code != 0
+        assert res.complete is False
+        assert any("binary mismatch" in (b.error or "") for b in res.executions)
+
+
+@requires_cargo_nextest
 def test_plan_work_custom_lib_path_without_cargo_and_multiple_nested_workspaces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

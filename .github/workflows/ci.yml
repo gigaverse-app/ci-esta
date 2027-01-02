@@ -287,11 +287,15 @@ jobs:
         run: |
           uv python install 3.14
           echo "$(dirname "$(uv python find 3.14)")" >> "$GITHUB_PATH"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
           CI_PLANNER_RESULT: ${{ needs.plan.result }}
           CI_TEST_MODE: ${{ needs.plan.outputs.mode }}
           CI_TEST_FILES: ${{ needs.plan.outputs.files }}
+          CI_REQUIRE_CARGO_NEXTEST: '1'
       - uses: ./actions/learn-test-timings
         if: ${{ hashFiles('junit.xml') != '' }}
         with:
@@ -310,11 +314,15 @@ jobs:
       - uses: ./actions/setup-cached-uv
         with:
           python-version: '3.14'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
           CI_PLANNER_RESULT: ${{ needs.plan.result }}
           CI_TEST_MODE: ${{ needs.plan.outputs.mode }}
           CI_TEST_FILES: ${{ needs.plan.outputs.files }}
+          CI_REQUIRE_CARGO_NEXTEST: '1'
       - uses: ./actions/learn-test-timings
         if: ${{ hashFiles('junit.xml') != '' }}
         with:

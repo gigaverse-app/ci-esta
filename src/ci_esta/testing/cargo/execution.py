@@ -537,8 +537,8 @@ def _validate_saved_shard_plan(
     compile_full: bool,
     filter_full: bool,
     env: dict[str, str],
-) -> tuple[Path | None, str | None]:
-    """Validate saved `ShardPlan` metadata, revision, and live test-case union before running."""
+) -> tuple[NextestListResult | None, str | None]:
+    """Validate saved `ShardPlan` metadata, revision, and live test-case/binary sets before running."""
     if request.shard_index is not None and request.shard_index > plan.total_shards:
         raise ValueError(f"shard_index ({request.shard_index}) exceeds shard_plan total_shards ({plan.total_shards})")
     mismatches: list[str] = []
@@ -566,15 +566,23 @@ def _validate_saved_shard_plan(
         return None, list_err or "Failed to verify shard plan against cargo nextest list"
     live_cases = {(case.binary_id, case.test_name) for case in listed.cases}
     planned_cases = {case for spec in plan.shards for case in spec.cases}
-    missing_cases = live_cases - planned_cases
-    if missing_cases:
-        return listed.target_directory, f"Shard plan is stale: missing {len(missing_cases)} live test case(s)"
+    if missing_cases := live_cases - planned_cases:
+        return listed, f"Shard plan is stale: missing {len(missing_cases)} live test case(s)"
     if filter_full and (extra_cases := planned_cases - live_cases):
-        return listed.target_directory, f"Shard plan is stale: contains {len(extra_cases)} absent test case(s)"
-    missing_binaries = set(listed.binaries) - set(plan.listed_binaries)
-    if missing_binaries:
-        return listed.target_directory, f"Shard plan is stale: missing listed binaries {sorted(missing_binaries)}"
-    return listed.target_directory, None
+        return listed, f"Shard plan is stale: contains {len(extra_cases)} absent test case(s)"
+
+    live_binaries = set(listed.binaries)
+    planned_binaries = set(plan.listed_binaries)
+    if filter_full and live_binaries != planned_binaries:
+        absent = sorted(planned_binaries - live_binaries)
+        extra = sorted(live_binaries - planned_binaries)
+        return listed, f"Shard plan binary mismatch: absent_from_live={absent}, extra_in_live={extra}"
+    required_binaries = {workspace.file_to_target[f].binary_id for f in remaining if f in workspace.file_to_target}
+    if missing_live := sorted(required_binaries - live_binaries):
+        return listed, f"Targets absent from live nextest listing: {missing_live}"
+    if missing_planned := sorted(live_binaries - planned_binaries):
+        return listed, f"Shard plan is stale: missing listed binaries {missing_planned}"
+    return listed, None
 
 
 def _load_or_build_shard_plan(
@@ -587,25 +595,34 @@ def _load_or_build_shard_plan(
     filter_full: bool,
     costs: dict[str, float],
     env: dict[str, str],
-) -> tuple[ShardPlan | None, Path, Path | None, BatchExecution | None]:
+) -> tuple[ShardPlan | None, Path, Path | None, set[str], list[str], BatchExecution | None]:
     if request.shard_plan is not None:
         plan_path = request.shard_plan.resolve()
         plan = ShardPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
-        listed_target_dir, err = _validate_saved_shard_plan(
+        listed, err = _validate_saved_shard_plan(
             plan, request, workspace, tested_sha, remaining,
             compile_full=compile_full, filter_full=filter_full, env=env,
         )
-        if err is not None:
+        if err is not None or listed is None:
             return (
                 None,
                 plan_path.parent,
-                listed_target_dir,
+                listed.target_directory if listed is not None else None,
+                set(),
+                [],
                 BatchExecution(
                     shard=request.shard_index or 1, affected=not compile_full, exit_code=1,
                     duration_ms=0.0, executed_files=None, error=err, failed_files=None,
                 ),
             )
-        return plan, plan_path.parent, listed_target_dir, None
+        live_binaries = set(listed.binaries)
+        positively_listed = _positively_listed_files(remaining, live_binaries, workspace)
+        live_case_files = {
+            workspace.binary_to_file[case.binary_id]
+            for case in listed.cases
+            if case.binary_id in workspace.binary_to_file
+        }
+        return plan, plan_path.parent, listed.target_directory, live_binaries, sorted(positively_listed - live_case_files), None
 
     listed, list_rc, list_err = _list_remaining_for_sharding(
         request, workspace, remaining, compile_full=compile_full, filter_full=filter_full, env=env
@@ -615,6 +632,8 @@ def _load_or_build_shard_plan(
             None,
             request.output_directory,
             None,
+            set(),
+            [],
             BatchExecution(
                 shard=request.shard_index or 1, affected=not compile_full, exit_code=list_rc,
                 duration_ms=0.0, executed_files=None, error=list_err, failed_files=None,
@@ -625,6 +644,8 @@ def _load_or_build_shard_plan(
             None,
             request.output_directory,
             listed.target_directory,
+            set(),
+            [],
             BatchExecution(
                 shard=request.shard_index or 1, affected=not compile_full, exit_code=1,
                 duration_ms=0.0, executed_files=None,
@@ -638,6 +659,7 @@ def _load_or_build_shard_plan(
         for case in listed.cases
         if case.binary_id in workspace.binary_to_file
     }
+    empty_targets = sorted(positively_listed - listed_case_files)
     specs = plan_nextest_shards(
         listed.cases, workspace.binary_to_file, request.shards, costs,
         output_dir=request.output_directory, inherits=request.profile, repo=workspace.workspace_root_path,
@@ -651,10 +673,10 @@ def _load_or_build_shard_plan(
         archive_mode=bool(request.archive_file),
         total_shards=len(specs),
         listed_binaries=sorted(listed_binaries),
-        empty_targets=sorted(positively_listed - listed_case_files),
+        empty_targets=empty_targets,
         shards=specs,
     )
-    return plan, request.output_directory, listed.target_directory, None
+    return plan, request.output_directory, listed.target_directory, listed_binaries, empty_targets, None
 
 
 def _execute_sharded_remaining(
@@ -668,8 +690,8 @@ def _execute_sharded_remaining(
     costs: dict[str, float],
     env: dict[str, str],
 ) -> tuple[list[BatchExecution], dict[str, float]]:
-    """Execute pre-planned or dynamically balanced shards with positive listing & case verification."""
-    plan, config_base, listed_target_dir, err_batch = _load_or_build_shard_plan(
+    """Execute pre-planned or dynamically balanced shards with positive live listing & case verification."""
+    plan, config_base, listed_target_dir, listed_binaries, empty_targets, err_batch = _load_or_build_shard_plan(
         request, workspace, remaining, tested_sha=tested_sha,
         compile_full=compile_full, filter_full=filter_full, costs=costs, env=env,
     )
@@ -677,13 +699,12 @@ def _execute_sharded_remaining(
         assert err_batch is not None
         return [err_batch], {}
 
-    listed_binaries = set(plan.listed_binaries)
     unlisted_remaining = sorted(set(remaining) - _positively_listed_files(remaining, listed_binaries, workspace))
     selected_specs = [s for s in plan.shards if request.shard_index is None or s.shard_index == request.shard_index]
     executions: list[BatchExecution] = []
     observed_durations: dict[str, float] = {}
     for spec in selected_specs:
-        extra_empty = list(plan.empty_targets) if spec.shard_index == 1 else []
+        extra_empty = list(empty_targets) if spec.shard_index == 1 else []
         shard_targets = sorted(set(spec.target_files) | set(extra_empty))
         if spec.case_count == 0:
             executions.append(

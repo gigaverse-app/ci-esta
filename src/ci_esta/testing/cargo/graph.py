@@ -44,11 +44,12 @@ _PACKAGE_GRAPH_SOURCE = "Cargo package dependency graph and shared dependency de
 
 _RUST_STRING_LIT = r'(?:r(#*)"([^"]*)"\1|"((?:[^"\\]|\\.)*)")'
 _RUST_PATH_ATTR = re.compile(rf"#\[[^\]]*\bpath\s*=\s*{_RUST_STRING_LIT}[^\]]*\]")
-_RUST_INCLUDE_HEAD = re.compile(r'(?<![\w"\'\\])include(?:_str|_bytes)?!\s*\(')
+_RUST_INCLUDE_HEAD = re.compile(r'(?<![\w"\'\\])include(?:_str|_bytes)?!\s*([(\[{])')
 _RUST_SINGLE_LITERAL = re.compile(rf"^\s*{_RUST_STRING_LIT}\s*,?\s*$")
 _RUST_MANIFEST_CONCAT = re.compile(
-    rf'^\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*{_RUST_STRING_LIT}\s*,?\s*\)\s*,?\s*$'
+    rf'^\s*concat!\s*[(\[{{]\s*env!\s*[(\[{{]\s*"CARGO_MANIFEST_DIR"\s*[)\]}}]\s*,\s*{_RUST_STRING_LIT}\s*,?\s*[)\]}}]\s*,?\s*$'
 )
+_DELIM_CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
 class GraphGenerator(BaseModel):
@@ -137,30 +138,61 @@ def _owner_package(path: str, roots_longest_first: list[tuple[str, str]]) -> str
     return None
 
 
-def _strip_rust_comments(source: str) -> str:
-    """Strip `//` and `/* ... */` comments outside string literals to avoid doc-comment false positives."""
+def _skip_rust_literal(text: str, i: int) -> tuple[int, bool]:
+    """Advance past a Rust raw string, normal string, or char literal at `i`. Returns `(next_i, ok)`."""
+    n = len(text)
+    # Raw string: `r"..."`, `r#"..."#`, `br"..."`, `cr"..."`
+    if text[i] == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_") or text[i - 1] in "bc"):
+        j = i + 1
+        while j < n and text[j] == "#":
+            j += 1
+        if j < n and text[j] == '"':
+            hashes = j - (i + 1)
+            end_marker = '"' + "#" * hashes
+            found = text.find(end_marker, j + 1)
+            return (found + len(end_marker), True) if found != -1 else (n, False)
+    if text[i] == '"':
+        j = i + 1
+        while j < n:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1, True
+            j += 1
+        return n, False
+    if text[i] == "'":
+        # Escaped char literal `'\''`, `'\\'`, `'\x22'`, `'\u{...}'`
+        if i + 1 < n and text[i + 1] == "\\":
+            j = i + 2
+            if j < n:
+                j += 1
+            while j < n and text[j] != "'" and text[j] != "\n":
+                j += 1
+            return (j + 1, True) if j < n and text[j] == "'" else (i + 1, True)
+        # Single-char literal like `'"'`, `'a'`, `'/'` (distinct from lifetime `'a`)
+        if i + 2 < n and text[i + 1] not in ("'", "\n") and text[i + 2] == "'":
+            return i + 3, True
+    return i, True
+
+
+def _strip_rust_comments(source: str) -> tuple[str, bool]:
+    """Strip `//` and `/* ... */` comments outside Rust strings, raw strings, and char literals."""
     out: list[str] = []
     i, n = 0, len(source)
     while i < n:
-        ch = source[i]
-        if ch == '"':
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = source[i]
-                out.append(c)
-                if c == "\\" and i + 1 < n:
-                    out.append(source[i + 1])
-                    i += 2
-                    continue
-                i += 1
-                if c == '"':
-                    break
-        elif ch == "/" and i + 1 < n and source[i + 1] == "/":
+        nxt, ok = _skip_rust_literal(source, i)
+        if not ok:
+            return "".join(out), False
+        if nxt > i:
+            out.append(source[i:nxt])
+            i = nxt
+            continue
+        if source[i : i + 2] == "//":
             i += 2
             while i < n and source[i] != "\n":
                 i += 1
-        elif ch == "/" and i + 1 < n and source[i + 1] == "*":
+        elif source[i : i + 2] == "/*":
             depth, i = 1, i + 2
             while i < n and depth > 0:
                 if source[i : i + 2] == "/*":
@@ -171,30 +203,28 @@ def _strip_rust_comments(source: str) -> str:
                     i += 2
                 else:
                     i += 1
+            if depth > 0:
+                return "".join(out), False
         else:
-            out.append(ch)
+            out.append(source[i])
             i += 1
-    return "".join(out)
+    return "".join(out), True
 
 
-def _balanced_paren_arg(text: str, open_end: int) -> str | None:
+def _balanced_delim_arg(text: str, open_end: int, opener: str) -> str | None:
+    closer = _DELIM_CLOSE[opener]
     depth, i, n = 1, open_end, len(text)
     while i < n and depth > 0:
-        ch = text[i]
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == '"':
-                    i += 1
-                    break
-                i += 1
+        nxt, ok = _skip_rust_literal(text, i)
+        if not ok:
+            return None
+        if nxt > i:
+            i = nxt
             continue
-        if ch == "(":
+        ch = text[i]
+        if ch == opener:
             depth += 1
-        elif ch == ")":
+        elif ch == closer:
             depth -= 1
             if depth == 0:
                 return text[open_end:i]
@@ -220,14 +250,14 @@ def _scan_rust_compile_includes(
     """Scan a Rust source file for literal `include*!` and `#[path = "..."]` compile-time inputs."""
     file_path = repo / rs_file
     if not file_path.is_file():
-        return set(), False
+        return set(), True
     try:
-        cleaned = _strip_rust_comments(file_path.read_text(encoding="utf-8", errors="replace"))
+        cleaned, ok = _strip_rust_comments(file_path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
-        return set(), False
+        return set(), True
 
     resolved: set[str] = set()
-    unresolved = False
+    unresolved = not ok
     base_dir = posixpath.dirname(rs_file) or "."
 
     for match in _RUST_PATH_ATTR.finditer(cleaned):
@@ -241,8 +271,9 @@ def _scan_rust_compile_includes(
             unresolved = True
 
     for match in _RUST_INCLUDE_HEAD.finditer(cleaned):
-        arg = _balanced_paren_arg(cleaned, match.end())
+        arg = _balanced_delim_arg(cleaned, match.end(), match.group(1))
         if arg is None:
+            unresolved = True
             continue
         if '"OUT_DIR"' in arg:
             continue
@@ -266,12 +297,13 @@ def _scan_rust_compile_includes(
 def _collect_cross_package_includes(
     workspace: CargoWorkspace,
     files: set[str],
-    owner_nodes: Mapping[str, tuple[set[str], str]],
+    owner_nodes: Mapping[str, tuple[set[str], str, str]],
+    roots_longest_first: list[tuple[str, str]],
 ) -> tuple[dict[str, set[str]], list[UnresolvedDependency]]:
-    """Follow literal `include*!` and `#[path]` edges transitively across packages."""
+    """Follow literal `include*!` and `#[path]` edges transitively, including cross-package submodules."""
     extra_edges: dict[str, set[str]] = {}
     unresolved: list[UnresolvedDependency] = []
-    for owner_node, (seed_files, pkg_root) in owner_nodes.items():
+    for owner_node, (seed_files, pkg_root, owner_pkg) in owner_nodes.items():
         seen_rs: set[str] = set()
         queue = sorted(path for path in seed_files if path.endswith(".rs"))
         while queue:
@@ -281,9 +313,24 @@ def _collect_cross_package_includes(
             seen_rs.add(rs_file)
             found, has_unresolved = _scan_rust_compile_includes(workspace.repo, rs_file, pkg_root, files)
             if found:
-                extra_edges.setdefault(owner_node, set()).update(found)
+                bucket = extra_edges.setdefault(owner_node, set())
+                bucket.update(found)
                 for nxt in found:
-                    if nxt.endswith(".rs") and nxt not in seen_rs:
+                    if not nxt.endswith(".rs"):
+                        continue
+                    nxt_owner = _owner_package(nxt, roots_longest_first)
+                    # A `#[path]` or `include!` crossing into another package or shared dir may
+                    # load nested `mod child;` files relative to `nxt`'s directory.
+                    if nxt_owner != owner_pkg:
+                        if nxt_owner is not None:
+                            bucket.add(f"package:{nxt_owner}")
+                        nxt_dir = posixpath.dirname(nxt)
+                        sibling_rs = {p for p in _files_under_dir(nxt_dir, files) if p.endswith(".rs")}
+                        bucket.update(sibling_rs)
+                        for sib in sibling_rs:
+                            if sib not in seen_rs:
+                                queue.append(sib)
+                    if nxt not in seen_rs:
                         queue.append(nxt)
             if has_unresolved:
                 unresolved.append(
@@ -323,14 +370,14 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         if owner is not None:
             pkg_files[owner].add(path)
 
-    owner_nodes: dict[str, tuple[set[str], str]] = {
-        f"package:{name}": (pkg_files[name], pkg.package_root)
+    owner_nodes: dict[str, tuple[set[str], str, str]] = {
+        f"package:{name}": (pkg_files[name], pkg.package_root, name)
         for name, pkg in sorted(workspace.packages.items())
     }
     for target in workspace.targets:
         if target.file in standalone_roots:
-            owner_nodes[target.file] = ({target.file}, workspace.packages[target.package].package_root)
-    include_edges, unresolved = _collect_cross_package_includes(workspace, files, owner_nodes)
+            owner_nodes[target.file] = ({target.file}, workspace.packages[target.package].package_root, target.package)
+    include_edges, unresolved = _collect_cross_package_includes(workspace, files, owner_nodes, roots_longest_first)
 
     edges: dict[str, list[str]] = {}
     for name, pkg in sorted(workspace.packages.items()):

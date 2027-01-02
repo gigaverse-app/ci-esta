@@ -48,7 +48,20 @@ FIXTURE_PATH = Path(__file__).parent / "fixtures" / "cargo_selective_graph_v1.js
 HAS_CARGO_NEXTEST = shutil.which("cargo") is not None and (
     subprocess.run(["cargo", "nextest", "--version"], capture_output=True).returncode == 0
 )
-requires_cargo_nextest = pytest.mark.skipif(not HAS_CARGO_NEXTEST, reason="cargo and cargo-nextest are required")
+_REQUIRE_NEXTEST_IN_CI = os.environ.get("CI_REQUIRE_CARGO_NEXTEST") == "1"
+
+
+def requires_cargo_nextest(fn):
+    """Skip locally when cargo-nextest is absent, but fail in CI jobs that must install it."""
+    if HAS_CARGO_NEXTEST:
+        return fn
+    if _REQUIRE_NEXTEST_IN_CI:
+        def _fail(*_args, **_kwargs):
+            pytest.fail("cargo and cargo-nextest are required when CI_REQUIRE_CARGO_NEXTEST=1")
+
+        _fail.__name__ = fn.__name__
+        return _fail
+    return pytest.mark.skip(reason="cargo and cargo-nextest are required")(fn)
 
 
 def _init_rust_workspace(tmp_path: Path) -> tuple[Path, str]:
