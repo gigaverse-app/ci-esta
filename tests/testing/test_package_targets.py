@@ -653,3 +653,155 @@ def test_python_script_docstring_does_not_classify_as_package_build(tmp_path):
     write(tmp_path, "docs/guide.md", "# Changed\n")
     result = plan_work(tmp_path, _single_lane_config(tmp_path, inputs=["Cargo.toml"]), base, commit(tmp_path), rules=[])
     assert result.lanes == {"package": False}, result.lane_reasons
+
+
+@npm
+@pytest.mark.parametrize(
+    "steps",
+    [
+        "      - run: cd dist && npm publish",
+        "      - working-directory: dist\n        run: npm publish",
+        (
+            "      - uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          repository: other/tool\n"
+            "          path: tool\n"
+            "      - working-directory: tool\n"
+            "        run: npm pack"
+        ),
+        (
+            "      - uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          repository: ${{ matrix.repo }}\n"
+            "          path: tool\n"
+            "      - working-directory: tool\n"
+            "        run: npm pack"
+        ),
+        '      - run: cd "$GITHUB_WORKSPACE/app" && npm pack',
+        '      - run: for d in app/*; do (cd "$d" && npm publish); done',
+        "      - run: node scripts/pub.mjs",
+    ],
+)
+def test_untracked_foreign_or_dynamic_node_dirs_do_not_false_fallback(tmp_path, steps):
+    """Untracked, foreign, dynamic-`cd`, and JS `cwd` Node pack jobs skip unrelated docs edits (CA Round 3 #1)."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+    write(
+        tmp_path,
+        "scripts/pub.mjs",
+        "import { execSync } from 'node:child_process';\nexecSync('npm publish', { cwd: 'app' });\n",
+    )
+    _write_node_project(tmp_path, "app")
+    write(tmp_path, "docs/guide.md", "# Guide\n")
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["Cargo.toml"])
+    write(tmp_path, "docs/guide.md", "# Updated\n")
+    result = plan_work(tmp_path, config, base, commit(tmp_path), rules=[])
+    assert result.lanes == {"package": False}, result.lane_reasons
+
+
+@uv
+@npm
+def test_self_checkout_fallback_expr_and_local_action_propagate_python_build(tmp_path):
+    """Self-checkout `head.repo.full_name || github.repository` and `./source/actions/w` keep wheel coverage."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _write_python_project(tmp_path)
+    _write_node_project(tmp_path)
+    write(tmp_path, "scripts/b.sh", "#!/usr/bin/env bash\nuv build\n")
+    write(
+        tmp_path,
+        "actions/w/action.yml",
+        "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: uv build\n",
+    )
+    # 1. `repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}` + script.
+    steps = (
+        "      - uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}\n"
+        "          path: source\n"
+        "      - working-directory: source\n"
+        "        run: npm pack && bash scripts/b.sh"
+    )
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["Cargo.toml"])
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 2\n")
+    assert plan_work(tmp_path, config, base, commit(tmp_path), rules=[]).lanes == {"package": True}
+
+    # 2. Self-checkout `path: source` + `uses: ./source/actions/w` running `uv build`.
+    steps = (
+        "      - uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          path: source\n"
+        "      - working-directory: source\n"
+        "        run: npm pack\n"
+        "      - uses: ./source/actions/w"
+    )
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+    base = commit(tmp_path)
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 3\n")
+    assert plan_work(tmp_path, config, base, commit(tmp_path), rules=[]).lanes == {"package": True}
+
+
+@uv
+@npm
+def test_named_npm_scripts_and_lifecycle_script_files_select_package_lane(tmp_path):
+    """Named scripts (`prepack: npm run wheel`) and lifecycle-invoked scripts stay covered (CA #2, GV #1)."""
+    repository(tmp_path, build="npm pack")
+    _write_python_project(tmp_path)
+    write(tmp_path, "lib/index.js", "module.exports = 1;\n")
+    write(tmp_path, "scripts/pack.sh", "#!/usr/bin/env bash\necho pack\n")
+    write(
+        tmp_path,
+        "package.json",
+        '{"name": "pkg", "version": "1.0.0", "files": ["lib"], '
+        '"scripts": {"prepack": "npm run wheel && bash scripts/pack.sh", '
+        '"wheel": "uv build --wheel && cp dist/*.whl lib/", '
+        '"cycle-a": "npm run cycle-b", "cycle-b": "npm run cycle-a"}}\n',
+    )
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["Cargo.toml"])
+
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 2\n")
+    py_head = commit(tmp_path)
+    assert plan_work(tmp_path, config, base, py_head, rules=[]).lanes == {"package": True}
+
+    write(tmp_path, "scripts/pack.sh", "#!/usr/bin/env bash\necho changed\n")
+    assert plan_work(tmp_path, config, py_head, commit(tmp_path), rules=[]).lanes == {"package": True}
+
+
+@uv
+@npm
+def test_multiple_and_missing_positional_npm_pack_targets(tmp_path):
+    """`npm pack ./public .`, `npm pack ./public ./app`, and `npm pack ./absent` handle every target (GV Round 3 #2)."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _write_python_project(tmp_path)
+    _write_node_project(tmp_path, "public")
+    _write_node_project(tmp_path, "app", private=True)
+    write(tmp_path, "lib/index.js", "module.exports = 1;\n")
+    write(
+        tmp_path,
+        "package.json",
+        '{"name": "root", "version": "1.0.0", "files": ["lib"], "scripts": {"prepack": "uv build --wheel"}}\n',
+    )
+    write(tmp_path, "docs/guide.md", "# Guide\n")
+    # 1. `npm pack ./public .` keeps root's `prepack` wheel coverage.
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("{build}", "npm pack ./public ."))
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["Cargo.toml"])
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 2\n")
+    assert plan_work(tmp_path, config, base, commit(tmp_path), rules=[]).lanes == {"package": True}
+
+    # 2. `npm pack ./public ./app` covers private `app` alongside public `public`.
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("{build}", "npm pack ./public ./app"))
+    base = commit(tmp_path)
+    write(tmp_path, "app/lib/index.js", "module.exports = 2;\n")
+    assert plan_work(tmp_path, config, base, commit(tmp_path), rules=[]).lanes == {"package": True}
+
+    # 3. `npm pack ./absent` falls back instead of silently using the root manifest.
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("{build}", "npm pack ./absent"))
+    base = commit(tmp_path)
+    write(tmp_path, "docs/guide.md", "# Changed\n")
+    result = plan_work(tmp_path, config, base, commit(tmp_path), rules=[])
+    assert result.lanes == {"package": True}, result.lane_reasons
+    assert "absent/package.json: package.json not found" in result.lane_reasons["package"][0]
