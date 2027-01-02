@@ -24,20 +24,34 @@ class WorkPlan(LanePlan):
 
 def _members(workspace: CargoWorkspace, lane: Lane) -> set[str]:
     """Full MSRV runs must stay within the supported portion of the workspace."""
-    return {
+    roots = {
         name
         for name in workspace.workspace_members
         if any(within(workspace.packages[name].package_root, root) for root in lane.roots)
     }
+    return roots | {t.package for t in workspace.targets if any(within(t.file, root) for root in lane.roots)}
 
 
-def _arguments(workspace: CargoWorkspace, members: set[str], affected: set[str] | None) -> str:
+def _compile_lane(workspace: CargoWorkspace, lane: Lane, members: set[str]) -> Lane:
+    # A member can place targets outside its directory. Do not expand to their parent directories.
+    outside = {
+        t.file
+        for t in workspace.targets
+        if t.package in members and not any(within(t.file, root) for root in lane.roots)
+    }
+    return lane.model_copy(update={"roots": [*lane.roots, *sorted(outside)]})
+
+
+def _arguments(workspace: CargoWorkspace, lane: str, packages: set[str]) -> str:
     # Only workspace members can be selected with -p. Excluded path crates are closure nodes.
-    packages = affected if affected and affected <= members else members
-    if not packages or packages == set(workspace.workspace_members):
+    if not packages:
+        print(f"::notice::Cargo lane {lane!r} covers no workspace members. Using --workspace.", file=sys.stderr)
+        return "--workspace"
+    if packages == set(workspace.workspace_members):
         return "--workspace"
     # The workflow expands this output unquoted. Never emit an unvalidated manifest name.
     if any(not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in packages):
+        print(f"::notice::Cargo lane {lane!r} has an unsafe package name. Using --workspace.", file=sys.stderr)
         return "--workspace"
     return " ".join(f"-p {name}" for name in sorted(packages))
 
@@ -60,6 +74,7 @@ def plan_cargo_checks(
     if not lanes:
         return result
     coverage = {name: _members(workspace, lane) for name, lane in lanes.items()}
+    views = {name: _compile_lane(workspace, lane, coverage[name]) for name, lane in lanes.items()}
     uncovered = set(workspace.workspace_members).difference(*coverage.values())
     if uncovered:
         print(f"::notice::No cargo-check lane covers {', '.join(sorted(uncovered))}", file=sys.stderr)
@@ -70,14 +85,15 @@ def plan_cargo_checks(
     reasons = native_lane_reasons(
         runner,
         workspace.repo,
-        lanes,
+        views,
         set(plan.changed),
         [*(environment or ()), *environment_patterns(CHECK_ENVIRONMENT)],
         admitted=admitted,
         downstream_workflows=downstream_workflows,
         selected_files=selected,
     )
-    for name, lane in lanes.items():
+    for name, lane in views.items():
+        members = coverage[name]
         affected = None
         if name not in admitted:
             evidence = reasons.get(name)
@@ -91,7 +107,7 @@ def plan_cargo_checks(
                 affected = {
                     target.package
                     for target in workspace.targets
-                    if target.file in selected and lane.contains_test(target.file)
+                    if target.package in members and target.file in selected and lane.contains_test(target.file)
                 }
-        result.cargo_packages[name] = _arguments(workspace, coverage[name], affected)
+        result.cargo_packages[name] = _arguments(workspace, name, affected or members)
     return result

@@ -290,6 +290,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # Only module-graph controls opt in. Keep the package fallback on the ordinary PATH.
+      - name: Fetch the real Cargo module graph tool for regression tests
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --retry 3 -fsSL -o cargo-selective.tar.gz \
+            https://github.com/aviadr1/cargo-selective/releases/download/v0.1.0/cargo-selective-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+          echo 'eefdef929125012b4691a02b83156a65a7029ec39e5a32b5319bfab380c049fd  cargo-selective.tar.gz' | sha256sum -c -
+          tar -xzf cargo-selective.tar.gz cargo-selective-0.1.0/cargo-selective
+          echo "CI_CARGO_SELECTIVE=$RUNNER_TEMP/cargo-selective-0.1.0/cargo-selective" >> "$GITHUB_ENV"
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
           CI_PLANNER_RESULT: ${{ needs.plan.result }}

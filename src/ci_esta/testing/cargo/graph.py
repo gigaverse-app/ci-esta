@@ -53,7 +53,7 @@ _DELIM_CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
 CargoUnits = Literal["tests", "all"]
-CHECK_ENVIRONMENT = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml")
+CHECK_ENVIRONMENT = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml")
 
 
 def _environment(units: CargoUnits) -> tuple[str, ...]:
@@ -554,6 +554,14 @@ def reachable_nodes(seeds: Iterable[str], adj: Mapping[str, set[str]]) -> set[st
     return seen
 
 
+def _compile_packages(workspace: CargoWorkspace) -> set[str]:
+    """Package nodes whose code can execute during compilation."""
+    packages = workspace.packages.values()
+    return {f"package:{dep}" for pkg in packages for dep in pkg.build_deps} | {
+        f"package:{pkg.name}" for pkg in packages if pkg.proc_macro
+    }
+
+
 def _compile_graph(
     graph: CargoGraph, workspace: CargoWorkspace, adj: Mapping[str, set[str]]
 ) -> CargoGraph:
@@ -562,8 +570,7 @@ def _compile_graph(
     if not any(item.kind in runtime for item in graph.unresolved):
         return graph
     seeds = {pkg.build_script for pkg in workspace.packages.values() if pkg.build_script}
-    seeds.update(f"package:{dep}" for pkg in workspace.packages.values() for dep in pkg.build_deps)
-    seeds.update(f"package:{pkg.name}" for pkg in workspace.packages.values() if pkg.proc_macro)
+    seeds.update(_compile_packages(workspace))
     seeds.update(t.file for t in workspace.targets if t.kind == "proc-macro")
     compile_time = reachable_nodes(seeds, adj)
     unresolved = [item for item in graph.unresolved if item.kind not in runtime or item.file in compile_time]
@@ -588,7 +595,8 @@ def resolve_cargo_readers(
             cargo_graph = filtered
             adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
         if cargo_graph.precision == "package":
-            # Without module analysis we have no proof of a build script's input boundaries.
+            # A declaration on build.rs cannot bound reads inside its dependencies or macros.
+            undeclared_any.update(_compile_packages(workspace))
             undeclared_any.update(
                 pkg.build_script for pkg in workspace.packages.values()
                 if pkg.build_script and pkg.build_script not in declarations
@@ -614,7 +622,14 @@ def target_seeds(
 def _attribute_unmodeled_rust(
     workspace: CargoWorkspace, files: set[str], seeds: dict[str, set[str]], adj: dict[str, set[str]]
 ) -> None:
-    # A second foo/mod.rs beside foo.rs breaks mod resolution even with no edge to the new file.
+    # Either path can break resolution of the other (E0761). Follow actual consumers
+    # across #[path] and package edges before falling back to directory ownership.
+    for path in files:
+        if path.endswith("/mod.rs"):
+            twin = path.removesuffix("/mod.rs") + ".rs"
+            if twin in files:
+                adj.setdefault(twin, set()).add(path)
+                adj.setdefault(path, set()).add(twin)
     modeled = reachable_nodes((node for inputs in seeds.values() for node in inputs), adj)
     roots = _package_roots(workspace)
     extra: dict[str, set[str]] = {}
@@ -655,6 +670,12 @@ def close_cargo_graph(
         inputs[test] = {file_of(node) for node in seen if not node.startswith("package:")}
 
     if reached_undeclared:
+        packages = sorted(node.removeprefix("package:") for node in reached_undeclared if node.startswith("package:"))
+        if packages:
+            raise ValueError(
+                f"Package precision cannot determine compile-time reads in {', '.join(packages)}. "
+                "Install cargo-selective for module analysis."
+            )
         audit = "ci-esta cargo-declarations" + (" --units all" if units == "all" else "")
         raise ValueError(
             f"Undeclared non-import dependencies in {', '.join(sorted(reached_undeclared))}; "

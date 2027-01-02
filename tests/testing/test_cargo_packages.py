@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -198,8 +199,8 @@ def test_non_unit_admission_and_msrv_scope(tmp_path: Path, capsys):
 
 def test_environment_deletion_and_setup_require_full(tmp_path: Path):
     repo, _ = _init_rust_workspace(tmp_path)
-    configs = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml")
-    for name in configs:
+    configs = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml")
+    for name in (*configs, "deny.toml"):
         write(repo, f"crates/app/{name}")
     commit(repo)
     ws = load_workspace(repo)
@@ -213,6 +214,7 @@ def test_environment_deletion_and_setup_require_full(tmp_path: Path):
         assert not closed.can_ignore(path, files)
         assert _plan(ws, graph, path, APP).cargo_packages == {"check": "--workspace"}
     _check(repo, "--workspace")
+    assert not _plan(ws, graph, "crates/app/deny.toml").cargo_packages
     graph.global_inputs.append("README.md")
     for path in ("Cargo.toml", "Cargo.lock", ".cargo/config", "rust-toolchain", "deleted.rs", "README.md"):
         assert _plan(ws, graph, path, APP).cargo_packages == {"check": "--workspace"}
@@ -292,7 +294,7 @@ pub fn validate() {
     assert _plan(ws, _graph(ws, module=False), CLI).cargo_packages == {"check": "--workspace"}
 
 
-def test_unsafe_name_and_whole_workspace_selection_never_emit_package_flags(tmp_path: Path):
+def test_unsafe_name_and_whole_workspace_selection_never_emit_package_flags(tmp_path: Path, capsys):
     repo, _ = _init_rust_workspace(tmp_path)
     write(repo, "crates/app/Cargo.toml", '[package]\nname="café"\nversion="0.1.0"\n')
     write(repo, APP, "pub fn updated() {}\n")
@@ -300,6 +302,11 @@ def test_unsafe_name_and_whole_workspace_selection_never_emit_package_flags(tmp_
     ws = load_workspace(repo)
     graph = _graph(ws)
     assert _plan(ws, graph, APP).cargo_packages == {"check": "--workspace"}
+    assert "unsafe package name" in capsys.readouterr().err
+    initial = LanePlan(lanes={"msrv": True}, reason="explicit full-suite checkpoint")
+    result = plan_cargo_checks(initial, {"msrv": Lane(roots=["missing"])}, ws, graph)
+    assert result.cargo_packages == {"msrv": "--workspace"}
+    assert "covers no workspace members" in capsys.readouterr().err
     assert _plan(ws, graph, APP, DEV, CLI).cargo_packages == {"check": "--workspace"}
     _check(repo, "--workspace")
 
@@ -308,3 +315,108 @@ def test_compile_lanes_cannot_reuse_closed_input_receipts():
     config = {"lanes": {"check": {"runners": ["cargo-check"], "roots": ["."], "inputs": ["justfile"]}}}
     parsed = load_per_lane_inputs().parse_lanes_config(json.dumps(config))
     assert parsed.lanes["check"].unsupported_reason
+
+
+def _real_module_graph(ws: CargoWorkspace) -> CargoGraph:
+    binary = os.environ.get("CI_CARGO_SELECTIVE") or shutil.which("cargo-selective")
+    if not binary:
+        pytest.skip("requires cargo-selective")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=ws.repo, check=True)
+    graph, _ = load_graph(
+        ws.repo, ws, set(tracked_files(ws.repo)), selector="module", cargo_selective=binary, units="all"
+    )
+    assert graph.precision == "module"
+    return graph
+
+
+@pytest.mark.parametrize("module", [False, True])
+def test_lane_covering_src_checks_root_package(tmp_path: Path, module: bool):
+    repo, _ = _init_rust_workspace(tmp_path)
+    with (repo / "Cargo.toml").open("a") as manifest:
+        manifest.write('[package]\nname = "rootpkg"\nversion = "0.1.0"\n')
+    write(repo, "src/lib.rs", 'compile_error!("root package broke");\n')
+    commit(repo)
+    ws = load_workspace(repo)
+    graph = _real_module_graph(ws) if module else _graph(ws, module=False)
+    lanes = {"check": Lane(roots=["src", "crates"])}
+    result = _plan(ws, graph, "src/lib.rs", lanes=lanes)
+    assert result.cargo_packages == {"check": "-p rootpkg"}
+    _check(repo, result.cargo_packages["check"], error="root package broke")
+    assert _plan(ws, graph, "Cargo.toml", lanes=lanes).cargo_packages == {"check": "--workspace"}
+
+
+def test_member_example_outside_roots_is_checked_without_widening_msrv(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    example = "examples/demo.rs"
+    for member in ("app", "cli-notests"):
+        with (repo / f"crates/{member}/Cargo.toml").open("a") as manifest:
+            manifest.write(f'[[example]]\nname="demo"\npath="../../{example}"\ntest=false\n')
+    write(repo, example, 'compile_error!("example broke"); fn main() {}\n')
+    commit(repo)
+    ws = load_workspace(repo)
+    lanes = {"check": Lane(roots=["crates"]), "msrv": Lane(roots=["crates/app"])}
+    result = _plan(ws, _real_module_graph(ws), example, lanes=lanes)
+    assert result.cargo_packages == {"check": "-p app-crate -p cli-notests", "msrv": "-p app-crate"}
+    _check(repo, result.cargo_packages["msrv"], error="example broke")
+
+
+@pytest.mark.parametrize("folder", ["shared", "crates/cli-notests/extra", "crates/core/src"])
+def test_module_twins_reach_the_compiler_across_package_boundaries(tmp_path: Path, folder: str):
+    repo, _ = _init_rust_workspace(tmp_path)
+    if folder == "crates/core/src":
+        write(repo, CORE, "mod bar;\n" + (repo / CORE).read_text())
+        lane = Lane(roots=["crates/app"])
+    else:
+        write(repo, APP, f'#[path = "../../../{folder}/entry.rs"] mod shared;\n')
+        write(repo, f"{folder}/entry.rs", "mod bar;\n")
+        lane = Lane(roots=["."])
+    write(repo, f"{folder}/bar.rs")
+    commit(repo)
+    _check(repo, "--workspace")
+    conflict = f"{folder}/bar/mod.rs"
+    write(repo, conflict)
+    commit(repo)
+    ws = load_workspace(repo)
+    result = _plan(ws, _real_module_graph(ws), conflict, lanes={"check": lane})
+    assert result.cargo_packages == {"check": "-p app-crate"}, result.lane_reasons
+    _check(repo, result.cargo_packages["check"], "--target-dir", "target/fresh", error="E0761")
+
+
+@pytest.mark.parametrize("proc_macro", [True, False], ids=["proc-macro", "build-dependency"])
+def test_package_precision_cannot_bound_compile_time_readers(tmp_path: Path, proc_macro: bool):
+    repo, _ = _init_rust_workspace(tmp_path)
+    manifest = '[package]\nname="reader"\nversion="0.1.0"\nedition="2021"\n'
+    source = """
+fn validate() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli-notests/gen.txt");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "valid", "compile-time read failed");
+}
+"""
+    if proc_macro:
+        manifest += "[lib]\nproc-macro=true\n"
+        source += """
+#[proc_macro]
+pub fn check(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    validate();
+    proc_macro::TokenStream::new()
+}
+"""
+        write(repo, APP, "reader::check!();\n")
+    else:
+        source += "pub fn check() { validate(); }\n"
+        write(repo, BUILD, "fn main() { reader::check(); }\n")
+        write(repo, f"{BUILD}.gv-dependency.yaml", "dependencies:\n  - inputs: []\n    reason: Delegates to reader\n")
+    write(repo, "crates/reader/Cargo.toml", manifest)
+    write(repo, "crates/reader/src/lib.rs", source)
+    with (repo / "crates/app/Cargo.toml").open("a") as app:
+        if not proc_macro:
+            app.write("[build-dependencies]\n")
+        app.write('reader = { path = "../reader" }\n')
+    changed = "crates/cli-notests/gen.txt"
+    write(repo, changed, "broken")
+    commit(repo)
+    ws = load_workspace(repo)
+    result = _plan(ws, _graph(ws, module=False), changed)
+    assert result.cargo_packages == {"check": "--workspace"}
+    _check(repo, "-p cli-notests")
+    _check(repo, result.cargo_packages["check"], error="compile-time read failed")
