@@ -12,6 +12,7 @@ permissions:
 jobs:
   validate-tag:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: Require a version-matching tag and consistent metadata
@@ -33,6 +34,7 @@ jobs:
   publish:
     needs: checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/ci-esta/
@@ -49,6 +51,7 @@ jobs:
   action-version:
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:

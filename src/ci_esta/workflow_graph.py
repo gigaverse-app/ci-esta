@@ -65,6 +65,8 @@ INPUT_EXPRESSION = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 COMMAND_INPUT = re.compile(r"(?:^|-)(?:command|run|script)s?$")
 #: Actions that run the repository's Bun tests from an inventory they discover.
 BUN_TEST_ACTIONS = re.compile(r"/actions/run-bun-tests@")
+#: Actions that run the repository's Cargo tests from workspace metadata.
+CARGO_TEST_ACTIONS = re.compile(r"/actions/run-cargo-tests@")
 class PackageKind(StrEnum):
     """Package ecosystems whose build inputs CI-esta resolves."""
 
@@ -149,10 +151,28 @@ def _is_shell_script(path: str, text: str) -> bool:
     return any(shell in first for shell in ("sh", "bash", "zsh", "ksh"))
 
 
+def join_shell_lines(text: str) -> list[str]:
+    """Join POSIX shell backslash line continuations without continuing `#` comment lines."""
+    joined_lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        if not pending and raw.lstrip().startswith("#"):
+            joined_lines.append(raw)
+            continue
+        if raw.endswith("\\"):
+            pending += raw[:-1] + " "
+        else:
+            joined_lines.append(pending + raw)
+            pending = ""
+    if pending:
+        joined_lines.append(pending)
+    return joined_lines
+
+
 def _shell_lines(command: str, directory: str | None, *, dynamic: bool = False) -> list[tuple[str, str | None, bool]]:
     """Resolve shell lines in `directory`, flagging lines affected by a dynamic `cd` (`$`, `~`, `/`)."""
     found: list[tuple[str, str | None, bool]] = []
-    for raw_line in command.splitlines():
+    for raw_line in join_shell_lines(command):
         stripped = raw_line.strip()
         if stripped.startswith("cd ") and not any(token in raw_line for token in ("&&", ";", "|")):
             target = stripped[3:].strip().strip("\"'")
@@ -698,6 +718,11 @@ class WorkflowGraph:
             directory = directory_of(options.get("working-directory"))
             if BUN_TEST_ACTIONS.search(uses):
                 found.append(("bun test", directory))
+            elif CARGO_TEST_ACTIONS.search(uses):
+                manifest = directory_of(options.get("manifest-path"))
+                manifest_dir = posixpath.dirname(manifest) if manifest else None
+                cargo_dir = manifest_dir if manifest_dir and manifest_dir != "." else directory
+                found.append(("cargo nextest run", cargo_dir))
             elif uses.startswith("./"):
                 found.extend(self.composite_commands(posixpath.normpath(uses.removeprefix("./") or "."), options))
             else:

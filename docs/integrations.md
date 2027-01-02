@@ -141,6 +141,23 @@ none. Dependencies still select every lane holding an affected test; deleted tes
 their lane, and an affected test claimed by no lane triggers conservative execution.
 Explicit inputs and full checkpoints bypass filename membership.
 
+In polyglot repositories, a lane can narrow which test planners inspect its `roots` with
+`"runners"` (`"python"`, `"bun"`, or `"cargo"`):
+
+```json
+{
+  "extends": "workflow",
+  "lanes": {
+    "rust": {"roots": ["crates", "apps", "tasks"], "runners": ["cargo"]}
+  }
+}
+```
+
+A lane with `"runners"` requires non-empty `roots` (so evidence reuse never hashes it as a
+closed input set), keeps other runners off those roots, and skips installing Bun in
+`plan-work` when no Bun-eligible lane covers JavaScript or TypeScript tests. Lanes without
+`"runners"` remain unscoped and visible to every runner.
+
 Python module roots include `pythonpath` from nested `pytest.ini`, `.pytest.ini`,
 `setup.cfg` and `tox.ini`, relative to that config's directory. Workflow commands resolve
 paths in their own working directory, including literal `cd` and `uv --directory`
