@@ -1646,3 +1646,48 @@ def test_per_lane_receipt_mismatch_flags_single_lane_keys_group_with_distinct_ce
     _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
 
     assert "per-lane-receipt-mismatch" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+def test_planner_job_mismatch_blocks_check_repo_when_display_name_differs(tmp_path: Path) -> None:
+    from ci_esta.check_repo import CheckSource, check_repo
+
+    doc = _multi_lane_workflow(lanes_config=".github/ci-lanes.json")
+    jobs = doc["jobs"]
+    assert isinstance(jobs, dict)
+    jobs["plan"]["name"] = "CI evidence plan"
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "planner-job-mismatch"]
+    assert len(matches) == 1
+    assert "planner-job: CI evidence plan" in matches[0].advice
+
+    check_report = check_repo(tmp_path, strict=False)
+    assert not check_report.ok
+    blocking = [item for item in check_report.failures if item.id == "planner-job-mismatch"]
+    assert len(blocking) == 1
+    assert blocking[0].source is CheckSource.ADOPTION
+
+    # Passing the matching planner-job clears the finding.
+    evidence_step = jobs["plan"]["steps"][1]
+    evidence_step["with"]["planner-job"] = "CI evidence plan"
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "planner-job-mismatch" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+    assert check_repo(tmp_path, strict=False).ok
+
+    # Explicit mismatched planner-job is also flagged.
+    evidence_step["with"]["planner-job"] = "Wrong planner name"
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "planner-job-mismatch" in {item.id for item in inspect_adoption(tmp_path).suggestions}

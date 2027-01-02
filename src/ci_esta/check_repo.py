@@ -65,6 +65,7 @@ BLOCKING_ADOPTION_IDS: frozenset[str] = frozenset(
         "gate-indirect",
         "reuse-receipt",
         "per-lane-receipt-mismatch",
+        "planner-job-mismatch",
         "reuse-no-lanes",
         "reuse-ownership-marker",
         "path-list-gap",
