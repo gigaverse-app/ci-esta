@@ -49,9 +49,12 @@ def test_ci_test_suite_dogfoods_failed_first_and_preserves_receipt_and_timings()
     )
     canary_step = steps[canary_idx]
     assert f"steps.{resolve_id}.outputs.has-failures == 'true'" in str(canary_step.get("if", ""))
-    assert f"steps.{resolve_id}.outputs.failures-file" in canary_step["run"]
+    canary_env = canary_step.get("env", {})
+    assert canary_env.get("PREVIOUS_FAILURES_FILE") == f"${{{{ steps.{resolve_id}.outputs.failures-file }}}}"
+    assert '"$PREVIOUS_FAILURES_FILE"' in canary_step["run"]
     assert "--junitxml=junit-canary.xml" in canary_step["run"]
-    assert canary_step.get("env", {}).get("CI_REQUIRE_CARGO_NEXTEST") == "1"
+    assert "&& rm -f junit-canary.xml" in canary_step["run"]
+    assert canary_env.get("CI_REQUIRE_CARGO_NEXTEST") == "1"
 
     execute_idx = next(
         i for i, step in enumerate(steps) if "pytest-selective execute-plan" in str(step.get("run", ""))
@@ -65,7 +68,8 @@ def test_ci_test_suite_dogfoods_failed_first_and_preserves_receipt_and_timings()
         and step.get("with", {}).get("name") == "pytest-results-py311"
     )
     upload_step = steps[upload_idx]
-    assert "always()" in str(upload_step.get("if", ""))
+    assert "!cancelled()" in str(upload_step.get("if", ""))
+    assert "always()" not in str(upload_step.get("if", ""))
     assert "hashFiles('junit*.xml') != ''" in str(upload_step.get("if", ""))
     assert upload_step["with"]["path"] == "junit*.xml"
     assert upload_step["with"]["overwrite"] is True

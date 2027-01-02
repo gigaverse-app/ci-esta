@@ -302,8 +302,9 @@ jobs:
           max-files: '25'
       - name: Run previous failures first
         if: ${{ steps.previous-failures.outputs.has-failures == 'true' }}
-        run: uv run --locked ci-esta-pytest canary-run "${{ steps.previous-failures.outputs.failures-file }}" -- -q --junitxml=junit-canary.xml
+        run: uv run --locked ci-esta-pytest canary-run "$PREVIOUS_FAILURES_FILE" -- -q --junitxml=junit-canary.xml && rm -f junit-canary.xml
         env:
+          PREVIOUS_FAILURES_FILE: ${{ steps.previous-failures.outputs.failures-file }}
           CI_REQUIRE_CARGO_NEXTEST: '1'
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
@@ -312,7 +313,7 @@ jobs:
           CI_TEST_FILES: ${{ needs.plan.outputs.files }}
           CI_REQUIRE_CARGO_NEXTEST: '1'
       - name: Upload JUnit results
-        if: ${{ always() && hashFiles('junit*.xml') != '' }}
+        if: ${{ !cancelled() && hashFiles('junit*.xml') != '' }}
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
