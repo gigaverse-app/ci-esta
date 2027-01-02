@@ -2,9 +2,28 @@
 
 # CI-esta
 
-Get your pull requests green sooner and spend less on GitHub Actions. CI-esta runs the checks your change needs, reuses passing results where it can, and splits the remaining tests across workers.
+**Run only the GitHub Actions work your change needs, in Python, Rust and Bun projects.**
 
-Free and open source under Apache 2.0. It runs in your existing workflows on hosted or self-hosted runners. You pay your usual runner costs.
+[![CI](https://img.shields.io/github/actions/workflow/status/gigaverse-app/ci-esta/ci.yml?branch=main&label=CI)](https://github.com/gigaverse-app/ci-esta/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/ci-esta)](https://pypi.org/project/ci-esta/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/ci-esta/)
+[![Action: v1](https://img.shields.io/badge/action-v1-blue)](https://ci-esta.readthedocs.io/en/latest/docs/actions/)
+[![Documentation](https://img.shields.io/readthedocs/ci-esta?label=docs)](https://ci-esta.readthedocs.io/en/latest/)
+[![License: Apache 2.0](https://img.shields.io/github/license/gigaverse-app/ci-esta)](https://github.com/gigaverse-app/ci-esta/blob/main/LICENSE)
+
+- **Affected tests only.** CI-esta follows your change through imports and packages to the pytest, `cargo-nextest` or `bun test` tests it can reach.
+- **Passing jobs rest.** A lane, which is a job or group of jobs, does not run again when the same inputs already passed.
+- **Failures first.** The tests that failed on your last push run before anything else.
+- **One required check.** The gate fails if a job failed, went missing, or was skipped without a plan.
+- **Honest numbers.** The pull request report shows time to green, runner time and the critical path. A value it cannot measure is never shown as zero.
+
+It is free, open source, and runs in your existing workflows on your own choice of runners.
+
+<!-- chart:unchanged-nights -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-dark.svg?v=979847df3ea9"><img alt="Nothing changed: green in 38–41 s, not 15–16 min. Time to the required check, two runs of the same commit in each pair. Nov 1 and Nov 2 (estimated cost 21.0¢ to 1.8¢): full checkpoint 15m 10s, unchanged night 38s; Nov 8 and Nov 9 (estimated cost 23.4¢ to 1.8¢): full checkpoint 16m 20s, unchanged night 40s; Nov 15 and Nov 16 (estimated cost 22.2¢ to 1.8¢): full checkpoint 16m 09s, unchanged night 41s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-light.svg?v=26e9de0534b0" width="720"></picture>
+<!-- /chart -->
+
+Three pairs of browser test runs, each on one commit: **24× faster at 1/12 the estimated runner cost** when nothing relevant had changed. [See the six runs](https://ci-esta.readthedocs.io/en/latest/adoption-case-studies/)
 
 ## Try it on one pull request
 
@@ -14,33 +33,157 @@ Paste this into your coding agent from the root of your repository:
 Set up CI-esta in this repository. Fetch https://ci-esta.readthedocs.io/en/latest/agent-setup.md and follow it.
 ```
 
-Your agent opens a pull request with the workflow changes and measurements. You can review which checks ran, how long you waited, and how much runner time they used.
+Your agent opens a pull request with the workflow changes and measurements for you to review. To set it up yourself, see the [quickstart](https://ci-esta.readthedocs.io/en/latest/docs/quickstart/), or [start with your language](#start-with-your-language).
 
-[Quickstart](https://ci-esta.readthedocs.io/en/latest/docs/quickstart/) · [Adoption guide](https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/) · [GitHub Actions reference](https://ci-esta.readthedocs.io/en/latest/docs/actions/)
+## How it works
 
-## What happens on your next push?
+```mermaid
+flowchart TD
+  accTitle: How CI-esta handles a push
+  accDescr: plan-work finds the lanes a change can reach. Lanes it cannot reach are skipped. For the others, resolve-lane-evidence looks for a receipt from a passing run with the same inputs. A match means the lane rests. Otherwise the affected tests run, previous failures first. validation-gate checks every outcome. ci-observability reads the run afterwards and is not part of the gate.
+  push["Push or pull request"] --> plan["<b>plan-work</b><br/>Which lanes can this change reach?"]
+  plan -->|"not reached"| skip["Lane is skipped"]
+  plan -->|"reached"| evidence["<b>resolve-lane-evidence</b><br/>Did these inputs already pass?"]
+  evidence -->|"matching receipt"| rest["Lane rests"]
+  evidence -->|"no proof"| run["Affected tests run,<br/>earlier failures first"]
+  skip --> gate["<b>validation-gate</b><br/>Was every outcome allowed?"]
+  rest --> gate
+  run --> gate
+  gate -.->|"after the verdict"| report["<b>ci-observability</b><br/>Time, runner use, critical path"]
+```
 
-| When you… | CI-esta can… |
-| --- | --- |
-| Edit one function | Follow its dependencies and select the affected Python or Bun tests. |
-| Push again after a passing run | Reuse a successful check when the recorded inputs and scope match. |
-| Retry a failed or interrupted Playwright job on the same build | [Resume just the outstanding cases](actions/test-recovery/README.md) and check the full suite across attempts. |
-| Push a fix after a red run | [Re-run the tests that failed first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/), even when your fix does not touch them, and answer from one small batch if they still fail. |
-| Change code covered only by unit tests | Skip unrelated lanes. A lane is a group of checks, such as database integration tests, that CI can run or reuse independently. |
-| Install the same dependencies repeatedly | Restore a matching environment, check it and sync it with your lockfile. |
-| Wait on the last slow shard | Use recorded test durations to balance work across parallel workers. |
+### A failed plan always fails the gate
 
-The PR report shows what ran, what was reused and which job kept you waiting. Scheduled full runs exercise the complete suite.
+GitHub counts a skipped job as a pass, so a broken planner could turn a pull request green by skipping everything. CI-esta prevents that in two ways: lanes run when there is no successful plan, and the gate requires the plan itself.
 
-## Follow a change through CI
+```mermaid
+flowchart LR
+  accTitle: What a failed plan does
+  accDescr: If planning succeeds, only lanes the plan marks false are skipped, and the gate passes when every other job succeeded. If planning fails, every lane runs so you still see test results, and the gate fails because planning is a required job.
+  plan{"Did planning<br/>succeed?"}
+  plan -->|"yes"| some["Skip only lanes<br/>marked false"]
+  plan -->|"no"| all["Run every lane"]
+  some --> jobs{"Did every other<br/>job succeed?"}
+  jobs -->|"yes"| pass["Gate passes"]
+  jobs -->|"no"| fail["Gate fails"]
+  all --> fail
+```
 
-Suppose you change how checkout rounds a discount. CI follows the changed code to the pricing and checkout tests. A database integration lane runs if its tests depend on the change. On your next push, a lane can reuse its earlier pass when its inputs still match. The PR report shows what ran again and why.
+[How receipts work, and what CI-esta cannot see](https://ci-esta.readthedocs.io/en/latest/how-it-works/)
 
-## Where can CI be 10× faster and cost one-tenth as much?
+## Start with your language
 
-On three unchanged nights, CI-esta gave a browser workflow its verdict in **38–41 seconds**. Running its full checkpoint on those same commits took **15–16 minutes**. Across the three pairs that is **24× faster at 1/12 the estimated runner cost**, including the jobs that decide what to run. [See the six runs and cost calculation](https://ci-esta.readthedocs.io/en/latest/adoption-case-studies/).
+Actions on `@v1` receive compatible updates. The command-line tool is on PyPI:
 
-When a change *did* need the browsers, the team cut the workflow from **14m 56s to 5m 30s**. All 16 journeys passed exactly once in both runs. The faster build and balanced shards cost an estimated **0.6¢ more** per run. [See the PR benchmark](https://ci-esta.readthedocs.io/en/latest/adoption-case-studies/#when-all-16-browser-journeys-must-run) · [Read the Django monorepo case study](https://ci-esta.readthedocs.io/en/latest/case-study/).
+```bash
+uv tool install 'ci-esta[selection]'
+ci-esta doctor --root .   # what to improve first
+```
+
+### Python
+
+Skip jobs that a change cannot reach, and restore your uv environment in the jobs that run:
+
+```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes || '{}' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  tests:
+    needs: [plan]
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
+        with:
+          python-version: '3.12'
+      - run: uv run --no-sync pytest
+  validation-gate:
+    name: Validation gate
+    needs: [plan, tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+          planner: plan
+          lanes: ${{ needs.plan.outputs.lanes || '{}' }}
+          lane-jobs: '{"tests":["tests"]}'
+```
+
+To select test files inside a job as well, add [pytest-selective](https://github.com/gigaverse-app/pytest-selective).
+
+<!-- chart:python-selection -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-dark.svg?v=22412192b84e"><img alt="Python: run the tests the change can reach. Runner-seconds for two runs of the same commit. One MongoDB test (pytest-obligation): every test 1,602 s, affected tests 93 s; Package README (pytest-obligation): every test 1,691 s, affected tests 57 s; README (pytest-selective): every test 627 s, affected tests 48 s; One library test (due): every test 747 s, affected tests 388 s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-light.svg?v=56ea7c9e8ceb" width="720"></picture>
+<!-- /chart -->
+
+### Rust
+
+Write a complete workflow that plans, checks and tests only the affected crates with `cargo-selective` and `cargo-nextest`:
+
+```bash
+ci-esta init cargo --write   # creates .github/workflows/rust-ci.yml
+```
+
+<!-- chart:rust-ci -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-dark.svg?v=3da06bb52acb"><img alt="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no cache): every job and test 513 s, one source file 273 s, documentation edit 54 s; git-cliff, 2 crates (full run: no cache for tests): every job and test 452 s, one source file 189 s, documentation edit 54 s; just, 3 packages (full run: warm cache): every job and test 136 s, documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving.." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-light.svg?v=31ce0eabfadd" width="720"></picture>
+<!-- /chart -->
+
+[Rust guide, with the runs and cache state behind this chart](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/)
+
+### Bun and TypeScript
+
+Select `bun test` files from Bun's own import graph. Your repository supplies the list of test files:
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0
+- uses: oven-sh/setup-bun@v2
+- run: bun install --frozen-lockfile
+- run: bun run test:inventory > "$RUNNER_TEMP/bun-inventory.json"  # your own script
+- uses: gigaverse-app/ci-esta/actions/run-bun-tests@v1
+  with:
+    inventory: ${{ runner.temp }}/bun-inventory.json
+```
+
+<!-- chart:bun-selection -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-dark.svg?v=8926fce2c0f7"><img alt="Bun: 60% fewer test files, 6% less waiting. Percent of the run with all 829 files, mean of two runs each on one commit. Before, 829 files 100%, files run, 328 40%, runner time 81%, estimated cost 86%, time to green 94%." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-light.svg?v=c144dbde2006" width="720"></picture>
+<!-- /chart -->
+
+Here, most of the remaining wait was a build that selection does not shorten. [Bun guide and inventory format](https://ci-esta.readthedocs.io/en/latest/docs/bun-test-selection/)
+
+Using Jest, Vitest, Playwright, Go or something else? CI-esta can still [skip and reuse whole jobs](https://ci-esta.readthedocs.io/en/latest/docs/non-python/) and [resume an interrupted Playwright run](actions/test-recovery/README.md).
+
+## Passing work rests, even after the merge
+
+A pull request that passed has already tested the code that lands on `main`. CI-esta can reuse that result, along with lanes that passed earlier in the same pull request.
+
+<!-- chart:lane-reuse -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-dark.svg?v=23e5cc3c3bbc"><img alt="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): checks run again 3m 48s, passing pr reused 49s; CI-esta PR #423, next push (same pull request): first run 3m 55s, passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): pull request 4m 25s, passing pr reused 58s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-light.svg?v=b73627fd4731" width="720"></picture>
+<!-- /chart -->
+
+[Set up job reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/)
+
+<details>
+<summary><b>All measured results, with what changed in each repository</b></summary>
 
 ### Measured results across production and open-source repos
 
@@ -52,7 +195,14 @@ When a change *did* need the browsers, the team cut the workflow from **14m 56s 
 
 [Read all case studies and reproducible CLI commands](https://ci-esta.readthedocs.io/en/latest/docs/case-studies/)
 
-[Runner setup and diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/) · [All actions](actions/README.md) · [Contribute](CONTRIBUTING.md) · [License](LICENSE)
+</details>
+
+## Questions people ask first
+
+- [Can CI-esta skip a test that would fail?](https://ci-esta.readthedocs.io/en/latest/faq/#can-ci-esta-skip-a-test-that-would-fail)
+- [What happens when planning fails?](https://ci-esta.readthedocs.io/en/latest/faq/#what-happens-when-planning-fails)
+- [How does it compare with Bazel, Turborepo and Nx?](https://ci-esta.readthedocs.io/en/latest/faq/#how-does-ci-esta-compare-with-bazel-turborepo-and-nx)
+- [How much time will it save?](https://ci-esta.readthedocs.io/en/latest/faq/#how-much-time-will-ci-esta-save)
 
 ## Go deeper
 
@@ -62,6 +212,8 @@ When a change *did* need the browsers, the team cut the workflow from **14m 56s 
 - [Cache environments](https://ci-esta.readthedocs.io/en/latest/docs/environment-cache/)
 - [Balance test shards](https://ci-esta.readthedocs.io/en/latest/docs/learned-test-timings/)
 - [Read the PR report](https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/)
+
+[Runner setup and diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/) · [All actions](actions/README.md) · [Contribute](CONTRIBUTING.md) · [License](LICENSE)
 
 [Detailed adoption reference](ADOPTION-REFERENCE.md) — action recipes, execution profiles, benchmarks and evidence checks.
 

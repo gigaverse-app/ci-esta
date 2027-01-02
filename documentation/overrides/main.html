@@ -1,15 +1,26 @@
 {% extends "base.html" %}
+{% set headline = page.meta.title or page.title if page and not page.is_homepage else "Faster, cheaper GitHub Actions for Python, Rust and Bun" %}
+{% block htmltitle %}
+  <title>{% if page and not page.is_homepage %}{{ headline | striptags | e }} - {{ config.site_name }}{% else %}{{ config.site_name }}: {{ headline }}{% endif %}</title>
+{% endblock %}
 {% block extrahead %}{% if page %}
+  {% set description = page.meta.description | default(config.site_description, true) %}
   <meta name="google-site-verification" content="nMeR7AdZoox-0Z54vKTPjcL_qJDeBoObabtC6T-Hqog" />
-  <meta property="og:type" content="website">
-  <meta property="og:title" content="{{ (page.title ~ ' | ' ~ config.site_name) | e }}">
-  <meta property="og:description" content="{{ (page.meta.description | default(config.site_description, true)) | e }}">
+  <meta property="og:type" content="{{ 'website' if page.is_homepage else 'article' }}">
+  <meta property="og:site_name" content="{{ config.site_name | e }}">
+  <meta property="og:title" content="{{ headline | striptags | e }}">
+  <meta property="og:description" content="{{ description | e }}">
   <meta property="og:url" content="{{ page.canonical_url | e }}">
   <meta property="og:image" content="{{ config.extra.brand_social_image | e }}">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="{{ config.site_name | e }}">
+  <meta property="og:image:alt" content="{{ config.site_name | e }}: let proven work rest, measure the rest">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ headline | striptags | e }}">
+  <meta name="twitter:description" content="{{ description | e }}">
   <meta name="twitter:image" content="{{ config.extra.brand_social_image | e }}">
+  {% for document in structured_data %}
+  <script type="application/ld+json">{{ document }}</script>
+  {% endfor %}
 {% if page.is_homepage %}<link rel="stylesheet" href="{{ 'assets/landing.css' | url }}"><script defer src="{{ 'assets/landing.js' | url }}"></script>{% endif %}
 {% endif %}{% endblock %}

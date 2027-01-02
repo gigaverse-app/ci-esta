@@ -1,0 +1,6 @@
+# Read the Docs serves this file at the root of the domain, instead of the one it generates.
+# /en/stable/ is a hidden copy of these pages. Keep it out of search results.
+User-agent: *
+Disallow: /en/stable/
+
+Sitemap: https://ci-esta.readthedocs.io/en/latest/sitemap.xml

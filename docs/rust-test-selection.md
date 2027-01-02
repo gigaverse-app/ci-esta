@@ -44,6 +44,38 @@ dependencies in the Rust repository.
   pass the required feature flags via `cargo-args` (for example `["--all-features"]`) so both steps
   compile with the same feature set, and use `sccache` to speed up repeated per-crate builds.
 
+## Measured on three forks
+
+<!-- chart:rust-ci -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/charts/rust-ci-dark.svg"><img alt="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no cache): every job and test 513 s, one source file 273 s, documentation edit 54 s; git-cliff, 2 crates (full run: no cache for tests): every job and test 452 s, one source file 189 s, documentation edit 54 s; just, 3 packages (full run: warm cache): every job and test 136 s, documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving.." src="assets/charts/rust-ci-light.svg" width="720"></picture>
+<!-- /chart -->
+
+An edit to documentation started no Rust build or test job. An edit to one source file compiled
+and tested only the crates it reaches.
+
+<details markdown="1">
+<summary>Runs, cache state and limits behind the chart</summary>
+
+Runner-seconds add up the duration of every job that ran, including planning, the gate and the
+report. Each number is one GitHub Actions run, and links to it.
+
+| Fork | Size | Every job and test | Rust cache in that run | Documentation edit | One source file |
+| --- | --- | ---: | --- | ---: | ---: |
+| [`oxc`](https://github.com/aviadr1/oxc) | 69 crates | [513 s](https://github.com/aviadr1/oxc/actions/runs/53301037843) | No cache | [54 s](https://github.com/aviadr1/oxc/actions/runs/53301049158) | [273 s](https://github.com/aviadr1/oxc/actions/runs/53301806992) |
+| [`git-cliff`](https://github.com/aviadr1/git-cliff) | 2 crates | [452 s](https://github.com/aviadr1/git-cliff/actions/runs/53300605606) | No cache for tests | [54 s](https://github.com/aviadr1/git-cliff/actions/runs/53300633855) | [189 s](https://github.com/aviadr1/git-cliff/actions/runs/53301038543) |
+| [`just`](https://github.com/aviadr1/just) | 3 packages | [136 s](https://github.com/aviadr1/just/actions/runs/53299962577) | Warm cache | [52 s](https://github.com/aviadr1/just/actions/runs/53300135906) | Not measured |
+
+- **Compare `just` first.** Its full run restored every Rust cache, so its saving comes from
+  selection alone. The `oxc` full run had no Rust cache, and the `git-cliff` full run had none for
+  its two test jobs. Against a warm full run, those two would save less.
+- **Source-file runs** edited `crates/oxc_minifier/src/lib.rs` and `git-cliff/src/logger.rs`, and
+  restored warm caches.
+- The full runs are pushes to `main`, which do not run the `CI report` job. The pull request runs
+  include its 10 to 13 seconds.
+- These are single runs on forks, not averages, and runner-seconds are not billed minutes.
+
+</details>
+
 ## Quickstart workflow
 
 Generate a complete starter workflow with [`ci-esta init cargo`](quickstart.md#diagnose-and-scaffold-in-one-command):

@@ -11,12 +11,21 @@ For earlier browser-workflow and Django monorepo studies, see [When CI can be 10
 
 ## Summary of measured outcomes
 
+<!-- chart:lane-reuse -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/charts/lane-reuse-dark.svg"><img alt="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): checks run again 3m 48s, passing pr reused 49s; CI-esta PR #423, next push (same pull request): first run 3m 55s, passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): pull request 4m 25s, passing pr reused 58s." src="assets/charts/lane-reuse-light.svg" width="720"></picture>
+<!-- /chart -->
+
+<details markdown="1">
+<summary>Every repository, with what changed and the limits of each number</summary>
+
 | Repository | What changed | Before | After | Scope and limits |
 | --- | --- | ---: | ---: | --- |
 | Anonymized full-stack monorepo (TypeScript + Python + Docker) | Per-lane `lanes-config`, native Postgres, fixed Docker BuildKit cache + `docker-stage-key@v1`, `reuse-after-merge` | `5m 3s` full-Docker PR (`4m 0s` app PR) | **`1m 15s`** app PR · **`2m 27s`** full-Docker PR (**-51%**) · **`36s`** post-merge `main` | End-to-end PR / `main` wall clock; all 5 lanes reused in `0s` on post-merge `main` |
 | [`gigaverse-app/dry-lint`](https://github.com/gigaverse-app/dry-lint/pull/259) | Added `resolve-lane-evidence@v1` (`reuse-after-merge: 'true'`), completion receipts, and job timeouts in `ci.yml` | `4m 20s` PR (`3m 48s` prior `main` push; `398s`–`554s` runner time) | **`49s`** to gate on post-merge `main` (**`59s`** runner time, `4` rounded min) | 5 reusable lanes rested; `dry-lint on itself` and workflow lint still ran on `main` |
 | [`gigaverse-app/ci-esta`](https://github.com/gigaverse-app/ci-esta/pull/423) (dogfooding) | Same-PR and post-merge evidence reuse across 4 heavy lanes + `check-repo --strict` | `3m 55s`–`4m 25s` full PR (`632s`–`739s` runner time, `16`–`19` rounded min) | **`1m 19s`** same-PR reuse (`102s` runner time) · **`58s`–`1m 04s`** post-merge `main` (`52s`–`58s` runner time) | 4 of 4 heavy lanes rested; 14-day `doctor` waste down to **2.6%** (`465s` of `17,758s`) |
 | [`gigaverse-app/pytest-selective`](https://github.com/gigaverse-app/pytest-selective/pull/204) | Whole-lane routing + explicit gate fallback + PR `concurrency` cancellation | `16m 30s` full PR (`22` rounded min, `12` jobs); `211s` docs-only full control | **`3m 20s`** selective `main` push (`5` rounded min, **-79.8%** runner time); **`26s`** docs-only PR (**-87.7%**) | Unaffected matrices skipped; 14-day `doctor` waste at **7.0%** (`1,628s` of `23,236s`) |
+
+</details>
 
 ---
 
