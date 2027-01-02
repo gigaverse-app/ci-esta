@@ -38,10 +38,11 @@ upload overhead, while restricting `cache-to` to `push` on the default branch
 starves the cache to 0% hits once `resolve-lane-evidence` runs with
 `reuse-after-merge: 'true'` and skips post-merge jobs.
 
-Hash your slow base stages with `docker-stage-key` and probe a tiny marker key
-with `lookup-only: true` so `docker/build-push-action` exports `cache-to` **only**
-when base layers actually change (on the first PR or branch build that misses the
-marker), and skips `cache-to` on every subsequent PR with unchanged base stages:
+Hash your slow base stages (excluding app-file/build stages) with `docker-stage-key`
+and probe a tiny weekly-scoped marker key with `lookup-only: true` so
+`docker/build-push-action` exports `cache-to` **only** when base layers change or
+the weekly epoch rolls over (avoiding both permanent eviction desync and redundant
+`mode=max` uploads on every commit):
 
 ```yaml
 - name: Compute base-stage cache key
@@ -52,16 +53,20 @@ marker), and skips `cache-to` on every subsequent PR with unchanged base stages:
     context: .
     targets: |
       runtime-base
-      runtime-on
+      runtime-on-base
       cli
     prefix: docker-base-warm
+
+- name: Compute weekly cache epoch
+  id: base-epoch
+  run: printf 'week=%s\n' "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
 - name: Probe base-stage warm marker
   id: base-warm
   uses: actions/cache/restore@v5
   with:
     path: /tmp/docker-base-warm
-    key: ${{ steps.base-key.outputs.key }}
+    key: ${{ steps.base-key.outputs.key }}-${{ steps.base-epoch.outputs.week }}
     lookup-only: true
 
 - name: Build image
@@ -69,25 +74,29 @@ marker), and skips `cache-to` on every subsequent PR with unchanged base stages:
   with:
     context: .
     load: true
+    provenance: false
+    sbom: false
     cache-from: type=gha,scope=app-base
-    cache-to: ${{ steps.base-warm.outputs.cache-hit != 'true' && 'type=gha,mode=max,scope=app-base' || '' }}
+    cache-to: ${{ (steps.base-warm.outputs.cache-hit != 'true' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=app-base,ignore-error=true' || '' }}
 
 - name: Create base-stage warm marker
-  if: steps.base-warm.outputs.cache-hit != 'true'
+  if: ${{ success() && steps.base-warm.outputs.cache-hit != 'true' }}
   run: mkdir -p /tmp/docker-base-warm && touch /tmp/docker-base-warm/marker
 
 - name: Save base-stage warm marker
-  if: steps.base-warm.outputs.cache-hit != 'true'
+  if: ${{ success() && steps.base-warm.outputs.cache-hit != 'true' }}
+  continue-on-error: true
   uses: actions/cache/save@v5
   with:
     path: /tmp/docker-base-warm
-    key: ${{ steps.base-key.outputs.key }}
+    key: ${{ steps.base-key.outputs.key }}-${{ steps.base-epoch.outputs.week }}
 ```
 
-Because `actions/cache/restore` uses `lookup-only: true`, the marker is only saved
-after `docker/build-push-action` finishes exporting `mode=max`. When a later PR
-edits only application code, `base-warm.outputs.cache-hit == 'true'`, so the build
-reads from `cache-from: type=gha,scope=app-base` with zero `cache-to` export cost.
+Because GitHub Actions caches are branch-scoped (PRs read their own branch cache
+plus the default branch's cache), same-PR pushes hit `base-warm` immediately, and
+cross-PR hits activate once a `workflow_dispatch` or weekly checkpoint run warms
+the default branch. The weekly epoch suffix bounds any cache-eviction or transient
+export desync to one week.
 
 ## Inputs
 

@@ -329,3 +329,55 @@ jobs:
     assert set(advice) == {"gha-cache-in-shell"}
     assert "'build'" in advice["gha-cache-in-shell"]
     assert "'other'" not in advice["gha-cache-in-shell"]
+
+
+def test_gha_cache_in_shell_handles_shell_quoting_unexported_vars_and_docker_global_flags():
+    # Unexported shell-local variable is NOT visible to child `docker` on the next line.
+    unexported = changed(
+        "      - run: npm test\n",
+        "      - run: |\n"
+        "          ACTIONS_RESULTS_URL=https://cache.example\n"
+        "          docker buildx build --cache-from type=gha .\n",
+    )
+    assert set(found(unexported)) == {"gha-cache-in-shell"}
+
+    # Quoted `;` inside echo and quoted docker text inside grep must NOT false-positive.
+    quoted_echo = changed(
+        "      - run: npm test\n",
+        '      - run: |\n          echo "hint: foo; docker buildx build --cache-from type=gha ."\n',
+    )
+    assert found(quoted_echo) == {}
+
+    quoted_grep = changed(
+        "      - run: npm test\n",
+        "      - run: grep -q 'docker buildx build --cache-from type=gha' ci.yml\n",
+    )
+    assert found(quoted_grep) == {}
+
+    # Value-taking docker global flags before build/buildx must still be caught.
+    with_context = changed(
+        "      - run: npm test\n",
+        "      - run: docker --context myctx build --cache-from type=gha .\n",
+    )
+    assert set(found(with_context)) == {"gha-cache-in-shell"}
+
+    with_host = changed(
+        "      - run: npm test\n",
+        "      - run: docker -H unix:///var/run/docker.sock buildx build --cache-from type=gha .\n",
+    )
+    assert set(found(with_host)) == {"gha-cache-in-shell"}
+
+    # Quoted env values preceding ACTIONS_RESULTS_URL still count as exported/inline.
+    quoted_prefix_inline = changed(
+        "      - run: npm test\n",
+        '      - run: FOO="a b" ACTIONS_RESULTS_URL=https://cache.example docker buildx build --cache-from type=gha .\n',
+    )
+    assert found(quoted_prefix_inline) == {}
+
+    quoted_prefix_export = changed(
+        "      - run: npm test\n",
+        "      - run: |\n"
+        '          export FOO="a b" ACTIONS_RESULTS_URL=https://cache.example\n'
+        "          docker buildx build --cache-from type=gha .\n",
+    )
+    assert found(quoted_prefix_export) == {}

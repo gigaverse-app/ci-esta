@@ -1123,3 +1123,45 @@ def test_reuse_after_merge_starves_cache_handles_case_insensitive_planner_id_and
     }
     _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
     assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+def test_reuse_after_merge_starves_cache_ref_name_dispatch_and_push_override(tmp_path: Path) -> None:
+    # `github.ref_name == 'main'` is also starved under reuse-after-merge.
+    ref_name_doc = _starvation_workflow(
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.ref_name == 'main' && 'type=gha,mode=max' || '' }}"},
+            }
+        ]
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(ref_name_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # `(push || workflow_dispatch)` without schedule is still starved on normal PR->merge cycles.
+    dispatch_doc = _starvation_workflow(
+        triggers={"pull_request": None, "push": {"branches": ["main"]}, "workflow_dispatch": None},
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {
+                    "cache-to": "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max' || '' }}"
+                },
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(dispatch_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # Job that explicitly opts out of post-merge skipping via `github.event_name == 'push' || ...` is NOT starved.
+    push_override_doc = _starvation_workflow(
+        job_if="${{ github.event_name == 'push' || fromJSON(needs.plan.outputs.lanes).docker }}",
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(push_override_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" not in {item.id for item in inspect_adoption(tmp_path).suggestions}

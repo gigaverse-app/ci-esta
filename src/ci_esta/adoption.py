@@ -86,6 +86,10 @@ _EVENT_EQ_PUSH = re.compile(
     r"^(?:github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$",
     re.IGNORECASE,
 )
+_EVENT_EQ_DISPATCH = re.compile(
+    r"^(?:github\.event_name\s*==\s*'workflow_dispatch'|'workflow_dispatch'\s*==\s*github\.event_name)$",
+    re.IGNORECASE,
+)
 _EVENT_NE_PR = re.compile(
     r"^(?:github\.event_name\s*!=\s*'pull_request'"
     r"|'pull_request'\s*!=\s*github\.event_name"
@@ -93,7 +97,8 @@ _EVENT_NE_PR = re.compile(
     re.IGNORECASE,
 )
 _REF_EQ_BRANCH = re.compile(
-    r"^(?:github\.ref\s*==\s*'refs/heads/[^']+'|'refs/heads/[^']+'\s*==\s*github\.ref)$",
+    r"^(?:github\.ref\s*==\s*'refs/heads/[^']+'|'refs/heads/[^']+'\s*==\s*github\.ref"
+    r"|github\.ref_name\s*==\s*'[^']+'|'[^']+'\s*==\s*github\.ref_name)$",
     re.IGNORECASE,
 )
 
@@ -203,7 +208,9 @@ def _is_starved_condition(expr: str, *, has_schedule_trigger: bool) -> bool:
         return any(_is_starved_condition(part, has_schedule_trigger=has_schedule_trigger) for part in and_parts)
     if _EVENT_EQ_PUSH.fullmatch(text):
         return True
-    if not has_schedule_trigger and (_EVENT_NE_PR.fullmatch(text) or _REF_EQ_BRANCH.fullmatch(text)):
+    if not has_schedule_trigger and (
+        _EVENT_NE_PR.fullmatch(text) or _REF_EQ_BRANCH.fullmatch(text) or _EVENT_EQ_DISPATCH.fullmatch(text)
+    ):
         return True
     return False
 
@@ -293,6 +300,11 @@ def find_reuse_after_merge_cache_starvation(workflow: dict[object, object]) -> l
             continue
         job_if = str(job.get("if") or "")
         if not any(match.group(1).lower() in reuse_planners for match in _PLANNER_LANE_OUTPUT_GUARD.finditer(job_if)):
+            continue
+        # Jobs that explicitly force execution on `push` (e.g. `github.event_name == 'push' || ...`)
+        # opt out of post-merge skipping and are not starved.
+        job_or_clauses = split_top_level_operator(strip_outer_parens(unwrap_expression(job_if)), "||")
+        if any(_EVENT_EQ_PUSH.fullmatch(strip_outer_parens(clause)) for clause in job_or_clauses):
             continue
         steps = job.get("steps")
         if not isinstance(steps, list):

@@ -46,16 +46,24 @@ _VERIFICATION_JOB = re.compile(r"(?:^|[^a-z0-9])(test|tests|verify|check|lint|sc
 
 _GHA_RUNTIME_ACTION = "crazy-max/ghaction-github-runtime"
 _GHA_CACHE_ENV_VARS = frozenset({"ACTIONS_RESULTS_URL", "ACTIONS_CACHE_URL"})
-_SHELL_COMMAND_SPLIT = re.compile(r"[\r\n;]|&&|\|\||\|")
-_SHELL_PRINT_CMD = re.compile(r"^(?:echo|printf)\b")
-_DOCKER_BUILD = re.compile(r"\bdocker\s+(?:-[A-Za-z-]+\s+)*buildx?\b")
+_SHELL_ENV_PREFIX = r'(?:\w+=(?:"[^"]*"|\'[^\']*\'|\S*)\s+)*'
+_SHELL_CMD_PREFIX = (
+    r"^(?:\(\s*)*"
+    r"(?:(?:env|sudo)\s+(?:-[A-Za-z-]+\s+)*)?"
+    + _SHELL_ENV_PREFIX
+)
+_DOCKER_BUILD = re.compile(
+    _SHELL_CMD_PREFIX + r"docker\s+(?:--?[A-Za-z-]+(?:=\S+|\s+(?!buildx?\b)\S+)?\s+)*buildx?\b"
+)
 _GHA_CACHE_FLAG = re.compile(r"\bcache-(?:from|to)\b")
 _GHA_CACHE_TYPE = re.compile(r"(?:^|[\s,='\"])type=gha(?:$|[\s,'\";])")
 _GHA_ENV_NAME = re.compile(r"\bACTIONS_(?:RESULTS|CACHE)_URL\b")
 _GHA_ENV_PERSISTENT_EXPORT = re.compile(
-    r"^(?:export\s+(?:\w+=\S*\s+)*ACTIONS_(?:RESULTS|CACHE)_URL=|ACTIONS_(?:RESULTS|CACHE)_URL=\S*$)"
+    r"^(?:export\s+" + _SHELL_ENV_PREFIX + r"ACTIONS_(?:RESULTS|CACHE)_URL(?:\s*=|\b))"
 )
-_GHA_ENV_INLINE_ASSIGN = re.compile(r"^(?:env\s+)?(?:\w+=\S*\s+)*ACTIONS_(?:RESULTS|CACHE)_URL=")
+_GHA_ENV_INLINE_ASSIGN = re.compile(
+    r"^(?:\(\s*)*(?:env\s+)?" + _SHELL_ENV_PREFIX + r"ACTIONS_(?:RESULTS|CACHE)_URL="
+)
 _GHA_ENV_EXPORT_JS = re.compile(r"exportVariable\s*\(\s*['\"]ACTIONS_(?:RESULTS|CACHE)_URL['\"]")
 
 
@@ -324,21 +332,68 @@ def _exports_gha_env_to_later_steps(step: dict) -> bool:
     return False
 
 
+def _split_shell_commands(line: str) -> list[str]:
+    """Split one uncommented shell line on unquoted ``;``, ``&&``, ``||``, and ``|`` separators."""
+    parts: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    index = 0
+    length = len(line)
+    while index < length:
+        ch = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            continue
+        if ch == ";":
+            parts.append(line[start:index])
+            start = index + 1
+            index += 1
+            continue
+        if ch in ("&", "|") and index + 1 < length and line[index + 1] == ch:
+            parts.append(line[start:index])
+            start = index + 2
+            index += 2
+            continue
+        if ch == "|":
+            parts.append(line[start:index])
+            start = index + 1
+            index += 1
+            continue
+        index += 1
+    parts.append(line[start:])
+    return parts
+
+
 def _run_uses_gha_docker_cache_without_env(script: str) -> bool:
     """True when a ``run:`` script invokes ``docker build``/``buildx`` with ``type=gha`` without exporting cache env."""
     step_exports_env = False
     for raw_line in _joined(script).splitlines():
         cleaned = _strip_inline_comment(raw_line)
-        for part in _SHELL_COMMAND_SPLIT.split(cleaned):
+        for part in _split_shell_commands(cleaned):
             command = " ".join(part.split())
             if not command:
                 continue
             if _GHA_ENV_PERSISTENT_EXPORT.search(command):
                 step_exports_env = True
-            if step_exports_env or _GHA_ENV_INLINE_ASSIGN.search(command) or _SHELL_PRINT_CMD.match(command):
+            if step_exports_env or _GHA_ENV_INLINE_ASSIGN.search(command):
                 continue
             if (
-                _DOCKER_BUILD.search(command)
+                _DOCKER_BUILD.match(command)
                 and _GHA_CACHE_FLAG.search(command)
                 and _GHA_CACHE_TYPE.search(command)
             ):
