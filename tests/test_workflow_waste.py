@@ -268,8 +268,9 @@ def test_gha_cache_in_shell_is_reported(script):
         "      - run: ACTIONS_CACHE_URL=https://cache.example docker build --cache-from=type=gha .\n",
         # Step-level env: providing ACTIONS_RESULTS_URL.
         "      - env:\n          ACTIONS_RESULTS_URL: https://cache.example\n        run: docker buildx build --cache-from type=gha .\n",
-        # Disabled step (if: false).
+        # Disabled steps (literal false and expression-wrapped false).
         "      - if: false\n        run: docker buildx build --cache-from type=gha .\n",
+        "      - if: ${{ false }}\n        run: docker buildx build --cache-from type=gha .\n",
     ],
 )
 def test_gha_cache_in_shell_ignores_comments_non_gha_and_exposed_runtime_env(step_block):
@@ -283,6 +284,23 @@ def test_gha_cache_in_shell_requires_runtime_env_before_build_in_same_job():
         "      - run: docker buildx build --cache-from type=gha .\n      - uses: crazy-max/ghaction-github-runtime@v3\n",
     )
     assert set(found(after)) == {"gha-cache-in-shell"}
+
+    # Disabled runtime action (`if: ${{ false }}`) does not expose the runtime env.
+    disabled_runtime = changed(
+        "      - run: npm test\n",
+        "      - if: ${{ false }}\n        uses: crazy-max/ghaction-github-runtime@v3\n"
+        "      - run: docker buildx build --cache-from type=gha .\n",
+    )
+    assert set(found(disabled_runtime)) == {"gha-cache-in-shell"}
+
+    # Inline command-scoped env prefix does not leak to a later command in the same run: step.
+    inline_then_unprefixed = changed(
+        "      - run: npm test\n",
+        "      - run: |\n"
+        "          ACTIONS_RESULTS_URL=https://cache.example docker buildx build --cache-from type=gha .\n"
+        "          docker buildx build --cache-from type=gha .\n",
+    )
+    assert set(found(inline_then_unprefixed)) == {"gha-cache-in-shell"}
 
     # Commented-out GITHUB_ENV export in an earlier step does not count.
     commented_export = changed(

@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
-from ci_esta.workflow_contracts import normalize_uses_target
+from ci_esta.workflow_contracts import normalize_uses_target, unwrap_expression
 
 WORKFLOWS = ".github/workflows/"
 PULLS = ("pull_request", "pull_request_target")
@@ -52,7 +52,10 @@ _DOCKER_BUILD = re.compile(r"\bdocker\s+(?:-[A-Za-z-]+\s+)*buildx?\b")
 _GHA_CACHE_FLAG = re.compile(r"\bcache-(?:from|to)\b")
 _GHA_CACHE_TYPE = re.compile(r"(?:^|[\s,='\"])type=gha(?:$|[\s,'\";])")
 _GHA_ENV_NAME = re.compile(r"\bACTIONS_(?:RESULTS|CACHE)_URL\b")
-_GHA_ENV_ASSIGN = re.compile(r"(?:^|\bexport\s+|\benv\s+)(?:\w+=\S*\s+)*ACTIONS_(?:RESULTS|CACHE)_URL=")
+_GHA_ENV_PERSISTENT_EXPORT = re.compile(
+    r"^(?:export\s+(?:\w+=\S*\s+)*ACTIONS_(?:RESULTS|CACHE)_URL=|ACTIONS_(?:RESULTS|CACHE)_URL=\S*$)"
+)
+_GHA_ENV_INLINE_ASSIGN = re.compile(r"^(?:env\s+)?(?:\w+=\S*\s+)*ACTIONS_(?:RESULTS|CACHE)_URL=")
 _GHA_ENV_EXPORT_JS = re.compile(r"exportVariable\s*\(\s*['\"]ACTIONS_(?:RESULTS|CACHE)_URL['\"]")
 
 
@@ -330,9 +333,9 @@ def _run_uses_gha_docker_cache_without_env(script: str) -> bool:
             command = " ".join(part.split())
             if not command:
                 continue
-            if _GHA_ENV_ASSIGN.search(command):
+            if _GHA_ENV_PERSISTENT_EXPORT.search(command):
                 step_exports_env = True
-            if step_exports_env or _SHELL_PRINT_CMD.match(command):
+            if step_exports_env or _GHA_ENV_INLINE_ASSIGN.search(command) or _SHELL_PRINT_CMD.match(command):
                 continue
             if (
                 _DOCKER_BUILD.search(command)
@@ -351,7 +354,7 @@ def _uses_gha_cache_in_shell(job: dict, workflow_env: dict) -> bool:
     for step in _items(job.get("steps")):
         if not isinstance(step, dict):
             continue
-        if str(step.get("if", "")).strip().lower() == "false":
+        if unwrap_expression(str(step.get("if", ""))).lower() == "false":
             continue
         if has_runtime_env:
             return False

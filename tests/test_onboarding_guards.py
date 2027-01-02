@@ -1094,3 +1094,32 @@ def test_doctor_surfaces_gha_cache_in_shell_and_reuse_after_merge_starves_cache_
     assert by_id["gha-cache-in-shell"].priority is Priority.HIGH
     assert "reuse-after-merge-starves-cache" in by_id
     assert by_id["reuse-after-merge-starves-cache"].priority is Priority.HIGH
+
+
+def test_reuse_after_merge_starves_cache_handles_case_insensitive_planner_id_and_disabled_step(
+    tmp_path: Path,
+) -> None:
+    doc = _starvation_workflow(
+        extra_steps=[
+            {
+                "if": "${{ false }}",
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+            }
+        ]
+    )
+    # Disabled step should not trigger.
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # Mixed-case planner job ID referenced in lowercase `needs.plan.outputs.reused` should still trigger.
+    jobs = doc["jobs"]
+    assert isinstance(jobs, dict)
+    jobs["Plan"] = jobs.pop("plan")
+    jobs["docker"]["needs"] = "Plan"
+    jobs["docker"]["steps"][1] = {
+        "uses": "docker/build-push-action@v6",
+        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+    }
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}

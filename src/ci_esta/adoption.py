@@ -250,7 +250,7 @@ def _step_starves_cache(step: dict[object, object], *, has_schedule_trigger: boo
         return False
     raw_if = step.get("if")
     step_if = str(raw_if).strip() if raw_if is not None else ""
-    if step_if.lower() == "false":
+    if unwrap_expression(step_if).lower() == "false":
         return False
     if target == _DOCKER_BUILD_PUSH_ACTION:
         inputs = step.get("with")
@@ -278,7 +278,7 @@ def find_reuse_after_merge_cache_starvation(workflow: dict[object, object]) -> l
     if not isinstance(raw_jobs, dict):
         return []
     reuse_planners = {
-        str(job_id)
+        str(job_id).lower()
         for job_id, job in raw_jobs.items()
         if isinstance(job, dict)
         and any(_has_true_input(step, "reuse-after-merge") for step in _active_resolve_lane_evidence_steps(job))
@@ -292,7 +292,7 @@ def find_reuse_after_merge_cache_starvation(workflow: dict[object, object]) -> l
         if not isinstance(job, dict):
             continue
         job_if = str(job.get("if") or "")
-        if not any(match.group(1) in reuse_planners for match in _PLANNER_LANE_OUTPUT_GUARD.finditer(job_if)):
+        if not any(match.group(1).lower() in reuse_planners for match in _PLANNER_LANE_OUTPUT_GUARD.finditer(job_if)):
             continue
         steps = job.get("steps")
         if not isinstance(steps, list):
