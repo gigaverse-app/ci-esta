@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +22,16 @@ CARGO_ENVIRONMENT_NAMES: tuple[str, ...] = (
     ".cargo/config.toml",
     ".cargo/config",
     ".config/nextest.toml",
+)
+#: Plain `cargo test` invocations (excluding `--doc`, which nextest does not replace).
+CARGO_TEST = re.compile(r"\bcargo\s+(?:\+\S+\s+)?test\b(?![^;&|\n]*--doc(?:\s|$))")
+#: `cargo nextest` invocations.
+CARGO_NEXTEST = re.compile(r"\bcargo\s+(?:\+\S+\s+)?nextest\b")
+#: Cargo commands that execute tests (including `--doc`), used for zero-config lane inference.
+CARGO_TEST_COMMAND = re.compile(
+    r"(?:^|[\s;&|(])cargo\s+(?:\+\S+\s+)?"
+    r"(?:test|t|nextest\s+run|llvm-cov(?:\s+nextest)?|insta\s+test|hack\b[^;&|\n]*?\b(?:test|nextest\s+run))"
+    r"(?![\w:-])"
 )
 TargetKind = Literal["lib", "proc-macro", "bin", "test", "example", "bench"]
 

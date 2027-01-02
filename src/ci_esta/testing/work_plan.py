@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from pytest_selective.checkpoint import full_checkpoint_reason
@@ -27,7 +28,7 @@ from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, change
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
 from ci_esta.testing.cargo.lanes import cargo_lane_reasons
-from ci_esta.testing.lane_inference import resolve
+from ci_esta.testing.lane_inference import LaneRunner, cargo_command_lanes, lanes_for_runner, resolve
 from ci_esta.testing.lane_report import render
 from ci_esta.testing.lane_rules import (
     BUN_ENVIRONMENT,
@@ -50,14 +51,18 @@ def plan_work(
     bun: str = "bun",
     rules: list[Rule] | None = None,
     previous_failures: list[str] | None = None,
+    runner_roots: Mapping[str, Mapping[LaneRunner, list[str]]] | None = None,
 ) -> LanePlan:
     """pytest-selective's lane plan, with CI changes routed through the workflow graph.
 
     `rules` are the rules in force (`ci-esta lanes` lists them); None keeps the built-in defaults.
     `previous_failures` are test files that failed in the previous run: their lanes run even when this
     change reaches none of them, so a fix elsewhere still has to prove them.
+    `runner_roots` narrows each lane's test roots per runner; None keeps every lane unscoped.
     """
-    result = _plan_changes(repo, config, base, head, full=full, bun=bun, rules=rules)
+    result = _plan_changes(
+        repo, config, base, head, full=full, bun=bun, rules=rules, runner_roots=runner_roots
+    )
     return admit_previous_failures(result, config, previous_failures or [])
 
 
@@ -86,6 +91,7 @@ def _plan_changes(
     full: bool,
     bun: str,
     rules: list[Rule] | None,
+    runner_roots: Mapping[str, Mapping[LaneRunner, list[str]]] | None = None,
 ) -> LanePlan:
     rules = effective([], []) if rules is None else rules
     python = by_name(rules, PYTHON_ENVIRONMENT)
@@ -102,7 +108,9 @@ def _plan_changes(
         # The selector's built-in policy treats non-Markdown .github/ files as global inputs because
         # it cannot see workflows. The workflow graph can, so keep only the environment defaults.
         config = config.model_copy(update={"global_inputs": list(DEFAULT_GLOBAL_INPUTS)})
-    result = plan(repo, config, base, head, full=full)
+    python_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.PYTHON)
+    python_config = config.model_copy(update={"lanes": python_lanes}) if runner_roots else config
+    result = plan(repo, python_config, base, head, full=full)
     if full or not result.changed or result.reason.startswith("full-suite fallback"):
         return result
     try:
@@ -126,13 +134,20 @@ def _plan_changes(
         path for path in result.changed
         if downstream_workflow_edit(before.documents.get(path, {}), after.documents.get(path, {}))
     }
+    bun_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.BUN)
+    cargo_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.CARGO)
+    explicit_cargo_lanes = {
+        name for name, by_runner in (runner_roots or {}).items() if LaneRunner.CARGO in by_runner
+    }
+    cargo_claimants = (explicit_cargo_lanes | cargo_command_lanes(after)) & set(cargo_lanes)
     bun_reasons = bun_lane_reasons(
-        repo, config.lanes, set(result.changed), bun, bun_environment,
+        repo, bun_lanes, set(result.changed), bun, bun_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
     )
     cargo_reasons = cargo_lane_reasons(
-        repo, config.lanes, set(result.changed), cargo_environment,
+        repo, cargo_lanes, set(result.changed), cargo_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
+        claimants=cargo_claimants,
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()
@@ -305,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         config = resolved.config
         result = plan_work(
             args.repo, config, args.base, args.head, full=args.full is not None, bun=args.bun, rules=resolved.rules,
-            previous_failures=failures,
+            previous_failures=failures, runner_roots=resolved.runner_roots,
         )
         if args.full is not None:
             result.reason = args.full

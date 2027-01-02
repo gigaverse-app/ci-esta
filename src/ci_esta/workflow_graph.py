@@ -65,6 +65,8 @@ INPUT_EXPRESSION = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 COMMAND_INPUT = re.compile(r"(?:^|-)(?:command|run|script)s?$")
 #: Actions that run the repository's Bun tests from an inventory they discover.
 BUN_TEST_ACTIONS = re.compile(r"/actions/run-bun-tests@")
+#: Actions that run the repository's Cargo tests from workspace metadata.
+CARGO_TEST_ACTIONS = re.compile(r"/actions/run-cargo-tests@")
 class PackageKind(StrEnum):
     """Package ecosystems whose build inputs CI-esta resolves."""
 
@@ -698,6 +700,11 @@ class WorkflowGraph:
             directory = directory_of(options.get("working-directory"))
             if BUN_TEST_ACTIONS.search(uses):
                 found.append(("bun test", directory))
+            elif CARGO_TEST_ACTIONS.search(uses):
+                manifest = directory_of(options.get("manifest-path"))
+                manifest_dir = posixpath.dirname(manifest) if manifest else None
+                cargo_dir = manifest_dir if manifest_dir and manifest_dir != "." else directory
+                found.append(("cargo nextest run", cargo_dir))
             elif uses.startswith("./"):
                 found.extend(self.composite_commands(posixpath.normpath(uses.removeprefix("./") or "."), options))
             else:

@@ -22,6 +22,7 @@ from selective_deps import DependencyDeclarationError
 
 from ci_esta.ci_observability.providers import PLUGINS
 from ci_esta.path_lists import UnlistedFiles, unlisted_files
+from ci_esta.testing.cargo_targets import CARGO_NEXTEST, CARGO_TEST
 from ci_esta.workflow_contracts import (
     PR_EVIDENCE_STEP_EXPRESSION_PATTERN,
     PR_EVIDENCE_STEP_TEMPLATE,
@@ -49,8 +50,6 @@ FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first
 RUST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
-CARGO_TEST = re.compile(r"\bcargo\s+test\b(?![^;&|\n]*--doc(?:\s|$))")
-CARGO_NEXTEST = re.compile(r"\bcargo\s+nextest\b")
 # Words a shell or a wrapper program puts in front of the command it runs, as in `if ! nice lake build`.
 COMMAND_PREFIXES = frozenset({"!", "{", "if", "then", "elif", "else", "while", "until", "do",
                               "time", "exec", "command", "env", "nice", "nohup", "sudo", "timeout"})

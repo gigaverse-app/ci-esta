@@ -33,7 +33,7 @@ def has_bun_tests(repo: Path, config: Path | None = None) -> bool:
     try:
         from pytest_selective.impact_graph import within
 
-        from ci_esta.testing.lane_inference import resolve
+        from ci_esta.testing.lane_inference import LaneRunner, resolve
 
         lane_file = config
         if lane_file is not None and not lane_file.is_absolute() and (repo / lane_file).is_file():
@@ -42,7 +42,12 @@ def has_bun_tests(repo: Path, config: Path | None = None) -> bool:
     except (ImportError, ValueError, OSError):
         # Conservative fallback: if lanes cannot be resolved here, keep Bun available for work_plan.
         return True
-    return any(within(test, root) for test in tests for lane in resolved.config.lanes.values() for root in lane.roots)
+    return any(
+        within(test, root)
+        for test in tests
+        for lane in resolved.lanes_for(LaneRunner.BUN).values()
+        for root in lane.roots
+    )
 
 
 def version_file(repo: Path) -> str:
