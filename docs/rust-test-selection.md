@@ -4,6 +4,10 @@
 duration-balanced sharding, doctest reporting, and whole-lane planning without requiring Python
 dependencies in the Rust repository.
 
+For live GitHub Actions before-and-after measurements across `git-cliff`, `just`, and 69-crate
+`oxc` (plus the 19-second overview video and `cargo-selective v0.2.0` cold-runner benchmarks), see
+the [Rust CI acceleration case study](benchmarks/2027-01-02-rust-ci-acceleration.md).
+
 ## How selection works
 
 - **Canonical test unit:** Each Cargo test target is keyed by its repository-relative root file
