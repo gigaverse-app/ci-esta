@@ -67,6 +67,20 @@ RUST_CACHE_ACTIONS = ("swatinem/rust-cache", "mozilla-actions/sccache-action")
 # Jobs that still run after a failed prerequisite; a gate reached only through one can miss that failure.
 RUNS_AFTER_FAILURE = re.compile(r"always\(\)|!\s*cancelled\(\)|failure\(\)")
 GATE_ACTIONS = ("re-actors/alls-green", "gigaverse-app/ci-esta/actions/validation-gate")
+_CI_ESTA_REPORTING_ACTIONS = (
+    "ci-observability",
+    "ci-observability-enrichment",
+    "learn-test-timings",
+    "publish-prometheus-snapshot",
+    "publish-shard-measurements",
+    "pytest-timings",
+    "report-bun-tests",
+    "report-cache",
+)
+_EXTERNAL_REPORTING_ACTIONS = frozenset({
+    "gigaverse-app/pytest-obligation/report",
+    "gigaverse-app/pytest-quint-connect/report",
+})
 #: An expression that reads prerequisites' outcomes: what makes a job a gate rather than ordered work.
 JUDGES_RESULTS = re.compile(r"needs\.(?:\*|[\w-]+)\.result|toJSON\(\s*needs\s*\)")
 # Planners whose output decides which entries share a runner; a matrix read from one is already packed.
@@ -490,6 +504,8 @@ class JobSummary(BaseModel):
     packed_by: str | None = None
     #: `if: always()`, `!cancelled()` or `failure()`: the job runs, and can succeed, after a prerequisite failed.
     runs_after_failure: bool = False
+    #: Uses an explicit aggregate gate action (`validation-gate` or `re-actors/alls-green`).
+    explicit_gate: bool = False
     gate_candidate: bool = False
     #: Its steps read prerequisites' results; adding a job to `needs` is what a gap fix needs then.
     judges_results: bool = False
@@ -507,8 +523,12 @@ class WorkflowSummary(BaseModel):
     outside_gate: list[str] = Field(default_factory=list)
 
     @property
+    def explicit_gates(self) -> list[JobSummary]:
+        return [job for job in self.jobs if job.explicit_gate]
+
+    @property
     def gates(self) -> list[JobSummary]:
-        return [job for job in self.jobs if job.gate_candidate]
+        return self.explicit_gates or [job for job in self.jobs if job.gate_candidate]
 
     @property
     def runs_tests(self) -> bool:
@@ -648,14 +668,46 @@ def _matrix_size(matrix: dict[str, object] | str | None) -> int | None:
     return len(combinations) if combinations is not None else None
 
 
+def _is_explicit_gate_action(uses: object) -> bool:
+    """True when ``uses:`` invokes an explicit aggregate gate action (remote or local ``./`` path)."""
+    target = normalize_uses_target(uses)
+    if target is None:
+        return False
+    return target == "re-actors/alls-green" or is_ci_esta_action(uses, "validation-gate")
+
+
+def _is_reporting_action(uses: object) -> bool:
+    """True when ``uses:`` invokes a CI reporting, observability, or timing action."""
+    if is_ci_observability_call(uses):
+        return True
+    if any(is_ci_esta_action(uses, name) for name in _CI_ESTA_REPORTING_ACTIONS):
+        return True
+    target = normalize_uses_target(uses)
+    return target in _EXTERNAL_REPORTING_ACTIONS if target is not None else False
+
+
 def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary, list[Suggestion]]:
     jobs = []
     provider_findings: list[Suggestion] = []
     planners = {job_id for job_id, job in parsed.jobs.items()
                 if any(step.uses.startswith(PACKING_ACTIONS) for step in job.steps)}
+    explicit_gate_ids = {
+        job_id
+        for job_id, job in parsed.jobs.items()
+        if any(_is_explicit_gate_action(step.uses) for step in job.steps)
+    }
+    explicit_gate_ids_lower = {job_id.lower() for job_id in explicit_gate_ids}
+    needs_by_id = {
+        job_id: ([job.needs] if isinstance(job.needs, str) else list(job.needs))
+        for job_id, job in parsed.jobs.items()
+    }
+    needs_by_id_lower = {
+        job_id.lower(): [need.lower() for need in job_needs]
+        for job_id, job_needs in needs_by_id.items()
+    }
     raw_jobs = raw.get("jobs") if isinstance(raw.get("jobs"), dict) else {}
     for job_id, job in parsed.jobs.items():
-        needs = [job.needs] if isinstance(job.needs, str) else list(job.needs)
+        needs = needs_by_id[job_id]
         commands = [command for step in job.steps if step.run for command in PYTHON_TESTS.findall(step.run)]
         commands += ["bun test" for step in job.steps
                      if BUN_TESTS.search(step.run) or step.uses.split("@", 1)[0] == BUN_RUNNER]
@@ -663,7 +715,13 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
                      if CARGO_NEXTEST.search(step.run) or step.uses.split("@", 1)[0] == CARGO_RUNNER]
         commands += ["cargo test" for step in job.steps if CARGO_TEST.search(step.run)]
         commands += ["lake build" for step in job.steps if _runs_lake_build(step.run) or _lean_action_builds(step)]
-        aggregates = any(step.uses.startswith(GATE_ACTIONS) for step in job.steps)
+        aggregates = job_id in explicit_gate_ids
+        reports_only = any(_is_reporting_action(step.uses) for step in job.steps)
+        job_id_lower = job_id.lower()
+        depends_on_explicit_gate = bool(
+            explicit_gate_ids_lower
+            and ((prerequisites(needs_by_id_lower, [job_id_lower]) - {job_id_lower}) & explicit_gate_ids_lower)
+        )
         after_failure = bool(RUNS_AFTER_FAILURE.search(str(job.condition or "")))
         # A reusable-workflow call does work of its own; `always()` there orders it (one device, one tunnel),
         # it does not aggregate.
@@ -689,7 +747,15 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
             id=job_id, name=job.name or job_id, needs=needs, matrix=matrix is not None, matrix_runner=matrix_runner,
             packed_by=packed_by,
             matrix_size=_matrix_size(matrix), test_commands=sorted(set(commands)), runs_after_failure=after_failure,
-            gate_candidate=aggregates or (after_failure and len(needs) >= 2 and not reusable_call and not commands),
+            explicit_gate=aggregates,
+            gate_candidate=aggregates or (
+                after_failure
+                and len(needs) >= 2
+                and not reusable_call
+                and not commands
+                and not reports_only
+                and not depends_on_explicit_gate
+            ),
             judges_results=aggregates or any(JUDGES_RESULTS.search(text) for text in expressions),
             runner_providers=providers,
             services=services,
@@ -1010,8 +1076,11 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
             advise("rust-cache", "Cargo workflow runs without a Rust build cache. Consider `Swatinem/rust-cache@v2` to avoid recompiling dependencies on every run.", cargo_sources or [item.source for item in cargo_runs], RUST_GUIDE)
     for flow in report.workflows:
         by_id = {job.id: job for job in flow.jobs}
+        # When explicit aggregate gates (`validation-gate` / `alls-green`) exist, check only those so
+        # downstream reporting and receipt helpers do not trigger false `gate-indirect` findings.
+        gates_to_check = flow.explicit_gates or flow.gates
         # A gate that judges through artifacts or reports cannot be fixed by `needs`; only result readers can.
-        for gate in (gate for gate in flow.gates if gate.judges_results):
+        for gate in (gate for gate in gates_to_check if gate.judges_results):
             for need in gate.needs:
                 prerequisite = by_id.get(need)
                 if prerequisite is None or not prerequisite.runs_after_failure:

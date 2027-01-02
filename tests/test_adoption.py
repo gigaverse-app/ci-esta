@@ -788,6 +788,158 @@ jobs:
     assert [entry["suggestion"]["id"] for entry in report["reviewed"]] == ["no-time-limit"]
 
 
+def test_explicit_gate_ignores_downstream_reporting_and_receipt_helpers_for_gate_indirect(tmp_path):
+    """Reporting jobs and receipt helpers alongside an explicit validation-gate must not trigger gate-indirect."""
+    write(tmp_path, ".github/workflows/ci.yml", """
+name: CI
+on: [pull_request]
+jobs:
+  guard:
+    steps: [{run: echo guard}]
+  plan:
+    needs: guard
+    if: ${{ !cancelled() }}
+    steps: [{run: echo plan}]
+  test:
+    needs: [guard, plan]
+    if: ${{ !cancelled() }}
+    steps: [{run: pytest -q}]
+  obligation-report:
+    name: Explain test guarantees
+    needs: [plan, test]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    steps:
+      - uses: gigaverse-app/pytest-obligation/report@v1
+        with:
+          test-result: ${{ needs.test.result }}
+  test-receipt:
+    name: Test pool receipt
+    needs: [plan, test]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+  gate:
+    name: Validation gate
+    needs: [guard, plan, test]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+  ci-report:
+    name: Publish final CI report
+    needs: [plan, test, gate]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/ci-observability-enrichment@v1
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+        with:
+          github-token: ${{ github.token }}
+""")
+    report = audit(tmp_path)
+    jobs = {job["id"]: job for job in report["workflows"][0]["jobs"]}
+    assert jobs["gate"]["explicit_gate"] is True
+    assert jobs["gate"]["gate_candidate"] is True
+    assert jobs["obligation-report"]["explicit_gate"] is False
+    assert jobs["obligation-report"]["gate_candidate"] is False
+    assert jobs["ci-report"]["explicit_gate"] is False
+    assert jobs["ci-report"]["gate_candidate"] is False
+    assert jobs["test-receipt"]["explicit_gate"] is False
+    assert "gate-indirect" not in {item["id"] for item in report["suggestions"]}
+
+
+def test_explicit_gate_with_real_indirect_failure_path_still_flags_gate_indirect(tmp_path):
+    """Positive control: an explicit validation-gate missing a prerequisite behind a failure-tolerant job is caught."""
+    write(tmp_path, ".github/workflows/ci.yml", """
+name: CI
+on: [pull_request]
+jobs:
+  guard:
+    steps: [{run: echo guard}]
+  plan:
+    needs: guard
+    if: ${{ !cancelled() }}
+    steps: [{run: echo plan}]
+  test:
+    needs: plan
+    if: ${{ !cancelled() }}
+    steps: [{run: pytest -q}]
+  gate:
+    name: Validation gate
+    needs: [plan, test]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+""")
+    findings = [item for item in audit(tmp_path)["suggestions"] if item["id"] == "gate-indirect"]
+    assert len(findings) == 1
+    assert "gate 'Validation gate' reaches guard only through 'plan'" in findings[0]["advice"]
+
+
+def test_custom_script_gate_without_explicit_gate_still_flags_gate_indirect(tmp_path):
+    """Positive control: custom bash gate with no explicit gate action still flags indirect failure paths."""
+    write(tmp_path, ".github/workflows/ci.yml", """
+name: CI
+on: [pull_request]
+jobs:
+  guard:
+    steps: [{run: echo guard}]
+  plan:
+    needs: guard
+    if: ${{ always() }}
+    steps: [{run: echo plan}]
+  test:
+    needs: [guard, plan]
+    steps: [{run: pytest -q}]
+  custom-gate:
+    name: Custom gate
+    needs: [plan, test]
+    if: ${{ always() }}
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+""")
+    findings = [item for item in audit(tmp_path)["suggestions"] if item["id"] == "gate-indirect"]
+    assert len(findings) == 1
+    assert "gate 'Custom gate' reaches guard only through 'plan'" in findings[0]["advice"]
+
+
+def test_ci_observability_reporting_job_without_explicit_gate_is_not_flagged_as_gate_indirect(tmp_path):
+    """Negative control: a ci-observability job in a workflow without an explicit gate is never a heuristic gate."""
+    write(tmp_path, ".github/workflows/ci.yml", """
+name: CI
+on: [pull_request]
+jobs:
+  guard:
+    steps: [{run: echo guard}]
+  plan:
+    needs: guard
+    if: ${{ !cancelled() }}
+    steps: [{run: echo plan}]
+  test:
+    needs: plan
+    if: ${{ !cancelled() }}
+    steps: [{run: pytest -q}]
+  report:
+    name: Publish CI report
+    needs: [plan, test]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        with:
+          github-token: ${{ github.token }}
+""")
+    report = audit(tmp_path)
+    jobs = {job["id"]: job for job in report["workflows"][0]["jobs"]}
+    assert jobs["report"]["gate_candidate"] is False
+    assert "gate-indirect" not in {item["id"] for item in report["suggestions"]}
+
+
 def test_adoption_excludes_cargo_doctests_from_nextest_and_unrelated_cache_from_rust_cache(tmp_path):
     write(tmp_path, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
     write(

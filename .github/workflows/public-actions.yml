@@ -9,6 +9,9 @@ permissions:
   actions: read
   checks: read
   pull-requests: read
+concurrency:
+  group: public-actions-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   select-tests:
     runs-on: ubuntu-latest
