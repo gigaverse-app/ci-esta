@@ -907,8 +907,47 @@ jobs:
     assert "gate 'Custom gate' reaches guard only through 'plan'" in findings[0]["advice"]
 
 
-def test_ci_observability_reporting_job_without_explicit_gate_is_not_flagged_as_gate_indirect(tmp_path):
-    """Negative control: a ci-observability job in a workflow without an explicit gate is never a heuristic gate."""
+@pytest.mark.parametrize(
+    "reporting_uses",
+    [
+        "gigaverse-app/ci-esta/actions/ci-observability@v1",
+        "gigaverse-app/ci-esta/actions/ci-observability-enrichment@v1",
+        "gigaverse-app/pytest-obligation/report@v1",
+    ],
+)
+def test_reporting_jobs_without_explicit_gate_are_not_flagged_as_gate_indirect(tmp_path, reporting_uses):
+    """Negative control: reporting jobs in a workflow without an explicit gate are never heuristic gates."""
+    write(tmp_path, ".github/workflows/ci.yml", f"""
+name: CI
+on: [pull_request]
+jobs:
+  guard:
+    steps: [{{run: echo guard}}]
+  plan:
+    needs: guard
+    if: ${{{{ !cancelled() }}}}
+    steps: [{{run: echo plan}}]
+  test:
+    needs: plan
+    if: ${{{{ !cancelled() }}}}
+    steps: [{{run: pytest -q}}]
+  report:
+    name: Publish CI report
+    needs: [plan, test]
+    if: ${{{{ always() && !cancelled() }}}}
+    steps:
+      - uses: {reporting_uses}
+        env:
+          TEST_RESULT: ${{{{ needs.test.result }}}}
+""")
+    report = audit(tmp_path)
+    jobs = {job["id"]: job for job in report["workflows"][0]["jobs"]}
+    assert jobs["report"]["gate_candidate"] is False
+    assert "gate-indirect" not in {item["id"] for item in report["suggestions"]}
+
+
+def test_local_validation_gate_and_transitive_post_gate_dependents_are_classified_cleanly(tmp_path):
+    """Local ./actions/validation-gate is an explicit gate and transitive post-gate jobs are never heuristic gates."""
     write(tmp_path, ".github/workflows/ci.yml", """
 name: CI
 on: [pull_request]
@@ -920,23 +959,33 @@ jobs:
     if: ${{ !cancelled() }}
     steps: [{run: echo plan}]
   test:
-    needs: plan
+    needs: [guard, plan]
     if: ${{ !cancelled() }}
     steps: [{run: pytest -q}]
-  report:
-    name: Publish CI report
-    needs: [plan, test]
+  gate:
+    name: Validation gate
+    needs: [guard, plan, test]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: ./actions/validation-gate
+        with:
+          needs: ${{ toJSON(needs) }}
+  post-gate:
+    needs: gate
+    if: ${{ always() && !cancelled() }}
+    steps: [{run: echo post-gate}]
+  notify:
+    needs: [plan, post-gate]
     if: ${{ always() && !cancelled() }}
     steps:
-      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
-        env:
-          TEST_RESULT: ${{ needs.test.result }}
-        with:
-          github-token: ${{ github.token }}
+      - run: echo "${{ needs.plan.result }}"
 """)
     report = audit(tmp_path)
     jobs = {job["id"]: job for job in report["workflows"][0]["jobs"]}
-    assert jobs["report"]["gate_candidate"] is False
+    assert jobs["gate"]["explicit_gate"] is True
+    assert jobs["gate"]["gate_candidate"] is True
+    assert jobs["notify"]["explicit_gate"] is False
+    assert jobs["notify"]["gate_candidate"] is False
     assert "gate-indirect" not in {item["id"] for item in report["suggestions"]}
 
 

@@ -68,7 +68,6 @@ RUST_CACHE_ACTIONS = ("swatinem/rust-cache", "mozilla-actions/sccache-action")
 RUNS_AFTER_FAILURE = re.compile(r"always\(\)|!\s*cancelled\(\)|failure\(\)")
 GATE_ACTIONS = ("re-actors/alls-green", "gigaverse-app/ci-esta/actions/validation-gate")
 _CI_ESTA_REPORTING_ACTIONS = (
-    "ci-observability",
     "ci-observability-enrichment",
     "learn-test-timings",
     "publish-prometheus-snapshot",
@@ -673,7 +672,7 @@ def _is_explicit_gate_action(uses: object) -> bool:
     target = normalize_uses_target(uses)
     if target is None:
         return False
-    return target == "re-actors/alls-green" or is_ci_esta_action(uses, "validation-gate")
+    return target in GATE_ACTIONS or is_ci_esta_action(uses, "validation-gate")
 
 
 def _is_reporting_action(uses: object) -> bool:
@@ -1076,11 +1075,9 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
             advise("rust-cache", "Cargo workflow runs without a Rust build cache. Consider `Swatinem/rust-cache@v2` to avoid recompiling dependencies on every run.", cargo_sources or [item.source for item in cargo_runs], RUST_GUIDE)
     for flow in report.workflows:
         by_id = {job.id: job for job in flow.jobs}
-        # When explicit aggregate gates (`validation-gate` / `alls-green`) exist, check only those so
-        # downstream reporting and receipt helpers do not trigger false `gate-indirect` findings.
-        gates_to_check = flow.explicit_gates or flow.gates
-        # A gate that judges through artifacts or reports cannot be fixed by `needs`; only result readers can.
-        for gate in (gate for gate in gates_to_check if gate.judges_results):
+        # `flow.gates` prefers explicit aggregate gates when present, falling back to heuristic
+        # candidates only when none exist; only result readers can be fixed by widening `needs`.
+        for gate in (gate for gate in flow.gates if gate.judges_results):
             for need in gate.needs:
                 prerequisite = by_id.get(need)
                 if prerequisite is None or not prerequisite.runs_after_failure:
