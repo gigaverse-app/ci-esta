@@ -11,6 +11,7 @@ import yaml
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.checkpoint import main as checkpoint_main
 from ci_esta.cli import main as cli_main
+from ci_esta.doctor import Priority, diagnose
 from ci_esta.testing.workflow_adoption import check
 
 
@@ -725,3 +726,442 @@ def test_checkpoint_cli_emits_clean_exit_code_2_on_invalid_inputs_or_workflows(
     stderr = capsys.readouterr().err
     assert expected_fragment in stderr
     assert not output.exists()
+
+
+# ---------------------------------------------------------------------------
+# 6. reuse-after-merge-starves-cache & gha-cache-in-shell (adoption + doctor)
+# ---------------------------------------------------------------------------
+
+
+def _starvation_workflow(
+    *,
+    triggers: object = None,
+    reuse_after_merge: object = "true",
+    allow_reuse: object = "OMIT",
+    job_if: str | None = "${{ !cancelled() && !fromJSON(needs.plan.outputs.reused || '{}').docker }}",
+    extra_steps: list[dict[str, object]],
+) -> dict[str, object]:
+    evidence_with: dict[str, object] = {
+        "lanes": '{"docker":"Docker"}',
+        "input-paths": '["Dockerfile","src"]',
+        "reuse-after-merge": reuse_after_merge,
+    }
+    if allow_reuse != "OMIT":
+        evidence_with["allow-reuse"] = allow_reuse
+    docker_job: dict[str, object] = {
+        "name": "Docker",
+        "needs": "plan",
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 15,
+        "steps": [
+            {"uses": "actions/checkout@v7"},
+            *extra_steps,
+            {
+                "name": "${{ needs.plan.outputs.receipt || 'No execution receipt' }}",
+                "run": "true",
+            },
+        ],
+    }
+    if job_if is not None:
+        docker_job["if"] = job_if
+    return {
+        "name": "CI",
+        "on": triggers if triggers is not None else {"pull_request": None, "push": {"branches": ["main"]}},
+        "permissions": {"actions": "read", "checks": "read", "contents": "read", "pull-requests": "read"},
+        "concurrency": {"group": "ci-${{ github.ref }}", "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"},
+        "jobs": {
+            "plan": {
+                "runs-on": "ubuntu-latest",
+                "timeout-minutes": 5,
+                "outputs": {
+                    "receipt": "${{ steps.evidence.outputs.receipt }}",
+                    "reused": "${{ steps.evidence.outputs.reused }}",
+                    "admitted-lanes": "${{ steps.evidence.outputs.admitted-lanes }}",
+                    "lanes": "${{ steps.evidence.outputs.admitted-lanes }}",
+                },
+                "steps": [
+                    {
+                        "name": "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}",
+                        "if": "github.event_name == 'pull_request'",
+                        "run": "true",
+                    },
+                    {
+                        "id": "evidence",
+                        "uses": "gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1",
+                        "with": evidence_with,
+                    },
+                ],
+            },
+            "docker": docker_job,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_to", "job_if", "triggers"),
+    [
+        # Case A1: github.event_name != 'pull_request'
+        (
+            "${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}",
+            "${{ !cancelled() && !fromJSON(needs.plan.outputs.reused || '{}').docker }}",
+            None,
+        ),
+        # Case A2: github.event_name == 'push'
+        (
+            "${{ github.event_name == 'push' && 'type=gha,mode=max,scope=app' || '' }}",
+            "${{ fromJSON(needs.plan.outputs.admitted-lanes).docker }}",
+            None,
+        ),
+        # Case A3: github.ref == 'refs/heads/main'
+        (
+            "${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}",
+            "${{ fromJSON(needs.plan.outputs.lanes).docker }}",
+            None,
+        ),
+        # Case A4: compound push + ref with bracketed output guard
+        (
+            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}",
+            "${{ fromJSON(needs.plan.outputs['admitted-lanes']).docker }}",
+            None,
+        ),
+        # Case A5: push-only cache-to still starves even when workflow also has a schedule trigger
+        (
+            "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}",
+            "${{ !cancelled() && !fromJSON(needs.plan.outputs.reused || '{}').docker }}",
+            {"pull_request": None, "push": {"branches": ["main"]}, "schedule": [{"cron": "0 3 * * *"}]},
+        ),
+        # Case A6: multiline YAML expression
+        (
+            "${{\n  github.event_name != 'pull_request'\n  && 'type=gha,mode=max'\n  || ''\n}}\n",
+            "${{ !cancelled() && !fromJSON(needs.plan.outputs.reused || '{}').docker }}",
+            None,
+        ),
+    ],
+)
+def test_reuse_after_merge_starves_cache_flags_docker_build_push_cache_to(
+    tmp_path: Path,
+    cache_to: str,
+    job_if: str,
+    triggers: object,
+) -> None:
+    doc = _starvation_workflow(
+        triggers=triggers,
+        job_if=job_if,
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {"context": ".", "cache-from": "type=gha", "cache-to": cache_to},
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    report = inspect_adoption(tmp_path)
+    matches = [item for item in report.suggestions if item.id == "reuse-after-merge-starves-cache"]
+    assert len(matches) == 1
+    assert matches[0].evidence == [".github/workflows/ci.yml"]
+    assert "'docker'" in matches[0].advice
+    assert "docker-stage-key@v1" in matches[0].advice
+    assert "promote-merged-pr-timings" in matches[0].advice
+
+
+@pytest.mark.parametrize(
+    ("save_if", "triggers"),
+    [
+        ("github.event_name != 'pull_request'", None),
+        ("github.event_name == 'push'", None),
+        ("github.ref == 'refs/heads/main'", None),
+        ("${{ github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}", None),
+        ("github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'", None),
+        ("!(github.event_name == 'pull_request')", None),
+        (
+            "github.event_name == 'push'",
+            {"pull_request": None, "push": {"branches": ["main"]}, "schedule": [{"cron": "0 3 * * *"}]},
+        ),
+    ],
+)
+def test_reuse_after_merge_starves_cache_flags_actions_cache_save(
+    tmp_path: Path,
+    save_if: str,
+    triggers: object,
+) -> None:
+    doc = _starvation_workflow(
+        triggers=triggers,
+        extra_steps=[
+            {
+                "if": save_if,
+                "uses": "actions/cache/save@v5",
+                "with": {"path": "/tmp/cache", "key": "app-v1"},
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "reuse-after-merge-starves-cache"]
+    assert len(matches) == 1
+    assert "'docker'" in matches[0].advice
+
+
+@pytest.mark.parametrize(
+    ("kwargs",),
+    [
+        # reuse-after-merge is not 'true'
+        (
+            {
+                "reuse_after_merge": "false",
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+                    }
+                ],
+            },
+        ),
+        # allow-reuse is 'false'
+        (
+            {
+                "allow_reuse": "false",
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+                    }
+                ],
+            },
+        ),
+        # Job is NOT gated by the lane planner (always runs on push to main)
+        (
+            {
+                "job_if": None,
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+                    }
+                ],
+            },
+        ),
+        # Conditional base-stage key runs on PR misses (exact docker-stage-key recipe)
+        (
+            {
+                "extra_steps": [
+                    {
+                        "id": "base-key",
+                        "uses": "gigaverse-app/ci-esta/actions/docker-stage-key@v1",
+                        "with": {"targets": "runtime-base\nruntime-on\ncli", "prefix": "docker-base-warm"},
+                    },
+                    {
+                        "id": "base-warm",
+                        "uses": "actions/cache/restore@v5",
+                        "with": {
+                            "path": "/tmp/docker-base-warm",
+                            "key": "${{ steps.base-key.outputs.key }}",
+                            "lookup-only": True,
+                        },
+                    },
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {
+                            "cache-from": "type=gha,scope=app-base",
+                            "cache-to": "${{ steps.base-warm.outputs.cache-hit != 'true' && 'type=gha,mode=max,scope=app-base' || '' }}",
+                        },
+                    },
+                    {
+                        "if": "steps.base-warm.outputs.cache-hit != 'true'",
+                        "uses": "actions/cache/save@v5",
+                        "with": {"path": "/tmp/docker-base-warm", "key": "${{ steps.base-key.outputs.key }}"},
+                    },
+                ],
+            },
+        ),
+        # push OR base-stage miss also warms on PRs
+        (
+            {
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {
+                            "cache-to": "${{ (github.event_name == 'push' || steps.base-warm.outputs.cache-hit != 'true') && 'type=gha,mode=max' || '' }}"
+                        },
+                    }
+                ],
+            },
+        ),
+        # push OR schedule runs on schedule
+        (
+            {
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {
+                            "cache-to": "${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'type=gha,mode=max' || '' }}"
+                        },
+                    },
+                    {
+                        "if": "github.event_name == 'push' || github.event_name == 'schedule'",
+                        "uses": "actions/cache/save@v5",
+                        "with": {"path": "/tmp/cache", "key": "app-v1"},
+                    },
+                ],
+            },
+        ),
+        # Non-empty fallback still writes cache on PRs
+        (
+            {
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {
+                            "cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || 'type=gha,mode=min' }}"
+                        },
+                    }
+                ],
+            },
+        ),
+        # Unconditional cache-to writes on PRs
+        (
+            {
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "type=gha,mode=max"},
+                    }
+                ],
+            },
+        ),
+        # github.event_name != 'pull_request' with a schedule trigger warms on schedule
+        (
+            {
+                "triggers": {"pull_request": None, "push": {"branches": ["main"]}, "schedule": [{"cron": "0 3 * * *"}]},
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}"},
+                    },
+                    {
+                        "if": "github.event_name != 'pull_request'",
+                        "uses": "actions/cache/save@v5",
+                        "with": {"path": "/tmp/cache", "key": "app-v1"},
+                    },
+                ],
+            },
+        ),
+        # Dedicated scheduled/manual cache-warmer workflow
+        (
+            {
+                "triggers": {"schedule": [{"cron": "0 3 * * *"}], "workflow_dispatch": None},
+                "extra_steps": [
+                    {
+                        "uses": "docker/build-push-action@v6",
+                        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_reuse_after_merge_starves_cache_has_zero_false_positives(
+    tmp_path: Path,
+    kwargs: dict[str, object],
+) -> None:
+    doc = _starvation_workflow(**kwargs)
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    ids = {item.id for item in inspect_adoption(tmp_path).suggestions}
+    assert "reuse-after-merge-starves-cache" not in ids
+
+
+def test_doctor_surfaces_gha_cache_in_shell_and_reuse_after_merge_starves_cache_as_high(
+    tmp_path: Path,
+) -> None:
+    doc = _starvation_workflow(
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {
+                    "cache-from": "type=gha",
+                    "cache-to": "${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}",
+                },
+            },
+            {"run": "docker buildx build --cache-from type=gha ."},
+        ]
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    report = diagnose(tmp_path)
+    by_id = {item.id: item for item in report.findings}
+    assert "gha-cache-in-shell" in by_id
+    assert by_id["gha-cache-in-shell"].priority is Priority.HIGH
+    assert "reuse-after-merge-starves-cache" in by_id
+    assert by_id["reuse-after-merge-starves-cache"].priority is Priority.HIGH
+
+
+def test_reuse_after_merge_starves_cache_handles_case_insensitive_planner_id_and_disabled_step(
+    tmp_path: Path,
+) -> None:
+    doc = _starvation_workflow(
+        extra_steps=[
+            {
+                "if": "${{ false }}",
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+            }
+        ]
+    )
+    # Disabled step should not trigger.
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # Mixed-case planner job ID referenced in lowercase `needs.plan.outputs.reused` should still trigger.
+    jobs = doc["jobs"]
+    assert isinstance(jobs, dict)
+    jobs["Plan"] = jobs.pop("plan")
+    jobs["docker"]["needs"] = "Plan"
+    jobs["docker"]["steps"][1] = {
+        "uses": "docker/build-push-action@v6",
+        "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+    }
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+def test_reuse_after_merge_starves_cache_ref_name_dispatch_and_push_override(tmp_path: Path) -> None:
+    # `github.ref_name == 'main'` is also starved under reuse-after-merge.
+    ref_name_doc = _starvation_workflow(
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.ref_name == 'main' && 'type=gha,mode=max' || '' }}"},
+            }
+        ]
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(ref_name_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # `(push || workflow_dispatch)` without schedule is still starved on normal PR->merge cycles.
+    dispatch_doc = _starvation_workflow(
+        triggers={"pull_request": None, "push": {"branches": ["main"]}, "workflow_dispatch": None},
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {
+                    "cache-to": "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max' || '' }}"
+                },
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(dispatch_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+    # Job that explicitly opts out of post-merge skipping via `github.event_name == 'push' || ...` is NOT starved.
+    push_override_doc = _starvation_workflow(
+        job_if="${{ github.event_name == 'push' || fromJSON(needs.plan.outputs.lanes).docker }}",
+        extra_steps=[
+            {
+                "uses": "docker/build-push-action@v6",
+                "with": {"cache-to": "${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}"},
+            }
+        ],
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(push_override_doc, sort_keys=False))
+    assert "reuse-after-merge-starves-cache" not in {item.id for item in inspect_adoption(tmp_path).suggestions}

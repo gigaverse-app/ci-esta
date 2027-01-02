@@ -87,8 +87,14 @@ from typing import Protocol, TypeVar
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from ci_esta.testing.gha_expressions import unwrap_expression
-from ci_esta.workflow_contracts import is_ci_esta_action, missing_job_permissions
+from ci_esta.workflow_contracts import (
+    is_ci_esta_action,
+    missing_job_permissions,
+    split_top_level_operator,
+    strip_outer_parens,
+    strip_quoted_literals,
+    unwrap_expression,
+)
 from ci_esta.workflow_graph import job_needs
 
 
@@ -455,68 +461,6 @@ class ImplicitSuccessJob(_WorkflowJob):
     skipped_ancestors: tuple[str, ...]
 
 
-def _iter_unquoted(text: str) -> Iterable[tuple[int, str, int]]:
-    """Yield ``(index, char, paren_depth)`` for characters outside single-quoted GHA strings."""
-    depth = 0
-    for i, ch in enumerate(_strip_quoted_literals(text)):
-        if ch.isspace():
-            continue
-        if ch == "(":
-            depth += 1
-            yield i, ch, depth
-        elif ch == ")":
-            yield i, ch, depth
-            if depth > 0:
-                depth -= 1
-        else:
-            yield i, ch, depth
-
-
-def _strip_quoted_literals(text: str) -> str:
-    """Mask literal data, including escaped apostrophes, without shifting offsets."""
-    return re.sub(r"'(?:[^']|'')*'", lambda match: " " * len(match[0]), text)
-
-
-def _strip_outer_parens(expr: str) -> str:
-    text = expr.strip()
-    while text.startswith("(") and text.endswith(")"):
-        closes_at_end = False
-        for index, ch, depth in _iter_unquoted(text):
-            if ch == ")" and depth == 1:
-                closes_at_end = index == len(text) - 1
-                break
-        if not closes_at_end:
-            break
-        text = text[1:-1].strip()
-    return text
-
-
-def _top_level_and_clauses(expr: str) -> list[str]:
-    """Return flattened top-level ``&&`` clauses, refusing to split across ``||``."""
-    text = _strip_outer_parens(unwrap_expression(expr))
-    and_positions: list[int] = []
-    skip_until = -1
-    for index, _ch, depth in _iter_unquoted(text):
-        if index < skip_until or depth != 0:
-            continue
-        two = text[index : index + 2]
-        if two == "||":
-            # `||` has lower precedence than `&&`, so no single conjunct is required.
-            return [text]
-        if two == "&&":
-            and_positions.append(index)
-            skip_until = index + 2
-    if not and_positions:
-        return [text]
-    clauses: list[str] = []
-    start = 0
-    for pos in and_positions:
-        clauses.extend(_top_level_and_clauses(text[start:pos]))
-        start = pos + 2
-    clauses.extend(_top_level_and_clauses(text[start:]))
-    return clauses
-
-
 def _requires_need_success(condition: str, need_id: str) -> bool:
     """True when ``condition`` unconditionally requires ``needs.<need_id>.result == 'success'``."""
     escaped = re.escape(need_id)
@@ -524,7 +468,10 @@ def _requires_need_success(condition: str, need_id: str) -> bool:
         rf"^(?:needs\.{escaped}\.result\s*==\s*'success'|'success'\s*==\s*needs\.{escaped}\.result)$",
         re.IGNORECASE,
     )
-    return any(pattern.fullmatch(_strip_outer_parens(clause)) for clause in _top_level_and_clauses(condition))
+    return any(
+        pattern.fullmatch(strip_outer_parens(clause))
+        for clause in split_top_level_operator(condition, "&&")
+    )
 
 
 def _job_can_skip(job: dict[object, object]) -> bool:
@@ -533,13 +480,13 @@ def _job_can_skip(job: dict[object, object]) -> bool:
         return False
     if isinstance(condition, bool):
         return not condition
-    text = _strip_outer_parens(unwrap_expression(str(condition)))
+    text = strip_outer_parens(unwrap_expression(str(condition)))
     return bool(text) and not _NON_SKIPPING_CONDITION.fullmatch(text)
 
 
 def _job_allows_skipped_ancestor(job: dict[object, object]) -> bool:
     condition = job.get("if")
-    return isinstance(condition, str) and bool(_ALLOWS_SKIPPED_ANCESTOR.search(_strip_quoted_literals(condition)))
+    return isinstance(condition, str) and bool(_ALLOWS_SKIPPED_ANCESTOR.search(strip_quoted_literals(condition)))
 
 
 def _job_has_implicit_success(job: dict[object, object]) -> bool:
@@ -551,8 +498,8 @@ def _job_has_implicit_success(job: dict[object, object]) -> bool:
         return condition
     if not isinstance(condition, str):
         return False
-    expr = _strip_outer_parens(unwrap_expression(condition))
-    return expr.lower() != "false" and not _STATUS_FUNCTION.search(_strip_quoted_literals(expr))
+    expr = strip_outer_parens(unwrap_expression(condition))
+    return expr.lower() != "false" and not _STATUS_FUNCTION.search(strip_quoted_literals(expr))
 
 
 def find_implicit_success_in_workflow(workflow: str, document: WorkflowDocument) -> list[ImplicitSuccessJob]:

@@ -1,6 +1,6 @@
 # Remove waste that the workflow file shows
 
-`ci-esta adoption --root .` also reads your workflow files for four causes of
+`ci-esta adoption --root .` also reads your workflow files for five causes of
 wasted runner time. They apply to any language and test runner, and need no
 CI-esta action:
 
@@ -10,6 +10,7 @@ CI-esta action:
 | `push-and-pull-request` | A push to a pull request's branch starts the workflow twice | Limit `push` to the default branch, and the tags and branches that need it |
 | `no-time-limit` | Jobs without `timeout-minutes`, which GitHub stops only after 6 hours | Set about twice the longest time the job takes |
 | `install-without-cache` | A step installs dependencies and no step restores a cache | Turn on the setup action's cache, or use a [CI-esta cache action](environment-cache.md) |
+| `gha-cache-in-shell` | A `run:` step calls `docker build`/`buildx` with `type=gha` without exposing the Actions cache runtime env | Switch to `docker/build-push-action` or add `crazy-max/ghaction-github-runtime` earlier in the same job |
 
 The command reads files only. It does not know how often a problem happened or
 what it cost, so [measure completed runs](ci-optimization.md#investigate-many-runs)

@@ -10,6 +10,8 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
+from ci_esta.workflow_contracts import normalize_uses_target, unwrap_expression
+
 WORKFLOWS = ".github/workflows/"
 PULLS = ("pull_request", "pull_request_target")
 #: A concurrency group that names one run or one commit never holds a newer push.
@@ -41,6 +43,28 @@ GLOBAL_INSTALL = re.compile(r" (?:-g|--global(?:=true)?|--location[= ]global)(?:
 _DEPLOY_OR_PUBLISH_JOB = re.compile(r"(?:^|[^a-z0-9])(deploy|publish)(?:[^a-z0-9]|$)", re.IGNORECASE)
 _RELEASE_JOB = re.compile(r"(?:^|[^a-z0-9])release(?:[^a-z0-9]|$)", re.IGNORECASE)
 _VERIFICATION_JOB = re.compile(r"(?:^|[^a-z0-9])(test|tests|verify|check|lint|scope|audit)(?:[^a-z0-9]|$)", re.IGNORECASE)
+
+_GHA_RUNTIME_ACTION = "crazy-max/ghaction-github-runtime"
+_GHA_CACHE_ENV_VARS = frozenset({"ACTIONS_RESULTS_URL", "ACTIONS_CACHE_URL"})
+_SHELL_ENV_PREFIX = r'(?:\w+=(?:"[^"]*"|\'[^\']*\'|\S*)\s+)*'
+_SHELL_CMD_PREFIX = (
+    r"^(?:\(\s*)*"
+    r"(?:(?:env|sudo)\s+(?:-[A-Za-z-]+\s+)*)?"
+    + _SHELL_ENV_PREFIX
+)
+_DOCKER_BUILD = re.compile(
+    _SHELL_CMD_PREFIX + r"docker\s+(?:--?[A-Za-z-]+(?:=\S+|\s+(?!buildx?\b)\S+)?\s+)*buildx?\b"
+)
+_GHA_CACHE_FLAG = re.compile(r"\bcache-(?:from|to)\b")
+_GHA_CACHE_TYPE = re.compile(r"(?:^|[\s,='\"])type=gha(?:$|[\s,'\";])")
+_GHA_ENV_NAME = re.compile(r"\bACTIONS_(?:RESULTS|CACHE)_URL\b")
+_GHA_ENV_PERSISTENT_EXPORT = re.compile(
+    r"^(?:export\s+" + _SHELL_ENV_PREFIX + r"ACTIONS_(?:RESULTS|CACHE)_URL(?:\s*=|\b))"
+)
+_GHA_ENV_INLINE_ASSIGN = re.compile(
+    r"^(?:\(\s*)*(?:env\s+)?" + _SHELL_ENV_PREFIX + r"ACTIONS_(?:RESULTS|CACHE)_URL="
+)
+_GHA_ENV_EXPORT_JS = re.compile(r"exportVariable\s*\(\s*['\"]ACTIONS_(?:RESULTS|CACHE)_URL['\"]")
 
 
 @dataclass(frozen=True)
@@ -87,6 +111,21 @@ def workflow_waste(documents: Mapping[str, object]) -> Iterator[Waste]:
                         f"{source}: {_quoted(uncached)} install{'s' if len(uncached) == 1 else ''} dependencies and no step "
                         "restores a cache. Measure the install step first: a short one gains little. Leave out jobs that "
                         "publish or deploy, because a cache can carry changed files into a release.")
+        workflow_env = _mapping(document.get("env"))
+        gha_in_shell = [
+            name for name, job in jobs.items()
+            if _uses_gha_cache_in_shell(job, workflow_env)
+        ]
+        if gha_in_shell:
+            yield Waste(
+                "gha-cache-in-shell",
+                source,
+                f"{source}: {_quoted(gha_in_shell)} run{'s' if len(gha_in_shell) == 1 else ''} `docker build`/`docker buildx` "
+                "with `type=gha` cache in a shell `run:` step without exposing the Actions cache runtime environment. "
+                "GitHub Actions does not inject `ACTIONS_RESULTS_URL`/`ACTIONS_RUNTIME_TOKEN` into `run:` steps, so "
+                "`type=gha` silently exits 0 with 0% cache hits/exports. Switch to `docker/build-push-action` or add "
+                "`crazy-max/ghaction-github-runtime` earlier in the same job.",
+            )
 
 
 def _mapping(value: object) -> dict:
@@ -239,3 +278,149 @@ def _joined(script: str) -> str:
         continues = (len(line) - len(line.rstrip("\\"))) % 2 == 1 and not INLINE_COMMENT.search(line)
         pieces.append(line[:-1] + " " if continues else line + "\n")
     return "".join(pieces)
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Strip an unquoted shell `# ...` comment from one line."""
+    quote: str | None = None
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (index == 0 or line[index - 1].isspace()):
+            return line[:index]
+    return line
+
+
+def _has_gha_cache_env(env: object) -> bool:
+    """True when an ``env:`` mapping defines a non-empty ``ACTIONS_RESULTS_URL`` or ``ACTIONS_CACHE_URL``."""
+    if not isinstance(env, dict):
+        return False
+    return any(
+        str(key) in _GHA_CACHE_ENV_VARS and value is not None and str(value).strip() != ""
+        for key, value in env.items()
+    )
+
+
+def _exports_gha_env_to_later_steps(step: dict) -> bool:
+    """True when a step exposes ``ACTIONS_RESULTS_URL`` / ``ACTIONS_CACHE_URL`` to subsequent steps."""
+    if normalize_uses_target(step.get("uses")) == _GHA_RUNTIME_ACTION:
+        return True
+    run_text = step.get("run")
+    if isinstance(run_text, str) and run_text:
+        uncommented = "\n".join(_strip_inline_comment(line) for line in _joined(run_text).splitlines())
+        if _GHA_ENV_NAME.search(uncommented) and "GITHUB_ENV" in uncommented:
+            return True
+    inputs = step.get("with")
+    if isinstance(inputs, dict):
+        script = inputs.get("script")
+        if isinstance(script, str) and (
+            _GHA_ENV_EXPORT_JS.search(script)
+            or (_GHA_ENV_NAME.search(script) and "GITHUB_ENV" in script)
+        ):
+            return True
+    return False
+
+
+def _split_shell_commands(line: str) -> list[str]:
+    """Split one uncommented shell line on unquoted ``;``, ``&&``, ``||``, and ``|`` separators."""
+    parts: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    index = 0
+    length = len(line)
+    while index < length:
+        ch = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            continue
+        if ch == ";":
+            parts.append(line[start:index])
+            start = index + 1
+            index += 1
+            continue
+        if ch in ("&", "|") and index + 1 < length and line[index + 1] == ch:
+            parts.append(line[start:index])
+            start = index + 2
+            index += 2
+            continue
+        if ch == "|":
+            parts.append(line[start:index])
+            start = index + 1
+            index += 1
+            continue
+        index += 1
+    parts.append(line[start:])
+    return parts
+
+
+def _run_uses_gha_docker_cache_without_env(script: str) -> bool:
+    """True when a ``run:`` script invokes ``docker build``/``buildx`` with ``type=gha`` without exporting cache env."""
+    step_exports_env = False
+    for raw_line in _joined(script).splitlines():
+        cleaned = _strip_inline_comment(raw_line)
+        for part in _split_shell_commands(cleaned):
+            command = " ".join(part.split())
+            if not command:
+                continue
+            if _GHA_ENV_PERSISTENT_EXPORT.search(command):
+                step_exports_env = True
+            if step_exports_env or _GHA_ENV_INLINE_ASSIGN.search(command):
+                continue
+            if (
+                _DOCKER_BUILD.match(command)
+                and _GHA_CACHE_FLAG.search(command)
+                and _GHA_CACHE_TYPE.search(command)
+            ):
+                return True
+    return False
+
+
+def _uses_gha_cache_in_shell(job: dict, workflow_env: dict) -> bool:
+    """True when a job runs ``docker build``/``buildx`` with ``type=gha`` in ``run:`` without runtime cache env."""
+    if _has_gha_cache_env(workflow_env) or _has_gha_cache_env(job.get("env")):
+        return False
+    has_runtime_env = False
+    for step in _items(job.get("steps")):
+        if not isinstance(step, dict):
+            continue
+        if unwrap_expression(str(step.get("if", ""))).lower() == "false":
+            continue
+        if has_runtime_env:
+            return False
+        run_text = step.get("run")
+        if (
+            isinstance(run_text, str)
+            and run_text
+            and not _has_gha_cache_env(step.get("env"))
+            and _run_uses_gha_docker_cache_without_env(run_text)
+        ):
+            return True
+        if _exports_gha_env_to_later_steps(step):
+            has_runtime_env = True
+    return False

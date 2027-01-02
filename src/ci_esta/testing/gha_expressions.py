@@ -25,6 +25,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from ci_esta.workflow_contracts import unwrap_expression
+
 Context = dict[str, Any]
 _STATUS_FUNCTIONS = frozenset({"always", "success", "failure", "cancelled"})
 
@@ -242,14 +244,6 @@ class _Parser:
         if self.peek()[0] != "end":
             raise ValueError(f"trailing tokens from {self.peek()!r}")
         return val
-
-
-def unwrap_expression(expr: str) -> str:
-    """Remove an optional GitHub expression wrapper and surrounding whitespace."""
-    stripped = expr.strip()
-    if stripped.startswith("${{") and stripped.endswith("}}"):
-        return stripped[3:-2].strip()
-    return stripped
 
 
 def status_functions(expr: str) -> frozenset[str]:

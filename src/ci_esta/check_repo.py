@@ -7,8 +7,9 @@ by composing the canonical owners rather than reimplementing checks:
    ``actions/release-scope`` wiring defects.
 2. ``ci_esta.adoption.inspect()`` — concrete broken wiring findings (permissions,
    sticky concurrency, indirect gates, missing receipts/ownership markers, path-list
-   gaps, release refresh races, duplicate push+PR triggers), plus stale reviews and
-   missing cancel rules when ``strict=True``.
+   gaps, release refresh races, duplicate push+PR triggers, ``type=gha`` Docker cache
+   in shell ``run:`` steps), plus stale reviews, missing cancel rules, and
+   ``reuse-after-merge`` cache starvation when ``strict=True``.
 3. ``ci_esta.testing.workflow_adoption.check()`` — auto-discovered workflows using
    ``validation-gate`` without ``required:`` mode (skipped gracefully when the optional
    ``selection`` extra is not installed).
@@ -61,11 +62,17 @@ BLOCKING_ADOPTION_IDS: frozenset[str] = frozenset(
         "path-list-gap",
         "release-refresh-timing",
         "push-and-pull-request",
+        "gha-cache-in-shell",
     }
 )
 
 #: Additional adoption suggestion IDs enforced when ``strict=True``.
-STRICT_ADOPTION_IDS: frozenset[str] = frozenset({"no-cancel-rule"})
+STRICT_ADOPTION_IDS: frozenset[str] = frozenset(
+    {
+        "no-cancel-rule",
+        "reuse-after-merge-starves-cache",
+    }
+)
 
 _ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 _EXTERNAL_LANE_PLANNERS = frozenset({"gigaverse-app/pytest-selective/actions/plan-lanes"})
@@ -772,7 +779,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Also fail on stale .github/ci-esta-reviewed.yaml entries and workflows missing concurrency cancellation",
+        help=(
+            "Also fail on stale .github/ci-esta-reviewed.yaml entries, workflows missing "
+            "concurrency cancellation, and reuse-after-merge cache starvation"
+        ),
     )
     parser.add_argument(
         "--ignore",
