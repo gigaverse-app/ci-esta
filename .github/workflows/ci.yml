@@ -115,6 +115,7 @@ jobs:
   plan:
     name: Evidence plan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       receipt: ${{ steps.evidence.outputs.receipt || '' }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
@@ -278,6 +279,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').tests)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/setup-cached-uv
@@ -286,16 +288,40 @@ jobs:
       - name: Install the Python 3.14 source-parser runtime
         run: |
           uv python install 3.14
-          echo "$(dirname "$(uv python find 3.14)")" >> "$GITHUB_PATH"
+          dirname "$(uv python find 3.14)" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - name: Resolve previous test failures
+        id: previous-failures
+        uses: ./actions/resolve-previous-failures
+        with:
+          artifact-pattern: pytest-results-py311
+          junit-pattern: '**/junit*.xml'
+          test-files: pytest
+          max-files: '25'
+      - name: Run previous failures first
+        if: ${{ steps.previous-failures.outputs.has-failures == 'true' }}
+        run: uv run --locked ci-esta-pytest canary-run "$PREVIOUS_FAILURES_FILE" -- -q --junitxml=junit-canary.xml && rm -f junit-canary.xml
+        env:
+          PREVIOUS_FAILURES_FILE: ${{ steps.previous-failures.outputs.failures-file }}
+          CI_REQUIRE_CARGO_NEXTEST: '1'
       - run: uv run --locked pytest-selective execute-plan -- -q -n 4 --dist=worksteal --junitxml=junit.xml
         env:
           CI_PLANNER_RESULT: ${{ needs.plan.result }}
           CI_TEST_MODE: ${{ needs.plan.outputs.mode }}
           CI_TEST_FILES: ${{ needs.plan.outputs.files }}
           CI_REQUIRE_CARGO_NEXTEST: '1'
+      - name: Upload JUnit results
+        if: ${{ !cancelled() && hashFiles('junit*.xml') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-results-py311
+          path: junit*.xml
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: ./actions/learn-test-timings
         if: ${{ hashFiles('junit.xml') != '' }}
         with:
@@ -309,6 +335,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').compat)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/setup-cached-uv
@@ -336,6 +363,7 @@ jobs:
     needs: [plan, tests, compat, contracts, quality, quint]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/validation-gate
@@ -352,6 +380,7 @@ jobs:
     # unaffected or strict version-only release runs.
     if: ${{ !cancelled() && (needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').quint) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').quint)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: write
@@ -382,6 +411,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result != 'success' || (toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tests) != 'false' && !fromJSON(needs.plan.outputs.reused || '{}').contracts)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/setup-cached-uv
@@ -403,13 +433,38 @@ jobs:
     needs: plan
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: ./actions/setup-cached-uv
         with:
           python-version: '3.14'
       - run: uv run ruff check .
       - run: uv run lint-imports --config importlinter.toml --no-cache
+      - name: Collect changed CI files
+        id: ci-changes
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+        uses: ./actions/collect-ci-changes
+        with:
+          ci-paths: |
+            .github
+            actions
+            scripts/ci
+      - name: Lint changed CI workflows, actions, and shell scripts
+        if: >-
+          ${{ (github.event_name == 'pull_request' || github.event_name == 'push') &&
+              (steps.ci-changes.outputs.workflow-files != '' ||
+               steps.ci-changes.outputs.action-files != '' ||
+               steps.ci-changes.outputs.shell-files != '') }}
+        uses: ./actions/lint-ci-code
+        with:
+          action-files: ${{ steps.ci-changes.outputs.action-files }}
+          workflow-files: ${{ steps.ci-changes.outputs.workflow-files }}
+          shell-files: ${{ steps.ci-changes.outputs.shell-files }}
+          base-sha: ${{ steps.ci-changes.outputs.base-sha }}
+          head-sha: ${{ github.sha }}
       - name: Verify release version consistency
         if: ${{ needs.plan.outputs.release-only == 'true' || needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').package }}
         env:
