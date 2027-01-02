@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.58.1](https://github.com/gigaverse-app/ci-esta/compare/v1.58.0...v1.58.1) (2027-01-02)
+
+
+### Bug fixes
+
+* **adoption,observability:** block planner-job display-name mismatches and show completed icons on work rows ([#448](https://github.com/gigaverse-app/ci-esta/issues/448)) ([15bca74](https://github.com/gigaverse-app/ci-esta/commit/15bca74873c6ff38cc749093cbb2ea5f6a423457))
+
+
+### Documentation
+
+* **benchmarks:** add Rust CI acceleration case study and promo video ([#447](https://github.com/gigaverse-app/ci-esta/issues/447)) ([31a9a80](https://github.com/gigaverse-app/ci-esta/commit/31a9a80fd7b07fc7e6af532f3807d88284548d16))
+
 ## [1.58.0](https://github.com/gigaverse-app/ci-esta/compare/v1.57.0...v1.58.0) (2027-01-02)
 
 
