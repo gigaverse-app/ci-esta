@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -153,6 +154,28 @@ def extract_package_targets(
             )
         )
     return targets, build_script
+
+
+def workspace_owns_member(workspace_doc: Mapping[str, object], rel_member: str) -> bool:
+    """Whether a `[workspace]` table includes `rel_member` (neither excluded nor omitted from `members`)."""
+    workspace = workspace_doc.get("workspace")
+    if not isinstance(workspace, dict):
+        return False
+    clean = rel_member.strip("/")
+    exclude = workspace.get("exclude")
+    if isinstance(exclude, list):
+        for pattern in exclude:
+            if isinstance(pattern, str):
+                norm = pattern.strip("/")
+                if fnmatch.fnmatchcase(clean, norm) or clean == norm or clean.startswith(f"{norm}/"):
+                    return False
+    members = workspace.get("members")
+    if isinstance(members, list):
+        return any(
+            isinstance(pattern, str) and fnmatch.fnmatchcase(clean, pattern.strip("/"))
+            for pattern in members
+        )
+    return True
 
 
 def discover_cargo_manifests(repo: Path) -> tuple[Path, ...]:

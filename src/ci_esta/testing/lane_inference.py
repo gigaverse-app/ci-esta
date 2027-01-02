@@ -14,7 +14,6 @@ collects runs every lane, as a reviewed lane file would until its fingerprints w
 from __future__ import annotations
 
 import configparser
-import fnmatch
 import json
 import posixpath
 import re
@@ -31,9 +30,9 @@ from pytest_selective.impact_models import GitTree, ImpactConfig
 from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 
 from ci_esta.git import git
-from ci_esta.testing.cargo_targets import CARGO_TEST_COMMAND
+from ci_esta.testing.cargo_targets import CARGO_TEST_COMMAND, workspace_owns_member
 from ci_esta.testing.lane_rules import Rule, effective
-from ci_esta.workflow_graph import ALL, WorkflowGraph, command_context, inside, joined
+from ci_esta.workflow_graph import ALL, WorkflowGraph, command_context, inside, join_shell_lines, joined
 
 #: The words that start a test command, and the arguments after them that are paths.
 TEST_COMMAND = re.compile(
@@ -137,33 +136,6 @@ def line_roots(line: str, directory: str | None, graph: WorkflowGraph, repo: Pat
     return []
 
 
-def _workspace_owns_member(workspace_doc: dict[str, object], rel_member: str) -> bool:
-    """Whether a `[workspace]` table includes `rel_member` (neither excluded nor omitted from `members`)."""
-    workspace = workspace_doc.get("workspace")
-    if not isinstance(workspace, dict):
-        return False
-    clean = rel_member.strip("/")
-    exclude = workspace.get("exclude")
-    if isinstance(exclude, list):
-        for pattern in exclude:
-            if isinstance(pattern, str):
-                norm = pattern.strip("/")
-                if fnmatch.fnmatchcase(clean, norm) or clean == norm or clean.startswith(f"{norm}/"):
-                    return False
-    members = workspace.get("members")
-    if isinstance(members, list):
-        return any(
-            isinstance(pattern, str) and fnmatch.fnmatchcase(clean, pattern.strip("/"))
-            for pattern in members
-        )
-    return True
-
-
-def _join_continued_lines(text: str) -> list[str]:
-    """Join shell backslash line continuations before splitting into logical command lines."""
-    return text.replace("\\\r\n", " ").replace("\\\n", " ").splitlines()
-
-
 def _cargo_root_for_command(line: str, directory: str | None, graph: WorkflowGraph) -> str:
     """Cargo workspace root for a command executed in `directory`, respecting excluded nested workspaces."""
     files = graph.files
@@ -188,7 +160,7 @@ def _cargo_root_for_command(line: str, directory: str | None, graph: WorkflowGra
                 if nearest == current:
                     return current
                 rel_nearest = nearest if current == "." else posixpath.relpath(nearest, current)
-                return current if _workspace_owns_member(doc, rel_nearest) else nearest
+                return current if workspace_owns_member(doc, rel_nearest) else nearest
         if current == ".":
             break
         parent = posixpath.dirname(current)
@@ -209,7 +181,7 @@ def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, ne
             None,
         )
         if script is not None:
-            for inner in _join_continued_lines(graph.text(script) or ""):
+            for inner in join_shell_lines(graph.text(script) or ""):
                 if found := _cargo_line_roots(inner, directory, graph, nested=True):
                     return found
     return []
@@ -224,7 +196,7 @@ def _cargo_lane_claims(graph: WorkflowGraph) -> dict[str, tuple[set[str], list[s
         found: set[str] = set()
         evidence: list[str] = []
         for command, directory in graph.commands(path, name):
-            for line in _join_continued_lines(command):
+            for line in join_shell_lines(command):
                 if named := _cargo_line_roots(line, directory, graph):
                     found.update(named)
                     evidence.append(f"cargo roots {', '.join(named)} from {path}#{name}: `{line.strip()}`")
@@ -239,6 +211,20 @@ def _cargo_lane_claims(graph: WorkflowGraph) -> dict[str, tuple[set[str], list[s
 def cargo_command_lanes(graph: WorkflowGraph) -> set[str]:
     """Lanes whose workflow jobs execute a recognized Cargo test command or action."""
     return set(_cargo_lane_claims(graph))
+
+
+def cargo_command_manifests(graph: WorkflowGraph) -> dict[str, set[str]]:
+    """Map each Cargo-command lane to the workspace manifest paths its jobs invoke."""
+    result: dict[str, set[str]] = {}
+    for lane, (roots, _evidence) in _cargo_lane_claims(graph).items():
+        manifests = {
+            manifest
+            for root in roots
+            if (manifest := "Cargo.toml" if root == "." else f"{root}/Cargo.toml") in graph.files
+        }
+        if manifests:
+            result[lane] = manifests
+    return result
 
 
 def lanes_for_runner(

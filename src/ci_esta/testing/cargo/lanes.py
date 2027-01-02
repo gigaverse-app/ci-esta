@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import posixpath
 import subprocess
+import tomllib
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
@@ -10,7 +13,7 @@ from ci_esta.git import tracked_files
 from ci_esta.testing.cargo.graph import CargoRunner
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES
 from ci_esta.testing.cargo.workspace import CargoWorkspace, load_workspace
-from ci_esta.testing.cargo_targets import discover_cargo_manifests
+from ci_esta.testing.cargo_targets import _SKIP_MANIFEST_DIRS, discover_cargo_manifests, workspace_owns_member
 from ci_esta.testing.native.lanes import native_lane_reasons
 from ci_esta.testing.native.runner import failure, repository_path
 
@@ -22,68 +25,102 @@ def _manifest_dir(manifest: str) -> str:
     return manifest.rsplit("/", 1)[0] if "/" in manifest else "."
 
 
+def _tracked_manifests(repo: Path) -> list[str]:
+    """Every tracked `Cargo.toml` in `repo` (plus root `Cargo.toml` on disk), shallowest first."""
+    manifests = {
+        path
+        for path in tracked_files(repo)
+        if PurePosixPath(path).name == "Cargo.toml"
+        and not (set(PurePosixPath(path).parts[:-1]) & _SKIP_MANIFEST_DIRS)
+    }
+    if (repo / "Cargo.toml").is_file():
+        manifests.add("Cargo.toml")
+    return sorted(manifests, key=lambda path: (path.count("/"), path))
+
+
+def _lane_names_manifest(
+    repo: Path,
+    name: str,
+    lane: Lane,
+    manifest: str,
+    all_manifests: set[str],
+    command_manifests: Mapping[str, set[str]],
+) -> bool:
+    """Whether `lane` explicitly names `manifest` via a Cargo command or a matching/enclosing root."""
+    from pytest_selective.impact_graph import within
+
+    if manifest in command_manifests.get(name, ()):
+        return True
+    mdir = _manifest_dir(manifest)
+    for root in lane.roots:
+        if root == mdir:
+            return True
+        if root == "." or not within(root, mdir):
+            continue
+        # If a deeper manifest sits between `mdir` and `root`, only match `manifest` when its
+        # `[workspace]` actually owns that deeper directory (never when `exclude`d).
+        deeper_dirs = [
+            _manifest_dir(other)
+            for other in all_manifests
+            if other != manifest and within(root, _manifest_dir(other)) and within(_manifest_dir(other), mdir)
+        ]
+        if not deeper_dirs:
+            return True
+        nearest_deeper = max(deeper_dirs, key=len)
+        try:
+            doc = tomllib.loads((repo / manifest).read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return True
+        rel_deeper = nearest_deeper if mdir == "." else posixpath.relpath(nearest_deeper, mdir)
+        if workspace_owns_member(doc, rel_deeper):
+            return True
+    return False
+
+
+def _member_manifests(workspace: CargoWorkspace) -> set[str]:
+    """Manifest paths whose own tests are actually in `workspace`'s member inventory.
+
+    Excludes external path dependencies (`workspace.packages` outside `workspace.workspace_members`)
+    because `cargo test --workspace` on `workspace` does not run those crates' tests.
+    """
+    return {
+        workspace.manifest_path,
+        *(
+            workspace.packages[member].manifest_path
+            for member in workspace.workspace_members
+            if member in workspace.packages
+        ),
+    }
+
+
 def _resolve_lane_manifests(
     repo: Path,
     lanes: dict[str, Lane],
     manifest_path: str,
     claimants: set[str] | None = None,
-) -> list[str]:
-    if (repo / manifest_path).is_file():
-        return [manifest_path]
+    command_manifests: Mapping[str, set[str]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return `(named_manifests, all_manifests)` for `lanes` without treating unmentioned fixtures as workspaces."""
     if manifest_path != "Cargo.toml":
-        return []
-    from pytest_selective.impact_graph import within
+        found = [manifest_path] if (repo / manifest_path).is_file() else []
+        return found, found
 
-    discovered = [repository_path(manifest, repo) for manifest in discover_cargo_manifests(repo)]
-    candidates: list[str] = []
-    for rel in discovered:
-        rel_dir = _manifest_dir(rel)
-        if any(within(rel, root) or within(root, rel_dir) for lane in lanes.values() for root in lane.roots):
-            candidates.append(rel)
-    if not candidates and claimants and (claimants & set(lanes)):
-        return discovered
-    return candidates
+    all_manifests = _tracked_manifests(repo)
+    if not all_manifests:
+        return [], []
 
-
-def _uncovered_nested_manifests(
-    repo: Path,
-    lanes: dict[str, Lane],
-    covered_manifests: set[str],
-    claimants: set[str],
-) -> list[tuple[str, dict[str, Lane]]]:
-    """Find tracked `Cargo.toml` roots outside `covered_manifests` (e.g. excluded `fuzz/` workspaces)."""
-    from pytest_selective.impact_graph import within
-
-    tracked_manifests = sorted(
-        (path for path in tracked_files(repo) if PurePosixPath(path).name == "Cargo.toml" and path not in covered_manifests),
-        key=lambda path: (path.count("/"), path),
-    )
-    if not tracked_manifests:
-        return []
-    # Keep only top-level uncovered manifests (skip member manifests inside an already-selected uncovered dir).
-    uncovered_roots: list[str] = []
-    for manifest in tracked_manifests:
-        mdir = _manifest_dir(manifest)
-        if any(within(manifest, _manifest_dir(existing)) for existing in uncovered_roots):
-            continue
-        matching_lanes = {
-            name: lane
-            for name, lane in lanes.items()
-            if any(within(manifest, root) or within(root, mdir) for root in lane.roots)
-        }
-        if matching_lanes or (claimants & set(lanes)):
-            uncovered_roots.append(manifest)
-    results: list[tuple[str, dict[str, Lane]]] = []
-    for manifest in uncovered_roots:
-        mdir = _manifest_dir(manifest)
-        matching_lanes = {
-            name: lane
-            for name, lane in lanes.items()
-            if any(within(manifest, root) or within(root, mdir) for root in lane.roots)
-        }
-        if matching_lanes:
-            results.append((manifest, matching_lanes))
-    return results
+    cmd_map = command_manifests or {}
+    all_set = set(all_manifests)
+    named = [
+        manifest
+        for manifest in all_manifests
+        if any(_lane_names_manifest(repo, name, lane, manifest, all_set, cmd_map) for name, lane in lanes.items())
+    ]
+    if "Cargo.toml" in all_set and "Cargo.toml" not in named:
+        named.insert(0, "Cargo.toml")
+    if not named and claimants and (claimants & set(lanes)):
+        named = [repository_path(manifest, repo) for manifest in discover_cargo_manifests(repo)]
+    return named, all_manifests
 
 
 def _fallback_rust_lanes(
@@ -164,6 +201,14 @@ def _evaluate_workspace_lanes(
     return workspace, reasons
 
 
+def _merge_reasons(target: dict[str, list[str]], addition: Mapping[str, list[str]]) -> None:
+    for name, values in addition.items():
+        bucket = target.setdefault(name, [])
+        for value in values:
+            if value not in bucket:
+                bucket.append(value)
+
+
 def cargo_lane_reasons(
     repo: Path,
     lanes: dict[str, Lane],
@@ -177,12 +222,16 @@ def cargo_lane_reasons(
     downstream_workflows: set[str] | None = None,
     selected_files: set[str] | None = None,
     claimants: set[str] | None = None,
+    command_manifests: Mapping[str, set[str]] | None = None,
 ) -> dict[str, list[str]]:
     """Reasons each lane with Cargo tests is selected; lanes without them are absent."""
     admitted_set = admitted or set()
     effective_claimants = set() if claimants is None else set(claimants)
-    manifests = _resolve_lane_manifests(repo, lanes, manifest_path, effective_claimants)
-    if not manifests:
+    cmd_map = command_manifests or {}
+    named_manifests, all_manifests = _resolve_lane_manifests(
+        repo, lanes, manifest_path, effective_claimants, cmd_map
+    )
+    if not named_manifests:
         deleted_manifests = sorted(
             path for path in changed if PurePosixPath(path).name == "Cargo.toml" and not (repo / path).is_file()
         )
@@ -194,15 +243,25 @@ def cargo_lane_reasons(
             reason = "full-suite fallback: no Cargo manifest found for Cargo lane"
             return {name: [reason] for name in unadmitted_claimants}
         return {}
-    if len(manifests) > 1:
-        reason = f"full-suite fallback: multiple nested Cargo workspaces found: {', '.join(manifests)}"
+    if manifest_path == "Cargo.toml" and "Cargo.toml" not in named_manifests and len(named_manifests) > 1 and not cmd_map:
+        reason = f"full-suite fallback: multiple nested Cargo workspaces found: {', '.join(named_manifests)}"
         return _fallback_rust_lanes(repo, lanes, changed, admitted_set, reason, effective_claimants)
 
-    resolved_manifest = manifests[0]
+    all_set = set(all_manifests)
+    primary = named_manifests[0]
+    primary_lanes = (
+        lanes
+        if primary == "Cargo.toml" or len(named_manifests) == 1
+        else {
+            name: lane
+            for name, lane in lanes.items()
+            if _lane_names_manifest(repo, name, lane, primary, all_set, cmd_map)
+        }
+    )
     workspace, reasons = _evaluate_workspace_lanes(
         repo,
-        resolved_manifest,
-        lanes,
+        primary,
+        primary_lanes,
         changed,
         environment,
         selector=selector,
@@ -210,17 +269,26 @@ def cargo_lane_reasons(
         admitted=admitted_set,
         downstream_workflows=downstream_workflows,
         selected_files=selected_files,
-        claimants=effective_claimants,
+        claimants=effective_claimants & set(primary_lanes),
     )
     if workspace is None or manifest_path != "Cargo.toml":
         return reasons
 
-    # Evaluate any uncovered nested/excluded Cargo workspaces (e.g. `exclude = ["fuzz"]`) whose
-    # manifests lie outside the primary workspace so their lanes never skip edits.
-    covered_manifests = {workspace.manifest_path, *(pkg.manifest_path for pkg in workspace.packages.values())}
-    for extra_manifest, extra_lanes in _uncovered_nested_manifests(repo, lanes, covered_manifests, effective_claimants):
-        extra_claimants = effective_claimants & set(extra_lanes)
-        _extra_ws, extra_reasons = _evaluate_workspace_lanes(
+    # Track coverage strictly by actual workspace membership (excluding external path deps whose
+    # own tests do not run in the parent workspace) and revisit every remaining named manifest.
+    covered_manifests = _member_manifests(workspace)
+    cargo_owner_lanes = set(reasons) | (effective_claimants & set(lanes))
+    for extra_manifest in named_manifests[1:]:
+        if extra_manifest in covered_manifests:
+            continue
+        extra_lanes = {
+            name: lane
+            for name, lane in lanes.items()
+            if _lane_names_manifest(repo, name, lane, extra_manifest, all_set, cmd_map)
+        }
+        if not extra_lanes:
+            continue
+        extra_ws, extra_reasons = _evaluate_workspace_lanes(
             repo,
             extra_manifest,
             extra_lanes,
@@ -231,11 +299,28 @@ def cargo_lane_reasons(
             admitted=admitted_set,
             downstream_workflows=downstream_workflows,
             selected_files=selected_files,
-            claimants=extra_claimants,
+            claimants=effective_claimants & set(extra_lanes),
         )
-        for name, values in extra_reasons.items():
-            bucket = reasons.setdefault(name, [])
-            for value in values:
-                if value not in bucket:
-                    bucket.append(value)
+        if extra_ws is not None:
+            covered_manifests |= _member_manifests(extra_ws)
+        cargo_owner_lanes |= set(extra_reasons)
+        _merge_reasons(reasons, extra_reasons)
+
+    # For any other nested manifest (e.g. a test fixture or unmentioned excluded crate), skip
+    # `cargo metadata` and select only Cargo claimants/owners when a changed file lies under it.
+    unadmitted_cargo = [name for name in lanes if name in cargo_owner_lanes and name not in admitted_set]
+    if unadmitted_cargo:
+        from pytest_selective.impact_graph import within
+
+        for other_manifest in all_manifests:
+            if other_manifest in covered_manifests:
+                continue
+            other_dir = _manifest_dir(other_manifest)
+            hits = sorted(path for path in changed if within(path, other_dir))
+            if hits:
+                reason = f"unmapped Cargo manifest input: {hits[0]} (under {other_manifest})"
+                for name in unadmitted_cargo:
+                    bucket = reasons.setdefault(name, [])
+                    if reason not in bucket:
+                        bucket.append(reason)
     return reasons

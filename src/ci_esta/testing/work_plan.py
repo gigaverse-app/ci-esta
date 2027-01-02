@@ -28,7 +28,13 @@ from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, change
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
 from ci_esta.testing.cargo.lanes import cargo_lane_reasons
-from ci_esta.testing.lane_inference import LaneRunner, cargo_command_lanes, lanes_for_runner, resolve
+from ci_esta.testing.lane_inference import (
+    LaneRunner,
+    cargo_command_lanes,
+    cargo_command_manifests,
+    lanes_for_runner,
+    resolve,
+)
 from ci_esta.testing.lane_report import render
 from ci_esta.testing.lane_rules import (
     BUN_ENVIRONMENT,
@@ -140,6 +146,11 @@ def _plan_changes(
         name for name, by_runner in (runner_roots or {}).items() if LaneRunner.CARGO in by_runner
     }
     cargo_claimants = (explicit_cargo_lanes | cargo_command_lanes(after)) & set(cargo_lanes)
+    cargo_manifests = {
+        name: manifests
+        for name, manifests in cargo_command_manifests(after).items()
+        if name in cargo_lanes
+    }
     bun_reasons = bun_lane_reasons(
         repo, bun_lanes, set(result.changed), bun, bun_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
@@ -147,7 +158,7 @@ def _plan_changes(
     cargo_reasons = cargo_lane_reasons(
         repo, cargo_lanes, set(result.changed), cargo_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
-        claimants=cargo_claimants,
+        claimants=cargo_claimants, command_manifests=cargo_manifests,
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()

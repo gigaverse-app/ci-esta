@@ -151,10 +151,28 @@ def _is_shell_script(path: str, text: str) -> bool:
     return any(shell in first for shell in ("sh", "bash", "zsh", "ksh"))
 
 
+def join_shell_lines(text: str) -> list[str]:
+    """Join POSIX shell backslash line continuations without continuing `#` comment lines."""
+    joined_lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        if not pending and raw.lstrip().startswith("#"):
+            joined_lines.append(raw)
+            continue
+        if raw.endswith("\\"):
+            pending += raw[:-1] + " "
+        else:
+            joined_lines.append(pending + raw)
+            pending = ""
+    if pending:
+        joined_lines.append(pending)
+    return joined_lines
+
+
 def _shell_lines(command: str, directory: str | None, *, dynamic: bool = False) -> list[tuple[str, str | None, bool]]:
     """Resolve shell lines in `directory`, flagging lines affected by a dynamic `cd` (`$`, `~`, `/`)."""
     found: list[tuple[str, str | None, bool]] = []
-    for raw_line in command.replace("\\\r\n", " ").replace("\\\n", " ").splitlines():
+    for raw_line in join_shell_lines(command):
         stripped = raw_line.strip()
         if stripped.startswith("cd ") and not any(token in raw_line for token in ("&&", ";", "|")):
             target = stripped[3:].strip().strip("\"'")
