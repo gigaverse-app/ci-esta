@@ -154,7 +154,7 @@ def _is_shell_script(path: str, text: str) -> bool:
 def _shell_lines(command: str, directory: str | None, *, dynamic: bool = False) -> list[tuple[str, str | None, bool]]:
     """Resolve shell lines in `directory`, flagging lines affected by a dynamic `cd` (`$`, `~`, `/`)."""
     found: list[tuple[str, str | None, bool]] = []
-    for raw_line in command.splitlines():
+    for raw_line in command.replace("\\\r\n", " ").replace("\\\n", " ").splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("cd ") and not any(token in raw_line for token in ("&&", ";", "|")):
             target = stripped[3:].strip().strip("\"'")

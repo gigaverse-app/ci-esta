@@ -628,9 +628,11 @@ class CargoRunner:
 
     def tests(self, repo: Path, files: set[str]) -> list[str]:
         del repo
-        if self.workspace is not None and self.workspace.manifest_path in files:
+        if self.workspace is not None:
             live = {t.file for t in self.workspace.targets if t.test or (self.include_doctests and t.doctest)}
-            return sorted(path for path in files if path in live)
+            if self.workspace.manifest_path in files:
+                return sorted(path for path in files if path in live)
+            return sorted(path for path in files if path in live or _looks_like_rust_target(path))
         return sorted(path for path in files if _looks_like_rust_target(path))
 
     def graph(

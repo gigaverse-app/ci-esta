@@ -101,15 +101,27 @@ def _write_fake_cargo_selective_module_graph(tmp_path: Path, repo: Path) -> Path
         ("cargo hack --each-feature nextest run", True),
         ("cargo insta test", True),
         ("cargo +stable insta test --review", True),
+        ("cargo +${{ matrix.rust }} test --workspace", True),
+        ("cargo --locked test", True),
+        ("cargo -q test", True),
+        ("cargo -vv --offline --color always test", True),
+        ("cargo miri test", True),
+        ("cargo +nightly miri test", True),
+        ("cargo careful test", True),
+        ("cargo nextest r --workspace", True),
+        ("cargo hack --each-feature nextest r", True),
         ("FOO=1 cargo test", True),
         ("(cargo test)", True),
         # Non-test Cargo commands must not match
         ("cargo check --workspace", False),
+        ("cargo --locked check --workspace", False),
         ("cargo clippy --all-targets", False),
         ("cargo build --release", False),
         ("cargo doc --no-deps", False),
         ("cargo fmt --check", False),
         ("cargo tree", False),
+        ("cargo miri run", False),
+        ("cargo careful build", False),
         ("cargo nextest archive --archive-file out.tar.zst", False),
         ("cargo hack check", False),
         ("mycargo test", False),
@@ -575,6 +587,7 @@ def test_s3_unmapped_cargo_targets_and_cargo_env_never_run_python_lane(tmp_path:
     write(repo, "crates/minifier/src/lib.rs", "pub fn shrink() -> i32 { 1 }\n")
     write(repo, "crates/minifier/tests/minify.rs", "#[test] fn minify_ok() { assert_eq!(minifier::shrink(), 1); }\n")
     write(repo, "tests/test_py.py", "def test_py(): assert True\n")
+    write(repo, ".gitignore", ".test-impact/\ntarget/\n")
     subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
     base = commit(repo)
 
@@ -893,3 +906,466 @@ def test_multi_lane_cargo_outside_target_runs_all_cargo_claimants_only(tmp_path:
             "unmapped affected Cargo test: crates/orphan/src/lib.rs; add its root to a lane" in r
             for r in res.lane_reasons[lane]
         )
+
+
+# ---------------------------------------------------------------------------
+# Round 1 review regressions
+# ---------------------------------------------------------------------------
+
+
+@requires_cargo
+def test_r1_metadata_failure_still_falls_back_for_unscoped_just_test_lane(tmp_path: Path, capsys) -> None:
+    """Architect R1 #1: `cargo metadata` failure with an unscoped `just test` lane must fall back (not skip)."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: just test
+""",
+    )
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n')
+    write(repo, "a/Cargo.toml", '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "a/src/lib.rs", "#[test] fn a_ok() {}\n")
+    write(repo, "b/Cargo.toml", '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "b/src/lib.rs", "#[test] fn b_ok() {}\n")
+    base = commit(repo)
+
+    # Delete b/Cargo.toml while b remains in [workspace].members so `cargo metadata` fails.
+    (repo / "b/Cargo.toml").unlink()
+    head = commit(repo)
+    assert work_plan_main(["--repo", str(repo), "--base", base, "--head", head]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lanes"] == {"rust": True}, payload["lane_reasons"]
+    assert any("Cargo dependency graph unavailable" in r for r in payload["lane_reasons"]["rust"])
+
+
+@requires_cargo
+@pytest.mark.parametrize(
+    ("manifest_dir", "step_yaml"),
+    [
+        ("tools/rust/api", "      - working-directory: tools/rust/api\n        run: cargo test"),
+        ("apps/d/src-tauri", "      - run: cargo test --manifest-path apps/d/src-tauri/Cargo.toml"),
+    ],
+)
+def test_r1_deep_nested_manifest_beyond_depth_two_selects_rust_lane(
+    tmp_path: Path, capsys, manifest_dir: str, step_yaml: str
+) -> None:
+    """GV R1 #1 & Architect R1 #2: deep nested Cargo manifests (> depth 2) are discovered and planned."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        f"""\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{{{ steps.plan.outputs.lanes }}}}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  rust:
+    needs: plan
+    if: ${{{{ fromJSON(needs.plan.outputs.lanes).rust }}}}
+    runs-on: ubuntu-latest
+    steps:
+{step_yaml}
+""",
+    )
+    write(repo, f"{manifest_dir}/Cargo.toml", '[package]\nname = "deep"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, f"{manifest_dir}/src/lib.rs", "#[test] fn ok() { assert_eq!(1, 1); }\n")
+    base = commit(repo)
+
+    resolved = infer(repo, base, base)
+    assert resolved.runner_roots["rust"] == {LaneRunner.CARGO: [manifest_dir]}
+
+    write(repo, f"{manifest_dir}/src/lib.rs", "#[test] fn ok() { assert_eq!(1, 2); }\n")
+    head = commit(repo)
+    assert work_plan_main(["--repo", str(repo), "--base", base, "--head", head]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lanes"] == {"rust": True}, payload["lane_reasons"]
+    assert any(f"affected Cargo test: {manifest_dir}/src/lib.rs" in r for r in payload["lane_reasons"]["rust"])
+
+    # Explicit lane file with `runners: ["cargo"]` and deep root also selects the lane.
+    cfg = tmp_path / "lanes.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "graph": {"module_roots": ["."], "test_roots": ["tests"]},
+                "global_inputs": [],
+                "lanes": {"rust": {"roots": [manifest_dir], "runners": ["cargo"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert work_plan_main(["--repo", str(repo), "--config", str(cfg), "--base", base, "--head", head]) == 0
+    payload_cfg = json.loads(capsys.readouterr().out)
+    assert payload_cfg["lanes"] == {"rust": True}, payload_cfg["lane_reasons"]
+
+
+@requires_cargo
+def test_r1_deleting_last_cargo_manifest_runs_cargo_lane(tmp_path: Path, capsys) -> None:
+    """GV R1 #1: deleting the sole `Cargo.toml` must fall back and run Cargo lanes, never skip."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --workspace
+""",
+    )
+    write(repo, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "src/lib.rs", "#[test] fn ok() {}\n")
+    base = commit(repo)
+
+    (repo / "Cargo.toml").unlink()
+    head = commit(repo)
+    assert work_plan_main(["--repo", str(repo), "--base", base, "--head", head]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lanes"] == {"rust": True}, payload["lane_reasons"]
+    assert any("Cargo manifest deleted" in r for r in payload["lane_reasons"]["rust"])
+
+
+@requires_cargo
+def test_r1_excluded_nested_workspace_selects_its_lane_at_module_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """GV R1 #1 & Architect R1 #2: virtual root with `exclude = ["fuzz"]` plans `fuzz` lane on `fuzz/src/lib.rs` edit."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --workspace
+  fuzz:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).fuzz }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --manifest-path fuzz/Cargo.toml
+""",
+    )
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/core"]\nexclude = ["fuzz"]\nresolver = "2"\n')
+    write(repo, "crates/core/Cargo.toml", '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/core/src/lib.rs", "#[test] fn core_ok() {}\n")
+    write(repo, "fuzz/Cargo.toml", '[package]\nname = "fuzz"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "fuzz/src/lib.rs", "#[test] fn fuzz_ok() { assert_eq!(1, 1); }\n")
+    base = commit(repo)
+
+    resolved = infer(repo, base, base)
+    assert resolved.runner_roots["rust"] == {LaneRunner.CARGO: ["."]}
+    assert resolved.runner_roots["fuzz"] == {LaneRunner.CARGO: ["fuzz"]}
+
+    # Fake cargo-selective returning module-precision graph per --manifest-path (exact cargo-selective 0.1.0 behavior).
+    ws_root = load_workspace(repo, manifest_path="Cargo.toml")
+    ws_fuzz = load_workspace(repo, manifest_path="fuzz/Cargo.toml")
+    files = set(subprocess.check_output(["git", "ls-files"], cwd=repo, text=True).splitlines())
+    root_json = tmp_path / "root-graph.json"
+    fuzz_json = tmp_path / "fuzz-graph.json"
+    root_json.write_text(
+        package_graph(ws_root, files).model_copy(update={"precision": "module"}).model_dump_json(),
+        encoding="utf-8",
+    )
+    fuzz_json.write_text(
+        package_graph(ws_fuzz, files).model_copy(update={"precision": "module"}).model_dump_json(),
+        encoding="utf-8",
+    )
+    fake_bin = tmp_path / "bin" / "cargo-selective"
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f'  *fuzz/Cargo.toml*) cat "{fuzz_json}" ;;\n'
+        f'  *) cat "{root_json}" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{fake_bin.parent}{os.pathsep}{os.environ['PATH']}")
+
+    write(repo, "fuzz/src/lib.rs", "#[test] fn fuzz_ok() { assert_eq!(1, 2); }\n")
+    head = commit(repo)
+    assert work_plan_main(["--repo", str(repo), "--base", base, "--head", head]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lanes"]["fuzz"] is True, payload["lane_reasons"]
+    assert any("affected Cargo test: fuzz/src/lib.rs" in r for r in payload["lane_reasons"]["fuzz"])
+
+
+@requires_cargo
+def test_r1_deleted_custom_target_outside_lane_runs_cargo_only(tmp_path: Path) -> None:
+    """GV R1 #2: deleting a sole custom `[[test]] path = "unowned/special.rs"` outside roots runs Cargo, not Python."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        "Cargo.toml",
+        '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        '[[test]]\nname = "owned_t"\npath = "owned/t.rs"\n\n'
+        '[[test]]\nname = "special"\npath = "unowned/special.rs"\n',
+    )
+    write(repo, "src/lib.rs", "pub fn val() -> i32 { 1 }\n")
+    write(repo, "owned/t.rs", "#[test] fn owned_ok() { assert_eq!(demo::val(), 1); }\n")
+    write(repo, "unowned/special.rs", "#[test] fn special_ok() { assert_eq!(demo::val(), 1); }\n")
+    write(repo, "tests/test_py.py", "def test_py(): assert True\n")
+    base = commit(repo)
+
+    (repo / "unowned/special.rs").unlink()
+    head = commit(repo)
+    config = LaneConfig(
+        graph=ImpactConfig(module_roots=["."], test_roots=["tests"]),
+        lanes={"rust": Lane(roots=["owned"]), "py": Lane(roots=["tests"])},
+        global_inputs=["uv.lock"],
+    )
+    res = plan_work(
+        repo,
+        config,
+        base,
+        head,
+        runner_roots={"rust": {LaneRunner.CARGO: ["owned"]}, "py": {LaneRunner.PYTHON: ["tests"]}},
+    )
+    assert res.lanes == {"rust": True, "py": False}, res.lane_reasons
+    assert any(
+        "unmapped affected Cargo test: unowned/special.rs; add its root to a lane" in r
+        for r in res.lane_reasons["rust"]
+    )
+
+
+@requires_cargo
+def test_r1_duplicate_patch_versions_preserve_both_sources(tmp_path: Path) -> None:
+    """GV R1 #3: two patched versions of `foo` under different aliases must both stay wired to every member."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        "Cargo.toml",
+        '[package]\nname = "root"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        '[workspace]\nmembers = ["app"]\nexclude = ["patches/foo-v1", "patches/foo-v2"]\nresolver = "2"\n\n'
+        '[patch.crates-io]\n'
+        'foo-v1 = { package = "foo", path = "patches/foo-v1" }\n'
+        'foo-v2 = { package = "foo", path = "patches/foo-v2" }\n',
+    )
+    write(repo, "src/lib.rs", "#[test] fn root_ok() {}\n")
+    write(
+        repo,
+        "app/Cargo.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nfoo = "1"\n',
+    )
+    write(repo, "app/src/lib.rs", "#[test] fn app_ok() { assert_eq!(foo::ver(), 1); }\n")
+    write(repo, "patches/foo-v1/Cargo.toml", '[package]\nname = "foo"\nversion = "1.0.0"\nedition = "2021"\n')
+    write(repo, "patches/foo-v1/src/lib.rs", "pub fn ver() -> i32 { 1 }\n")
+    write(repo, "patches/foo-v2/Cargo.toml", '[package]\nname = "foo"\nversion = "2.0.0"\nedition = "2021"\n')
+    write(repo, "patches/foo-v2/src/lib.rs", "pub fn ver() -> i32 { 2 }\n")
+    commit(repo)
+
+    ws = load_workspace(repo)
+    patch_roots = {pkg.package_root for pkg in ws.packages.values()}
+    assert {"patches/foo-v1", "patches/foo-v2"} <= patch_roots
+
+    # Editing ONLY v1 must select BOTH `root` and `app` lanes!
+    write(repo, "patches/foo-v1/src/lib.rs", "pub fn ver() -> i32 { 99 }\n")
+    commit(repo)
+    reasons = cargo_lane_reasons(
+        repo,
+        {"root": Lane(roots=["src"]), "app": Lane(roots=["app"])},
+        {"patches/foo-v1/src/lib.rs"},
+        selector="package",
+        claimants={"root", "app"},
+    )
+    assert any("affected Cargo test: app/src/lib.rs (depends on patches/foo-v1/src/lib.rs)" in r for r in reasons["app"])
+    assert any("affected Cargo test: src/lib.rs (depends on patches/foo-v1/src/lib.rs)" in r for r in reasons["root"])
+
+
+@requires_cargo
+def test_r1_member_dir_cargo_config_and_legacy_project_table_and_broken_patch_fallback(tmp_path: Path) -> None:
+    """GV R1 #4: `app/.cargo/config.toml`, legacy `[project]` manifest, and broken in-repo patch path fallback."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["app"]\nexclude = ["patches/foo"]\nresolver = "2"\n')
+    write(
+        repo,
+        "app/Cargo.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nfoo = "1"\n',
+    )
+    write(repo, "app/src/lib.rs", "#[test] fn app_ok() { assert_eq!(foo::val(), 1); }\n")
+    write(repo, "app/.cargo/config.toml", '[patch.crates-io]\nfoo = { path = "../patches/foo" }\n')
+    # Legacy `[project]` table (valid Cargo manifest syntax).
+    write(repo, "patches/foo/Cargo.toml", '[project]\nname = "foo"\nversion = "1.0.0"\nedition = "2021"\n')
+    write(repo, "patches/foo/src/lib.rs", "pub fn val() -> i32 { 1 }\n")
+    commit(repo)
+
+    ws = load_workspace(repo)
+    assert "foo" in ws.packages["app"].normal_deps
+    write(repo, "patches/foo/src/lib.rs", "pub fn val() -> i32 { 2 }\n")
+    commit(repo)
+    reasons = cargo_lane_reasons(
+        repo,
+        {"app": Lane(roots=["app"])},
+        {"patches/foo/src/lib.rs"},
+        selector="package",
+        claimants={"app"},
+    )
+    assert any("affected Cargo test: app/src/lib.rs (depends on patches/foo/src/lib.rs)" in r for r in reasons["app"])
+
+    # Broken in-repo patch path must fail closed (never silently drop the override).
+    write(repo, "app/.cargo/config.toml", '[patch.crates-io]\nfoo = { path = "../patches/missing" }\n')
+    commit(repo)
+    with pytest.raises(ValueError, match="no Cargo.toml"):
+        load_workspace(repo)
+    fallback = cargo_lane_reasons(
+        repo,
+        {"app": Lane(roots=["app"])},
+        {"patches/foo/src/lib.rs"},
+        selector="package",
+        claimants={"app"},
+    )
+    assert any("Cargo dependency graph unavailable" in r for r in fallback["app"])
+
+
+@requires_cargo
+def test_r1_matrix_toolchain_preflags_and_multiline_cargo_commands(tmp_path: Path, capsys) -> None:
+    """Architect R1 #3 & #5: `cargo +${{ matrix.rust }} test`, `cargo --locked test`, and multiline `cargo hack`."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  matrix_rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).matrix_rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo +${{ matrix.rust }} test --workspace
+  locked_rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).locked_rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo --locked -q test
+  hack_rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).hack_rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cargo hack --feature-powerset \\
+            test
+  miri_rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).miri_rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo +nightly miri test
+""",
+    )
+    write(repo, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "src/lib.rs", "#[test] fn ok() { assert_eq!(1, 1); }\n")
+    base = commit(repo)
+
+    assert cargo_command_lanes(WorkflowGraph(repo, base)) == {"matrix_rust", "locked_rust", "hack_rust", "miri_rust"}
+
+    write(repo, "src/lib.rs", "#[test] fn ok() { assert_eq!(1, 2); }\n")
+    head = commit(repo)
+    assert work_plan_main(["--repo", str(repo), "--base", base, "--head", head]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lanes"] == {"matrix_rust": True, "locked_rust": True, "hack_rust": True, "miri_rust": True}
+
+
+@requires_cargo
+def test_r1_deleted_outside_target_does_not_hide_affected_inside_unclaimed_target(tmp_path: Path) -> None:
+    """Architect R1 #4: deleting an outside target while editing an inside-unclaimed target runs BOTH lanes."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["a", "b", "owned"]\nresolver = "2"\n')
+    for crate in ("a", "b", "owned"):
+        write(repo, f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(repo, f"{crate}/src/lib.rs", f"#[test] fn {crate}_ok() {{}}\n")
+    write(repo, "b/tests/z.rs", "#[test] fn z_ok() {}\n")
+    write(repo, ".gitignore", ".test-impact/\ntarget/\n")
+    base = commit(repo)
+
+    config = LaneConfig(
+        graph=ImpactConfig(module_roots=["."], test_roots=["tests"]),
+        lanes={
+            "other": Lane(roots=["a"], exclude_patterns=["a/src/*"]),
+            "rust": Lane(roots=["owned"]),
+        },
+        global_inputs=["uv.lock"],
+    )
+
+    # 1. Edit inside-unclaimed `a/src/lib.rs` AND delete outside `b/tests/z.rs`: BOTH `other` and `rust` must run.
+    write(repo, "a/src/lib.rs", "#[test] fn a_ok() { assert_eq!(1, 1); }\n")
+    (repo / "b/tests/z.rs").unlink()
+    head_both = commit(repo)
+    res_both = plan_work(repo, config, base, head_both)
+    assert res_both.lanes == {"other": True, "rust": True}, res_both.lane_reasons
+    assert any("unmapped affected Cargo test: a/src/lib.rs" in r for r in res_both.lane_reasons["other"])
+
+    # 2. Negative companion: delete ONLY outside `b/tests/z.rs` (no edit to `a/src/lib.rs`) -> ONLY `rust` runs.
+    write(repo, "b/tests/z.rs", "#[test] fn z_ok() {}\n")
+    base2 = commit(repo)
+    (repo / "b/tests/z.rs").unlink()
+    head_outside_only = commit(repo)
+    res_outside = plan_work(repo, config, base2, head_outside_only)
+    assert res_outside.lanes == {"other": False, "rust": True}, res_outside.lane_reasons
+    assert any(
+        "unmapped affected Cargo test: b/tests/z.rs; add its root to a lane" in r
+        for r in res_outside.lane_reasons["rust"]
+    )

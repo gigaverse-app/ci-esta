@@ -135,30 +135,34 @@ def native_lane_reasons(
 
     if removed_inside:
         return unmapped_inside_reasons(removed_inside)
-    if removed_outside_tracked:
-        reason = unmapped_outside_reason(removed_outside_tracked)
-        return {name: [reason] for name in active_claimants}
 
     runner_lanes = [name for name in lane_tests if lane_tests[name] or lane_deleted[name]]
-    if not runner_lanes and not inside_unclaimed and not outside_tracked:
-        return {}
-    reasons: dict[str, list[str]] = {
-        name: [f"deleted test: {path}" for path in lane_deleted[name]] for name in runner_lanes
-    }
-    outside_fallback_lanes = list(dict.fromkeys([*runner_lanes, *(active_claimants if outside_tracked else ())]))
     env_patterns = (
         environment_patterns(runner.environment)
         if environment is _USE_RUNNER_ENVIRONMENT
         else environment
     )
     fired = sorted(path for path in changed if env_patterns is not None and matches_environment(path, env_patterns))
+    if not runner_lanes and not inside_unclaimed and not outside_tracked and not (fired and active_claimants):
+        return {}
+    reasons: dict[str, list[str]] = {
+        name: [f"deleted test: {path}" for path in lane_deleted[name]] for name in runner_lanes
+    }
+    if removed_outside_tracked:
+        deleted_outside_reason = unmapped_outside_reason(removed_outside_tracked)
+        for name in active_claimants:
+            reasons.setdefault(name, []).append(deleted_outside_reason)
+    outside_fallback_lanes = list(dict.fromkeys([*runner_lanes, *(active_claimants if outside_tracked else ())]))
     if fired:
         if inside_unclaimed:
             return unmapped_inside_reasons(inside_unclaimed)
-        for name in outside_fallback_lanes:
+        env_lanes = list(dict.fromkeys([*runner_lanes, *active_claimants]))
+        for name in env_lanes:
             reasons.setdefault(name, []).extend(f"rule {runner.name}-environment: {path}" for path in fired)
         return reasons
-    present = sorted({test for name in runner_lanes for test in lane_tests[name]} | inside_unclaimed | outside_tracked)
+    live_inside = inside_unclaimed - removed_inside
+    live_outside = outside_tracked - removed_outside_tracked
+    present = sorted({test for name in runner_lanes for test in lane_tests[name]} | live_inside | live_outside)
     try:
         declarations = declared_edges(repo, file_set)
         graph = finalize_graph(present, runner.graph(repo, present, file_set, declarations), declarations)
@@ -168,19 +172,19 @@ def native_lane_reasons(
         reason = f"full-suite fallback: {label} {runner.graph_kind} unavailable: {failure(error)}"
         target_lanes = list(lanes) if inside_unclaimed else outside_fallback_lanes
         return {name: [reason] for name in target_lanes}
-    # WorkflowGraph already evaluated these downstream workflows, and lane_deleted already
-    # attributed deleted test units to their owning lanes. A test or setup unit can still
-    # read workflow YAML, so keep the complete change set for dependency edges.
-    accounted_deleted = {path for paths in lane_deleted.values() for path in paths}
+    # WorkflowGraph already evaluated these downstream workflows, and lane_deleted / removed_outside_tracked
+    # already attributed deleted test units. A test or setup unit can still read workflow YAML, so keep
+    # the complete change set for dependency edges.
+    accounted_deleted = {path for paths in lane_deleted.values() for path in paths} | removed_outside_tracked
     unexplained_candidates = changed - (downstream_workflows or set()) - accounted_deleted
     if unknown := unexplained_inputs(unexplained_candidates, graph, file_set, runner.can_ignore):
         reason = f"full-suite fallback: undeclared non-import input: {unknown[0]}"
         target_lanes = list(lanes) if inside_unclaimed else outside_fallback_lanes
         return {name: [reason] for name in target_lanes}
     setup_changed = any(deps & changed for deps in graph.setup.values()) if present else False
-    if unmapped_inside := {test for test in inside_unclaimed if setup_changed or (graph.inputs[test] & changed)}:
+    if unmapped_inside := {test for test in live_inside if setup_changed or (graph.inputs[test] & changed)}:
         return unmapped_inside_reasons(unmapped_inside)
-    if unmapped_outside := {test for test in outside_tracked if setup_changed or (graph.inputs[test] & changed)}:
+    if unmapped_outside := {test for test in live_outside if setup_changed or (graph.inputs[test] & changed)}:
         outside_reason = unmapped_outside_reason(unmapped_outside)
         for name in active_claimants:
             reasons.setdefault(name, []).append(outside_reason)

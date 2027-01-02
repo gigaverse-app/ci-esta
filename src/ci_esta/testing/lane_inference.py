@@ -14,6 +14,7 @@ collects runs every lane, as a reviewed lane file would until its fingerprints w
 from __future__ import annotations
 
 import configparser
+import fnmatch
 import json
 import posixpath
 import re
@@ -136,21 +137,46 @@ def line_roots(line: str, directory: str | None, graph: WorkflowGraph, repo: Pat
     return []
 
 
+def _workspace_owns_member(workspace_doc: dict[str, object], rel_member: str) -> bool:
+    """Whether a `[workspace]` table includes `rel_member` (neither excluded nor omitted from `members`)."""
+    workspace = workspace_doc.get("workspace")
+    if not isinstance(workspace, dict):
+        return False
+    clean = rel_member.strip("/")
+    exclude = workspace.get("exclude")
+    if isinstance(exclude, list):
+        for pattern in exclude:
+            if isinstance(pattern, str):
+                norm = pattern.strip("/")
+                if fnmatch.fnmatchcase(clean, norm) or clean == norm or clean.startswith(f"{norm}/"):
+                    return False
+    members = workspace.get("members")
+    if isinstance(members, list):
+        return any(
+            isinstance(pattern, str) and fnmatch.fnmatchcase(clean, pattern.strip("/"))
+            for pattern in members
+        )
+    return True
+
+
+def _join_continued_lines(text: str) -> list[str]:
+    """Join shell backslash line continuations before splitting into logical command lines."""
+    return text.replace("\\\r\n", " ").replace("\\\n", " ").splitlines()
+
+
 def _cargo_root_for_command(line: str, directory: str | None, graph: WorkflowGraph) -> str:
-    """Cargo workspace root for a command executed in `directory`."""
+    """Cargo workspace root for a command executed in `directory`, respecting excluded nested workspaces."""
     files = graph.files
-    if "Cargo.toml" in files:
-        return "."
     start_dir = directory
     if match := _CARGO_MANIFEST_PATH.search(line):
         raw_manifest = match.group(1).strip("'\"")
         manifest_path = joined(directory, raw_manifest)
         if manifest_path and manifest_path in files:
-            start_dir = posixpath.dirname(manifest_path) or None
+            start_dir = posixpath.dirname(manifest_path) or "."
     nearest: str | None = None
-    current = start_dir
-    while current and current != ".":
-        manifest = f"{current}/Cargo.toml"
+    current: str | None = start_dir or "."
+    while current is not None:
+        manifest = "Cargo.toml" if current == "." else f"{current}/Cargo.toml"
         if manifest in files:
             if nearest is None:
                 nearest = current
@@ -159,11 +185,14 @@ def _cargo_root_for_command(line: str, directory: str | None, graph: WorkflowGra
             except tomllib.TOMLDecodeError:
                 doc = {}
             if isinstance(doc.get("workspace"), dict):
-                return current
-        parent = posixpath.dirname(current)
-        if parent == current:
+                if nearest == current:
+                    return current
+                rel_nearest = nearest if current == "." else posixpath.relpath(nearest, current)
+                return current if _workspace_owns_member(doc, rel_nearest) else nearest
+        if current == ".":
             break
-        current = parent or None
+        parent = posixpath.dirname(current)
+        current = "." if not parent or parent == current else parent
     return nearest or "."
 
 
@@ -180,7 +209,7 @@ def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, ne
             None,
         )
         if script is not None:
-            for inner in (graph.text(script) or "").splitlines():
+            for inner in _join_continued_lines(graph.text(script) or ""):
                 if found := _cargo_line_roots(inner, directory, graph, nested=True):
                     return found
     return []
@@ -195,7 +224,7 @@ def _cargo_lane_claims(graph: WorkflowGraph) -> dict[str, tuple[set[str], list[s
         found: set[str] = set()
         evidence: list[str] = []
         for command, directory in graph.commands(path, name):
-            for line in command.splitlines():
+            for line in _join_continued_lines(command):
                 if named := _cargo_line_roots(line, directory, graph):
                     found.update(named)
                     evidence.append(f"cargo roots {', '.join(named)} from {path}#{name}: `{line.strip()}`")
