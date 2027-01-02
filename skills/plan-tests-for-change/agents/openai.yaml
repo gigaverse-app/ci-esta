@@ -1,0 +1,4 @@
+interface:
+  display_name: "Plan tests for a change"
+  short_description: "Choose the few tests that a change needs"
+  default_prompt: "Use $plan-tests-for-change to decide which tests the current change needs, at which level and in which file. Edit nothing."

@@ -5,6 +5,9 @@
 # gv:test-dependency: .github/workflows/public-actions.yml
 # gv:test-dependency: contracts/**/*.py
 # gv:test-dependency: tests/testing/merged_pr_server.py
+# gv:test-dependency: .github/validation-inputs.json
+# gv:test-dependency: tests/test_skills.py
+import json
 import shutil
 import subprocess
 from contextlib import closing
@@ -13,6 +16,7 @@ from pathlib import Path
 import pytest
 from pytest_selective.ci import LaneConfig
 from pytest_selective.impact_graph import GraphCache, matches, reachable
+from pytest_selective.impact_models import ImpactConfig, Snapshot
 from pytest_selective.impact_selection import affected
 
 from ci_esta.git import tracked_files
@@ -109,20 +113,33 @@ def test_model_contract_tracks_implementation_and_remote_fixture(tmp_path, path)
     assert lanes_for(tmp_path, path)["quint"] is True
 
 
+def head_graph(tmp_path: Path, graph: ImpactConfig) -> Snapshot:
+    with closing(GraphCache(tmp_path / "cache.sqlite3")) as cache:
+        return cache.snapshot(ROOT, "HEAD", graph)
+
+
 def test_every_file_the_model_contract_imports_selects_its_lane(tmp_path):
     """The lane's inputs are written by hand, so compare them with the import graph on every change."""
     config = LaneConfig.model_validate_json((ROOT / ".github/test-lanes.json").read_text())
     # contracts/quint.ini puts these directories on the import path.
     graph = config.graph.model_copy(update={
         "test_roots": ["contracts"], "module_roots": ["src", ".", "contracts/merged_pr"]})
-    with closing(GraphCache(tmp_path / "cache.sqlite3")) as cache:
-        snapshot = cache.snapshot(ROOT, "HEAD", graph)
+    snapshot = head_graph(tmp_path, graph)
     contract = "contracts/merged_pr/test_merged_pr_contract.py"
     imported = reachable(snapshot.edges, {contract}) & set(snapshot.files)
     assert {"src/ci_esta/measurements.py", "tests/testing/merged_pr_server.py"} <= imported
     missing = sorted(path for path in imported
                      if not matches(path, config.lanes["quint"].inputs) and not config.is_global_input(path))
     assert missing == [], "add these to the quint lane's inputs in .github/test-lanes.json"
+
+
+def test_every_skill_file_selects_the_test_that_reads_the_skills(tmp_path):
+    config = LaneConfig.model_validate_json((ROOT / ".github/test-lanes.json").read_text())
+    snapshot = head_graph(tmp_path, config.graph)
+    skills = {path for path in snapshot.files if path.startswith("skills/")}
+    assert skills and skills <= reachable(snapshot.edges, {"tests/test_skills.py"})
+    # Otherwise a changed skill keeps the identity of an earlier validation, and its proof is reused.
+    assert "skills" in json.loads((ROOT / ".github/validation-inputs.json").read_text())
 
 
 @pytest.mark.parametrize("path, expected", [

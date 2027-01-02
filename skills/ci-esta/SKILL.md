@@ -1,6 +1,6 @@
 ---
 name: ci-esta
-description: Adopt CI-esta in GitHub Actions with affected-test selection enabled by default. For full adoption, implement and verify all applicable capabilities, including reuse, caching, learned scheduling, reports, telemetry and full checkpoints. Measure completed runs, preserve the complete test inventory, prove selection with same-head controls, and open a pull request. Works for any application language. Also use it to investigate CI efficiency across many runs, such as slow jobs and steps, queueing, cancelled or superseded work, repeated failures and cost.
+description: Adopt CI-esta in GitHub Actions with affected-test selection enabled by default. For full adoption, implement and verify all applicable capabilities, including reuse, caching, learned scheduling, reports, telemetry and full checkpoints. Measure completed runs, preserve the complete test inventory, prove selection with same-head controls, and open a pull request. Works for any application language. Also use it to investigate slow jobs and steps, queueing and repeated failures across many runs. To only ask what CI costs or wastes, use find-ci-waste if it is installed.
 license: Apache-2.0
 ---
 

@@ -32,6 +32,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 ## Optional
 
 - [Adoption tutorial and checklist](https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/): every capability, staged
+- [Agent skills](https://ci-esta.readthedocs.io/en/latest/docs/agents/): the setup skill, and three that only answer a question about CI waste, slow tests or the tests a change needs
 - [Compare runner sizes](https://ci-esta.readthedocs.io/en/latest/docs/runner-sizing/)
 - [Choose a runner provider](https://ci-esta.readthedocs.io/en/latest/docs/runner-providers/)
 - [Runner capacity and hang diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/)

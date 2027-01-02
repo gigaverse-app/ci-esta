@@ -108,8 +108,11 @@ def main():
     home = Metadata()
     home.feed((site / "index.html").read_text(encoding="utf-8"))
     base = home.canonical[0]
-    # Agents fetch these links as written, so a `.md` path that only exists in the repository is a 404 for them.
-    for source, text in (("llms.txt", llms), ("agent-setup.md", raw.read_text(encoding="utf-8"))):
+    # Agents fetch these links, and those of every skill, as written, so a `.md` path that only exists in the repository
+    # is a 404 for them. `agent-setup.md` is one of the skills, byte for byte.
+    skills = [(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+              for path in sorted((root / "skills").glob("*/SKILL.md"))]
+    for source, text in (("llms.txt", llms), *skills):
         for link in re.findall(r"\]\((https://\S+?)\)", text):
             if link.startswith(base):
                 target = site / urlsplit(link[len(base):]).path
