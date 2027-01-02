@@ -83,6 +83,10 @@ its alias `ci-esta add <feature>`:
   snippet.
 - `ci-esta init weekly-checkpoint` — delegates directly to `ci-esta checkpoint`
   to generate `.github/workflows/weekly-checkpoint.yml`.
+- `ci-esta init cargo` — generates `.github/workflows/rust-ci.yml` with
+  `plan-work@v1` (`install-cargo-selective: 'true'`), scoped `check`,
+  `run-cargo-tests@v1`, fail-open lane guards, `rust-toolchain.toml` detection,
+  and `validation-gate@v1`.
 
 All scaffold commands print to stdout by default (`--dry-run` behavior). Pass
 `--write` (for standalone workflow features) or `--output PATH` to save to disk;

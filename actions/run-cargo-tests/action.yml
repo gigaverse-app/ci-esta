@@ -1,5 +1,5 @@
 name: Run Cargo affected tests
-description: Run Cargo workspace tests via cargo-nextest with conservative selection, failure canary, sharding, doctests, and execution evidence. Requires cargo and cargo-nextest installed.
+description: Run Cargo workspace tests via cargo-nextest with conservative selection, failure canary, sharding, doctests, and execution evidence. Requires cargo; installs cargo-nextest when missing.
 inputs:
   manifest-path:
     description: Repository-relative path to Cargo.toml.
@@ -27,6 +27,10 @@ inputs:
   cargo-selective:
     description: Executable name or repo-relative path for cargo-selective.
     default: 'cargo-selective'
+  install-cargo-selective:
+    description: "Install the pinned, checksum-verified cargo-selective binary for module-precision Rust selection when not already on PATH."
+    required: false
+    default: 'false'
   nextest-args:
     description: JSON array of extra cargo-nextest arguments.
     default: '[]'
@@ -109,6 +113,30 @@ runs:
       uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
+    - name: Check cargo-nextest availability
+      id: nextest
+      shell: bash
+      run: |
+        if cargo nextest --version >/dev/null 2>&1; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install cargo-nextest
+      if: ${{ steps.nextest.outputs.available != 'true' }}
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest
+    - name: Install cargo-selective
+      id: cargo-selective
+      if: ${{ inputs.install-cargo-selective == 'true' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/install-cargo-selective.sh"
     - id: run
       shell: bash
       env:

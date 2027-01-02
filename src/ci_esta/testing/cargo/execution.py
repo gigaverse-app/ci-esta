@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -159,17 +160,36 @@ def _nextest_list(
     common: list[str],
     env: dict[str, str],
 ) -> tuple[NextestListResult | None, int, str | None]:
-    proc = subprocess.run(
-        ["cargo", "nextest", "list", "--message-format", "json", *common],
+    cmd = ["cargo", "nextest", "list", "--message-format", "json", *common]
+    stderr_lines: list[str] = []
+    with subprocess.Popen(
+        cmd,
         cwd=request.cwd,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip() or f"nextest list failed ({proc.returncode})"
-        return None, proc.returncode if proc.returncode > 0 else 1, err
-    return parse_test_list(proc.stdout), 0, None
+        errors="replace",
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _stream_stderr() -> None:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+                stderr_lines.append(line)
+
+        reader = threading.Thread(target=_stream_stderr, daemon=True)
+        reader.start()
+        stdout = proc.stdout.read()
+        proc.stdout.close()
+        returncode = proc.wait()
+        reader.join()
+    if returncode != 0:
+        err = ("".join(stderr_lines) or stdout).strip() or f"nextest list failed ({returncode})"
+        return None, returncode if returncode > 0 else 1, err
+    return parse_test_list(stdout), 0, None
 
 
 def _prepare_batch_config(
@@ -392,6 +412,20 @@ def _execute_nextest_batch(
         ),
         durations,
     )
+
+
+def _doctest_scope_packages(
+    workspace: CargoWorkspace,
+    doctest_packages: Sequence[str],
+    selected_packages: Sequence[str],
+) -> list[str]:
+    """Expand scoped doctest `-p` packages to include every compiled library-bearing package.
+
+    Preserves Cargo's unified feature set from the preceding `cargo nextest` build so
+    `cargo test --doc` reuses compiled `.rlib` artifacts instead of triggering a second build.
+    """
+    lib_packages = {target.package for target in workspace.targets if target.kind in {"lib", "proc-macro"}}
+    return sorted(set(doctest_packages) | (set(selected_packages) & lib_packages))
 
 
 def _run_doctests(
@@ -970,8 +1004,9 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
     )
     nextest_duration_ms = (time.perf_counter() - started) * 1000
     doctest_packages = _select_doctest_packages(request, workspace, plan, cargo_graph, files, declarations)
+    doctest_cmd_packages = _doctest_scope_packages(workspace, doctest_packages, selected_packages)
     doctest_exit, doctest_duration_ms = (
-        _run_doctests(request, doctest_packages, full=plan.mode == "full", env=env)
+        _run_doctests(request, doctest_cmd_packages, full=plan.mode == "full", env=env)
         if doctest_packages and outcome != "stopped"
         else (None, None)
     )

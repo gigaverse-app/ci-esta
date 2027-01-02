@@ -276,3 +276,71 @@ def test_cli_init_and_add_stdout_default_write_and_overwrite_protection(
     assert cli_main(["add", "evidence-reuse", "--root", str(tmp_path), "--output", str(custom_out)]) == 0
     capsys.readouterr()
     assert PR_EVIDENCE_MARKER in custom_out.read_text(encoding="utf-8")
+
+
+def test_cargo_workflow_detects_rust_toolchain_and_uses_fail_open_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+    import subprocess
+
+    # 1. No rust-toolchain.toml -> defaults to dtolnay/rust-toolchain@stable.
+    default_res = generate(Feature.CARGO, root=tmp_path)
+    assert default_res.default_path == ".github/workflows/rust-ci.yml"
+    parsed = yaml.safe_load(default_res.content)
+    jobs = parsed["jobs"]
+    assert set(jobs) == {"plan", "check", "test", "validation-gate"}
+
+    plan_step = next(s for s in jobs["plan"]["steps"] if "actions/plan-work@v1" in s.get("uses", ""))
+    assert plan_step["with"]["install-cargo-selective"] == "true"
+    assert any(s.get("uses") == "dtolnay/rust-toolchain@stable" for s in jobs["plan"]["steps"])
+
+    assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').check) != 'false'" in jobs["check"]["if"]
+    check_run = next(s["run"] for s in jobs["check"]["steps"] if "run" in s)
+    assert "|| '--workspace'" in check_run
+
+    assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').test) != 'false'" in jobs["test"]["if"]
+    cargo_step = next(s for s in jobs["test"]["steps"] if "actions/run-cargo-tests@v1" in s.get("uses", ""))
+    assert cargo_step["with"]["install-cargo-selective"] == "true"
+    assert cargo_step["with"]["doctests"] == "true"
+
+    gate = jobs["validation-gate"]
+    assert gate["if"] == "${{ !cancelled() }}"
+    assert gate["needs"] == ["plan", "check", "test"]
+    gate_with = gate["steps"][0]["with"]
+    assert gate_with["planner"] == "plan"
+    assert gate_with["lanes"] == "${{ needs.plan.outputs.lanes || '{}' }}"
+    assert json.loads(gate_with["lane-jobs"]) == {"check": ["check"], "test": ["test"]}
+
+    # 2. Pinned rust-toolchain.toml version -> dtolnay/rust-toolchain@1.88.0.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "1.88.0"\n')
+    pinned_res = generate(Feature.CARGO, root=tmp_path)
+    pinned_parsed = yaml.safe_load(pinned_res.content)
+    for job_id in ("plan", "check", "test"):
+        assert any(s.get("uses") == "dtolnay/rust-toolchain@1.88.0" for s in pinned_parsed["jobs"][job_id]["steps"])
+
+    # 3. Dated nightly channel -> dtolnay/rust-toolchain@master with explicit toolchain input.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "nightly-2026-01-01"\n')
+    nightly_res = generate(Feature.CARGO, root=tmp_path)
+    nightly_parsed = yaml.safe_load(nightly_res.content)
+    tc_step = next(s for s in nightly_parsed["jobs"]["plan"]["steps"] if "dtolnay/rust-toolchain" in s.get("uses", ""))
+    assert tc_step["uses"] == "dtolnay/rust-toolchain@master"
+    assert tc_step["with"]["toolchain"] == "nightly-2026-01-01"
+
+    # 4. CLI --write creates .github/workflows/rust-ci.yml and passes adoption + actionlint checks.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "1.88.0"\n')
+    assert cli_main(["init", "cargo", "--root", str(tmp_path), "--write"]) == 0
+    capsys.readouterr()
+    workflow_path = tmp_path / ".github/workflows/rust-ci.yml"
+    assert workflow_path.is_file()
+
+    adoption = inspect_adoption(tmp_path)
+    suggestion_ids = {item.id for item in adoption.suggestions}
+    assert "no-time-limit" not in suggestion_ids
+    assert "no-cancel-rule" not in suggestion_ids
+    assert "gate-indirect" not in suggestion_ids
+
+    actionlint = shutil.which("actionlint")
+    if actionlint is not None:
+        lint = subprocess.run([actionlint, "-shellcheck=-", str(workflow_path)], capture_output=True, text=True)
+        assert lint.returncode == 0, lint.stdout + lint.stderr

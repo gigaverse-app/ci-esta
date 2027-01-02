@@ -1158,3 +1158,159 @@ def test_platform_default_filter_override_still_shards_and_external_cargo_target
         )
     )
     assert res_ext_arch.exit_code == 0 and res_ext_arch.complete is True
+
+
+def test_doctest_scope_packages_expands_to_all_compiled_library_packages(tmp_path: Path) -> None:
+    """Unit test: scoped doctests include every library-bearing compiled package and exclude bin-only crates."""
+    from ci_esta.testing.cargo.execution import _doctest_scope_packages
+    from ci_esta.testing.cargo.workspace import CargoPackage, CargoTarget, CargoWorkspace
+
+    targets = (
+        CargoTarget("crates/core/src/lib.rs", "core-lib", "lib", "core_lib", "core-lib", True, True, "crates/core"),
+        CargoTarget("crates/app/src/lib.rs", "app-crate", "lib", "app_crate", "app-crate", True, False, "crates/app"),
+        CargoTarget("crates/mac/src/lib.rs", "mac-crate", "proc-macro", "mac_crate", "mac-crate", True, False, "crates/mac"),
+        CargoTarget("crates/cli/src/main.rs", "cli-bin", "bin", "cli-bin", "cli-bin::bin/cli-bin", True, False, "crates/cli"),
+        CargoTarget("crates/doconly/src/lib.rs", "doconly", "lib", "doconly", "doconly", False, True, "crates/doconly"),
+    )
+    ws = CargoWorkspace(
+        repo=tmp_path,
+        manifest_path="Cargo.toml",
+        workspace_root=".",
+        target_directory=tmp_path / "target",
+        packages={
+            t.package: CargoPackage(name=t.package, package_root=t.package_root, manifest_path=f"{t.package_root}/Cargo.toml")
+            for t in targets
+        },
+        workspace_members=tuple(t.package for t in targets),
+        targets=targets,
+        test_targets=tuple(t for t in targets if t.test),
+        doctest_targets=tuple(t for t in targets if t.doctest),
+        binary_to_file={t.binary_id: t.file for t in targets},
+        file_to_target={t.file: t for t in targets if t.test},
+    )
+
+    assert _doctest_scope_packages(ws, ["core-lib"], ["core-lib", "app-crate", "mac-crate", "cli-bin"]) == [
+        "app-crate",
+        "core-lib",
+        "mac-crate",
+    ]
+    assert _doctest_scope_packages(ws, ["doconly"], ["core-lib"]) == ["core-lib", "doconly"]
+
+
+@requires_cargo_nextest
+def test_scoped_doctests_pass_matching_library_packages_to_preserve_feature_unification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Cargo regression test: scoped doctests pass `-p` for all compiled lib packages to preserve feature unification."""
+    from ci_esta.testing.cargo import execution as cargo_exec_mod
+
+    repo, _base = _init_rust_workspace(tmp_path)
+    write(
+        repo,
+        "crates/core/Cargo.toml",
+        '[package]\nname = "core-lib"\nversion = "0.1.0"\nedition = "2021"\n'
+        "[features]\nextra = []\n"
+        '[dependencies]\next-helper = { path = "../../vendor/ext" }\n'
+        '[dev-dependencies]\ndevutil = { path = "../devutil" }\n',
+    )
+    write(
+        repo,
+        "crates/app/Cargo.toml",
+        '[package]\nname = "app-crate"\nversion = "0.1.0"\nedition = "2021"\n'
+        "[lib]\ndoctest = false\n"
+        '[dependencies]\ncore-lib = { path = "../core", features = ["extra"] }\n',
+    )
+    write(
+        repo,
+        "crates/core/src/lib.rs",
+        "/// ```\n/// assert!(core_lib::has_extra_feature());\n/// ```\n"
+        'pub fn has_extra_feature() -> bool { cfg!(feature = "extra") }\n'
+        "pub fn compute() -> i32 { ext_helper::magic() + 2 }\n"
+        "#[cfg(test)]\nmod tests {\n"
+        "  #[test] fn unit_ok() { assert_eq!(super::compute(), devutil::expected()); }\n"
+        "}\n",
+    )
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    base = commit(repo)
+
+    # Touch core-lib (selects core-lib + app-crate in nextest, while only core-lib has doctest=true).
+    write(
+        repo,
+        "crates/core/src/lib.rs",
+        "/// ```\n/// assert!(core_lib::has_extra_feature());\n/// ```\n"
+        'pub fn has_extra_feature() -> bool { cfg!(feature = "extra") }\n'
+        "pub fn compute() -> i32 { ext_helper::magic() + 2 }\n"
+        "#[cfg(test)]\nmod tests {\n"
+        "  #[test] fn unit_ok() { assert_eq!(super::compute(), devutil::expected()); }\n"
+        "}\n// touch\n",
+    )
+    commit(repo)
+
+    recorded_doctest_cmds: list[list[str]] = []
+    real_run = cargo_exec_mod.subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:3] == ["cargo", "test", "--doc"]:
+            recorded_doctest_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "run", _spy_run)
+    res = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            base=base,
+            output_directory=tmp_path / "out-doctest-unify",
+            selector="package",
+            run_doctests=True,
+        )
+    )
+    assert res.mode == "scoped"
+    assert res.exit_code == 0
+    assert res.doctest_exit_code == 0
+    assert res.doctest_packages == ["core-lib"]
+    assert len(recorded_doctest_cmds) == 1
+    cmd = recorded_doctest_cmds[0]
+    p_flags = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-p"]
+    assert p_flags == ["app-crate", "core-lib"]
+
+
+def test_nextest_list_streams_stderr_in_real_time_and_preserves_json_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """_nextest_list streams stderr progress live without corrupting JSON stdout and preserves error text."""
+    import sys
+
+    from ci_esta.testing.cargo import execution as cargo_exec_mod
+    from ci_esta.testing.cargo.execution import _nextest_list
+
+    real_popen = subprocess.Popen
+    sample_json = json.dumps({"rust-build-meta": {"target-directory": str(tmp_path / "target")}, "rust-suites": {}})
+
+    def _fake_popen_ok(cmd, **kwargs):
+        script = (
+            "import sys\n"
+            "sys.stderr.write('   Compiling core-lib v0.1.0\\n')\n"
+            "sys.stderr.flush()\n"
+            f"sys.stdout.write({sample_json!r})\n"
+            "sys.stdout.flush()\n"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_ok)
+    req = CargoRunRequest(cwd=tmp_path, output_directory=tmp_path / "out")
+    listed, rc, err = _nextest_list(req, [], {})
+    captured = capsys.readouterr()
+    assert rc == 0 and err is None and listed is not None
+    assert "Compiling core-lib v0.1.0" in captured.err
+    assert captured.out == ""
+
+    def _fake_popen_fail(cmd, **kwargs):
+        script = "import sys; sys.stderr.write('error: could not compile `app`\\n'); sys.exit(101)\n"
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_fail)
+    listed_fail, rc_fail, err_fail = _nextest_list(req, [], {})
+    captured_fail = capsys.readouterr()
+    assert listed_fail is None and rc_fail == 101
+    assert err_fail is not None and "could not compile `app`" in err_fail
+    assert "could not compile `app`" in captured_fail.err

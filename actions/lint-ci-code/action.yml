@@ -46,45 +46,24 @@ runs:
         download_dir="$RUNNER_TEMP/shared-ci-lint-downloads"
         mkdir -p "$tool_dir" "$download_dir"
 
-        # Download only what the cache did not restore. github.com's release-download redirect can serve cached 504s
-        # for some assets while the asset storage and the REST API stay healthy, so a failed download falls back to
-        # the API's asset endpoint, which redirects to the same file. The pinned checksums are checked either way.
-        fetch() {
-          local url="$1" out="$2"
-          [ -s "$out" ] && return 0
-          curl --fail --silent --show-error --location --retry 2 --retry-delay 3 --retry-all-errors \
-            --output "$out" "$url" && return 0
+        # shellcheck disable=SC1091
+        source "$GITHUB_ACTION_PATH/../../scripts/ci/fetch-release.sh"
 
-          local path="${url#https://github.com/}"
-          local repo="${path%%/releases/download/*}" rest="${path#*/releases/download/}"
-          local tag="${rest%%/*}" file="${rest#*/}"
-          echo "::warning::Release download failed for $file; retrying through the GitHub REST API"
-          local auth=()
-          [ -n "${GH_TOKEN:-}" ] && auth=(--header "Authorization: Bearer $GH_TOKEN")
-          local asset_id
-          asset_id="$(curl --fail --silent --show-error --retry 3 --retry-delay 3 --retry-all-errors "${auth[@]}" \
-            --header "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/releases/tags/$tag" \
-            | python3 -c 'import json, sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"] == sys.argv[1]))' "$file")"
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 3 --retry-all-errors "${auth[@]}" \
-            --header "Accept: application/octet-stream" \
-            --output "$out" "https://api.github.com/repos/$repo/releases/assets/$asset_id"
-        }
-
-        fetch "https://github.com/mpalmer/action-validator/releases/download/v0.9.0/action-validator_linux_amd64" \
+        fetch_release_asset "https://github.com/mpalmer/action-validator/releases/download/v0.9.0/action-validator_linux_amd64" \
           "$download_dir/action-validator"
         echo "9f42f94fca5b8d04c13bccfbb331104b37a9250650d89ae58dc888d46206f9b9  $download_dir/action-validator" \
           | sha256sum --check --strict
         install -m 0755 "$download_dir/action-validator" "$tool_dir/action-validator"
 
         actionlint_archive="$download_dir/actionlint.tar.gz"
-        fetch "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
+        fetch_release_asset "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
           "$actionlint_archive"
         echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $actionlint_archive" \
           | sha256sum --check --strict
         tar -xzf "$actionlint_archive" -C "$tool_dir" actionlint
 
         shellcheck_archive="$download_dir/shellcheck.tar.xz"
-        fetch "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz" \
+        fetch_release_asset "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz" \
           "$shellcheck_archive"
         echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $shellcheck_archive" \
           | sha256sum --check --strict

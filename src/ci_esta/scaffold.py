@@ -20,6 +20,7 @@ import argparse
 import json
 import re
 import sys
+import tomllib
 from enum import StrEnum
 from pathlib import Path
 
@@ -34,6 +35,8 @@ from ci_esta.workflow_contracts import PR_EVIDENCE_STEP_TEMPLATE
 
 OBSERVER_DEFAULT_PATH = ".github/workflows/observe-ci.yml"
 CHECKPOINT_DEFAULT_PATH = ".github/workflows/weekly-checkpoint.yml"
+CARGO_DEFAULT_PATH = ".github/workflows/rust-ci.yml"
+RUST_TOOLCHAIN_TAG_RE = re.compile(r"^(?:stable|beta|nightly|\d+\.\d+(?:\.\d+)?)$")
 # Keyed on head_branch (falling back to run id) rather than pull_requests[0].number so
 # workflow_run:requested and workflow_run:completed always share one concurrency group even
 # when GitHub omits workflow_run.pull_requests on completed.
@@ -54,6 +57,7 @@ class Feature(StrEnum):
     LINT_CI_CODE = "lint-ci-code"
     MEASURE_RUNNER_CPU = "measure-runner-cpu"
     WEEKLY_CHECKPOINT = "weekly-checkpoint"
+    CARGO = "cargo"
 
 
 class ScaffoldResult(BaseModel):
@@ -292,6 +296,161 @@ def _render_measure_runner_cpu() -> str:
     )
 
 
+def _detect_rust_toolchain(root: Path) -> str | None:
+    """Read `[toolchain].channel` from `rust-toolchain.toml` (or `rust-toolchain`) when present."""
+    for name in ("rust-toolchain.toml", "rust-toolchain"):
+        path = root / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            toolchain = parsed.get("toolchain")
+            if isinstance(toolchain, dict):
+                channel = toolchain.get("channel")
+                if isinstance(channel, str) and channel.strip():
+                    return channel.strip()
+        if name == "rust-toolchain":
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if line and not line.startswith("#") and "=" not in line and not line.startswith("["):
+                    return line
+    return None
+
+
+def _render_cargo_toolchain_step(channel: str | None) -> list[str]:
+    if channel is None:
+        return ["      - uses: dtolnay/rust-toolchain@stable"]
+    if RUST_TOOLCHAIN_TAG_RE.fullmatch(channel):
+        return [f"      - uses: dtolnay/rust-toolchain@{channel}"]
+    return [
+        "      - uses: dtolnay/rust-toolchain@master",
+        "        with:",
+        f"          toolchain: {_yaml_single_quote(channel)}",
+    ]
+
+
+def _render_cargo(*, toolchain: str | None) -> str:
+    """Build `.github/workflows/rust-ci.yml` with plan-work, scoped check/test, and validation-gate."""
+    toolchain_step = _render_cargo_toolchain_step(toolchain)
+    lines = [
+        "name: Rust CI",
+        "",
+        "on:",
+        "  pull_request:",
+        "  push:",
+        "    branches: [main]",
+        "  workflow_dispatch:",
+        "",
+        "permissions:",
+        "  actions: read",
+        "  contents: read",
+        "",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        "",
+        "jobs:",
+        "  plan:",
+        "    name: Evidence plan",
+        "    runs-on: ubuntu-latest",
+        "    timeout-minutes: 10",
+        "    outputs:",
+        "      lanes: ${{ steps.plan.outputs.lanes || '{}' }}",
+        "      selection-base: ${{ steps.plan.outputs.selection-base || '' }}",
+        "      cargo-packages: ${{ steps.plan.outputs.cargo-packages || '{}' }}",
+        "    steps:",
+        "      - uses: actions/checkout@v7",
+        "        with:",
+        "          fetch-depth: 0",
+        *toolchain_step,
+        "      - id: plan",
+        "        uses: gigaverse-app/ci-esta/actions/plan-work@v1",
+        "        with:",
+        "          install-cargo-selective: 'true'",
+        "",
+        "  check:",
+        "    name: Cargo check",
+        "    needs: [plan]",
+        "    if: ${{ !cancelled() && (needs.plan.result != 'success' || "
+        "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').check) != 'false') }}",
+        "    runs-on: ubuntu-latest",
+        "    timeout-minutes: 20",
+        "    steps:",
+        "      - uses: actions/checkout@v7",
+        *toolchain_step,
+        "      - uses: Swatinem/rust-cache@v2",
+        "        with:",
+        "          shared-key: check",
+        "          save-if: ${{ github.ref == 'refs/heads/main' }}",
+        "      - name: Check Cargo targets",
+        "        run: cargo check --all-targets --locked "
+        "${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').check || '--workspace' }}",
+        "",
+        "  test:",
+        "    name: Cargo tests",
+        "    needs: [plan]",
+        "    if: ${{ !cancelled() && (needs.plan.result != 'success' || "
+        "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').test) != 'false') }}",
+        "    runs-on: ubuntu-latest",
+        "    timeout-minutes: 30",
+        "    steps:",
+        "      - uses: actions/checkout@v7",
+        "        with:",
+        "          fetch-depth: 0",
+        *toolchain_step,
+        "      - uses: Swatinem/rust-cache@v2",
+        "        with:",
+        "          shared-key: test",
+        "          save-if: ${{ github.ref == 'refs/heads/main' }}",
+        "      - id: prev",
+        "        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1",
+        "        with:",
+        "          artifact-pattern: cargo-test-results-*",
+        "          test-files: nextest",
+        "          output: ${{ runner.temp }}/previous-failures.txt",
+        "      - id: cargo",
+        "        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1",
+        "        with:",
+        "          base: ${{ needs.plan.outputs.selection-base }}",
+        "          install-cargo-selective: 'true'",
+        "          previous-failures: ${{ steps.prev.outputs.failures-file }}",
+        "          doctests: 'true'",
+        "      - if: ${{ always() }}",
+        "        uses: actions/upload-artifact@v7",
+        "        with:",
+        "          name: cargo-test-results-${{ github.run_attempt }}",
+        "          path: ${{ runner.temp }}/cargo-test-selection/junit-*.xml",
+        "          if-no-files-found: ignore",
+        "      - if: ${{ always() }}",
+        "        uses: actions/upload-artifact@v7",
+        "        with:",
+        "          name: cargo-work-selection",
+        "          path: ${{ runner.temp }}/cargo-test-selection/ci-work-selection.json",
+        "          if-no-files-found: ignore",
+        "",
+        "  validation-gate:",
+        "    name: Validation gate",
+        "    needs: [plan, check, test]",
+        "    if: ${{ !cancelled() }}",
+        "    runs-on: ubuntu-latest",
+        "    timeout-minutes: 5",
+        "    steps:",
+        "      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1",
+        "        with:",
+        "          needs: ${{ toJSON(needs) }}",
+        "          planner: plan",
+        "          lanes: ${{ needs.plan.outputs.lanes || '{}' }}",
+        "          lane-jobs: '{\"check\":[\"check\"],\"test\":[\"test\"]}'",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def generate(
     feature: Feature,
     *,
@@ -348,6 +507,20 @@ def generate(
             feature=feature,
             content=content,
             default_path=CHECKPOINT_DEFAULT_PATH,
+        )
+
+    if feature is Feature.CARGO:
+        toolchain = _detect_rust_toolchain(root)
+        notes = (
+            [f"Detected Rust toolchain '{toolchain}' from rust-toolchain configuration."]
+            if toolchain is not None
+            else ["No rust-toolchain.toml detected; defaulting to dtolnay/rust-toolchain@stable."]
+        )
+        return ScaffoldResult(
+            feature=feature,
+            content=_render_cargo(toolchain=toolchain),
+            default_path=CARGO_DEFAULT_PATH,
+            notes=notes,
         )
 
     raise ValueError(f"Unsupported feature: {feature}")

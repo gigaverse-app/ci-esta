@@ -27,6 +27,10 @@ inputs:
   artifact-name:
     description: Upload the lane plan under this name for CI-esta's report. Empty skips the upload.
     default: test-lane-selection
+  install-cargo-selective:
+    description: "Install the pinned, checksum-verified cargo-selective binary for module-precision Rust planning when not already on PATH."
+    required: false
+    default: 'false'
 outputs:
   selection-base:
     description: Exact commit used to select work. Empty on a full checkpoint or full-suite fallback. An empty base requires full file selection.
@@ -67,6 +71,17 @@ runs:
       continue-on-error: true
       with:
         bun-version-file: ${{ steps.bun.outputs.version-file }}
+    - name: Install cargo-selective for module-precision Rust planning
+      id: cargo-selective
+      if: ${{ inputs.install-cargo-selective == 'true' }}
+      # A failed install leaves the planner's conservative package-precision fallback.
+      continue-on-error: true
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/install-cargo-selective.sh"
     - uses: actions/cache@v5
       continue-on-error: true
       with:
