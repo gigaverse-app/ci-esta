@@ -1,6 +1,6 @@
 # CI-esta
 
-> CI-esta is a free, open source toolkit that makes GitHub Actions faster and cheaper. It runs only the tests and jobs a change can affect in Python (pytest), Rust (Cargo, cargo-nextest) and Bun projects, reuses jobs that already passed with the same inputs, runs earlier failures first, and reports time, runner use and the critical path. When it is unsure it runs more work, and its required check fails if planning fails. It needs no hosted service.
+> CI-esta is a free, open source toolkit that makes GitHub Actions faster and cheaper. It runs only the tests and jobs a change can affect in Python (pytest), Rust (Cargo, cargo-nextest) and Bun projects, can reuse jobs that already passed with the same inputs, can run earlier failures first, and reports time, runner use and the critical path. When it is unsure it runs more work, and its required check fails if planning fails. It needs no hosted service.
 
 To set CI-esta up in a repository with a coding agent, give the agent this one prompt: "Set up CI-esta in this repository. Fetch https://ci-esta.readthedocs.io/en/latest/agent-setup.md and follow it." The agent measures a completed run, makes one change and proves it; merging, required checks and repository settings stay with a person.
 
@@ -22,7 +22,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Rust and Cargo test selection](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/): affected tests, packages and lanes with cargo-selective and cargo-nextest; start with `ci-esta init cargo`
 - [Bun test selection](https://ci-esta.readthedocs.io/en/latest/docs/bun-test-selection/): affected `bun test` files from Bun's own import graph
 - [Selection and evidence policy](https://ci-esta.readthedocs.io/en/latest/docs/test-selection-policy/): which runs are selective, which are full, and what each fallback does
-- [Run earlier failures first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/): tests that failed on the last push run before the rest
+- [Run earlier failures first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/): an optional step that runs the tests that failed on the last push before the rest
 - [Pack short matrix jobs onto fewer runners](https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/): when per-job setup dominates many short jobs (tox, nox, uv)
 - [Remove waste that the workflow file shows](https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/): missing cancel rules, time limits and caches, and runs started twice
 - [Cache Python environments](https://ci-esta.readthedocs.io/en/latest/docs/environment-cache/): when dependency installation dominates
@@ -38,6 +38,7 @@ To set CI-esta up in a repository with a coding agent, give the agent this one p
 - [Critical-path analysis](https://ci-esta.readthedocs.io/en/latest/docs/critical-path/): observed chain, execution path and slack
 - [Report before-and-after impact](https://ci-esta.readthedocs.io/en/latest/docs/measured-impact/)
 - [Find wasted runner time in past runs](https://ci-esta.readthedocs.io/en/latest/docs/run-waste/): replaced, repeated and documentation-only work over weeks of runs, ranked by what each fix saves
+- [Rust CI case study](https://ci-esta.readthedocs.io/en/latest/docs/benchmarks/2027-01-02-rust-ci-acceleration/): git-cliff, just and the 69-crate oxc workspace, with run links, cache state and limits
 - [Case studies](https://ci-esta.readthedocs.io/en/latest/docs/case-studies/): verified before-and-after timings across production and open-source repositories, plus lessons turned into static guards
 
 ## Optional

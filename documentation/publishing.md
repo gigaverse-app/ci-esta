@@ -56,8 +56,8 @@ becomes the default version, change this file, `CANONICAL_SITE` in
 - `llms-full.txt` holds every page. The build writes it, so it is not in Git.
 - Each page is also published as Markdown: `docs/quickstart/` has `docs/quickstart.md`.
 
-`check_site.py` fails if a link in `llms.txt` is broken or if `llms-full.txt`
-differs from the pages.
+`check_site.py` fails if a link in `llms.txt` is broken, or if the text or any link
+target in `llms-full.txt` differs from the pages.
 
 ## Search measurement
 
@@ -116,7 +116,13 @@ python documentation/charts.py
 
 This rewrites the SVG files, their alt text and every embedded copy, including the
 ones in `README.md`. The site build and `check_site.py` both fail when any of them
-differs from its table. To show a chart on another page, add
+differs from its table.
+
+They do not read prose. When a number changes, also search the README, homepage and
+FAQ for sentences that repeat it, such as "24× faster". Nor do they notice a chart
+that was removed from one page while another page still shows it.
+
+To show a chart on another page, add
 `<!-- chart:NAME -->` and `<!-- /chart -->` on two lines and run the script.
 
 ### Mermaid diagrams

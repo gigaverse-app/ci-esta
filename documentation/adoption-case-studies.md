@@ -14,7 +14,7 @@ Every Sunday, the web app builds its mock app, starts a local server and emulato
 In each of the first three Sunday/Monday pairs in November 2026, both runs used the same commit and already used CI-esta. Sunday exercised the full-checkpoint policy and Monday exercised the affected-change policy. Each Monday’s planner log identified the preceding Sunday run as its baseline. All six runs passed. Times below run from workflow creation to the required check finishing, including queueing, planning and reporting.
 
 <!-- chart:unchanged-nights -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="../docs/assets/charts/unchanged-nights-dark.svg"><img alt="Nothing changed: green in 38–41 s, not 15–16 min. Time to the required check, two runs of the same commit in each pair. Nov 1 and Nov 2 (estimated cost 21.0¢ to 1.8¢): full checkpoint 15m 10s, unchanged night 38s; Nov 8 and Nov 9 (estimated cost 23.4¢ to 1.8¢): full checkpoint 16m 20s, unchanged night 40s; Nov 15 and Nov 16 (estimated cost 22.2¢ to 1.8¢): full checkpoint 16m 09s, unchanged night 41s." src="../docs/assets/charts/unchanged-nights-light.svg" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../docs/assets/charts/unchanged-nights-dark.svg"><img alt="Nothing changed: green in 38–41 s, not 15–16 min. Time to the required check, two runs of the same commit in each pair. Nov 1 and Nov 2 (estimated cost 21.0¢ to 1.8¢): Full checkpoint 15m 10s, Unchanged night 38s; Nov 8 and Nov 9 (estimated cost 23.4¢ to 1.8¢): Full checkpoint 16m 20s, Unchanged night 40s; Nov 15 and Nov 16 (estimated cost 22.2¢ to 1.8¢): Full checkpoint 16m 09s, Unchanged night 41s." src="../docs/assets/charts/unchanged-nights-light.svg" width="720"></picture>
 <!-- /chart -->
 
 <details markdown="1">
@@ -50,7 +50,7 @@ That is **2.7× faster for 0.6¢ extra** on this pair of hosted runs. The requir
 A Bun pull request appeared to change the lockfile because the target branch had advanced. Passing the first parent of the verified PR merge from the lane planner to file selection removed that unrelated change. The team ran App Checks four times on the same merge commit with the same workflow and runners. Only the base input differed, and the second pair reversed dispatch order. All four executor lanes ran and every gate passed.
 
 <!-- chart:bun-selection -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="../docs/assets/charts/bun-selection-dark.svg"><img alt="Bun: 60% fewer test files, 6% less waiting. Percent of the run with all 829 files, mean of two runs each on one commit. Before, 829 files 100%, files run, 328 40%, runner time 81%, estimated cost 86%, time to green 94%." src="../docs/assets/charts/bun-selection-light.svg" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../docs/assets/charts/bun-selection-dark.svg"><img alt="Bun: 60% fewer test files, 6% less waiting. Percent of the run with all 829 files, mean of two runs each on one commit. Before, 829 files 100%, Files run, 328 40%, Runner time 81%, Estimated cost 86%, Time to green 94%." src="../docs/assets/charts/bun-selection-light.svg" width="720"></picture>
 <!-- /chart -->
 
 <details markdown="1">

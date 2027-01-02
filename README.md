@@ -13,14 +13,14 @@
 
 - **Affected tests only.** CI-esta follows your change through imports and packages to the pytest, `cargo-nextest` or `bun test` tests it can reach.
 - **Passing jobs rest.** A lane, which is a job or group of jobs, does not run again when the same inputs already passed.
-- **Failures first.** The tests that failed on your last push run before anything else.
+- **Failures first, if you add the step.** The tests that failed on your last push can run before the rest. [Set it up](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/)
 - **One required check.** The gate fails if a job failed, went missing, or was skipped without a plan.
 - **Honest numbers.** The pull request report shows time to green, runner time and the critical path. A value it cannot measure is never shown as zero.
 
 It is free, open source, and runs in your existing workflows on your own choice of runners.
 
 <!-- chart:unchanged-nights -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-dark.svg?v=979847df3ea9"><img alt="Nothing changed: green in 38–41 s, not 15–16 min. Time to the required check, two runs of the same commit in each pair. Nov 1 and Nov 2 (estimated cost 21.0¢ to 1.8¢): full checkpoint 15m 10s, unchanged night 38s; Nov 8 and Nov 9 (estimated cost 23.4¢ to 1.8¢): full checkpoint 16m 20s, unchanged night 40s; Nov 15 and Nov 16 (estimated cost 22.2¢ to 1.8¢): full checkpoint 16m 09s, unchanged night 41s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-light.svg?v=26e9de0534b0" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-dark.svg?v=abbc4b217e73"><img alt="Nothing changed: green in 38–41 s, not 15–16 min. Time to the required check, two runs of the same commit in each pair. Nov 1 and Nov 2 (estimated cost 21.0¢ to 1.8¢): Full checkpoint 15m 10s, Unchanged night 38s; Nov 8 and Nov 9 (estimated cost 23.4¢ to 1.8¢): Full checkpoint 16m 20s, Unchanged night 40s; Nov 15 and Nov 16 (estimated cost 22.2¢ to 1.8¢): Full checkpoint 16m 09s, Unchanged night 41s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/unchanged-nights-light.svg?v=ec88458a88ed" width="720"></picture>
 <!-- /chart -->
 
 Three pairs of browser test runs, each on one commit: **24× faster at 1/12 the estimated runner cost** when nothing relevant had changed. [See the six runs](https://ci-esta.readthedocs.io/en/latest/adoption-case-studies/)
@@ -40,21 +40,23 @@ Your agent opens a pull request with the workflow changes and measurements for y
 ```mermaid
 flowchart TD
   accTitle: How CI-esta handles a push
-  accDescr: plan-work finds the lanes a change can reach. Lanes it cannot reach are skipped. For the others, resolve-lane-evidence looks for a receipt from a passing run with the same inputs. A match means the lane rests. Otherwise the affected tests run, previous failures first. validation-gate checks every outcome. ci-observability reads the run afterwards and is not part of the gate.
+  accDescr: plan-work finds the lanes a change can reach. Lanes it cannot reach are skipped. For the others, resolve-lane-evidence looks for a receipt from a passing run with the same inputs. A match means the lane rests. Otherwise the affected tests run. An optional step runs earlier failures first. validation-gate checks every outcome. ci-observability reads the run afterwards and is not part of the gate.
   push["Push or pull request"] --> plan["<b>plan-work</b><br/>Which lanes can this change reach?"]
   plan -->|"not reached"| skip["Lane is skipped"]
   plan -->|"reached"| evidence["<b>resolve-lane-evidence</b><br/>Did these inputs already pass?"]
   evidence -->|"matching receipt"| rest["Lane rests"]
-  evidence -->|"no proof"| run["Affected tests run,<br/>earlier failures first"]
+  evidence -->|"no proof"| run["Affected tests run<br/>(optional step: earlier<br/>failures first)"]
   skip --> gate["<b>validation-gate</b><br/>Was every outcome allowed?"]
   rest --> gate
   run --> gate
   gate -.->|"after the verdict"| report["<b>ci-observability</b><br/>Time, runner use, critical path"]
 ```
 
+Each step is separate. The Python example below sets up planning and the gate. [Job reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/) and [failures first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/) are steps you add.
+
 ### A failed plan always fails the gate
 
-GitHub counts a skipped job as a pass, so a broken planner could turn a pull request green by skipping everything. CI-esta prevents that in two ways: lanes run when there is no successful plan, and the gate requires the plan itself.
+GitHub counts a skipped job as a pass, so a failed planner could turn a pull request green by skipping everything. CI-esta prevents that in two ways: lanes run when there is no successful plan, and the gate requires the plan itself.
 
 ```mermaid
 flowchart LR
@@ -131,7 +133,7 @@ jobs:
 To select test files inside a job as well, add [pytest-selective](https://github.com/gigaverse-app/pytest-selective).
 
 <!-- chart:python-selection -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-dark.svg?v=22412192b84e"><img alt="Python: run the tests the change can reach. Runner-seconds for two runs of the same commit. One MongoDB test (pytest-obligation): every test 1,602 s, affected tests 93 s; Package README (pytest-obligation): every test 1,691 s, affected tests 57 s; README (pytest-selective): every test 627 s, affected tests 48 s; One library test (due): every test 747 s, affected tests 388 s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-light.svg?v=56ea7c9e8ceb" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-dark.svg?v=9560ed07e3d1"><img alt="Python: run the tests the change can reach. Runner-seconds for two runs of the same commit. One MongoDB test (pytest-obligation): Every test 1,602 s, Affected tests 93 s; Package README (pytest-obligation): Every test 1,691 s, Affected tests 57 s; README (pytest-selective): Every test 627 s, Affected tests 48 s; One library test (due): Every test 747 s, Affected tests 388 s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/python-selection-light.svg?v=1decb76e28d4" width="720"></picture>
 <!-- /chart -->
 
 ### Rust
@@ -143,7 +145,7 @@ ci-esta init cargo --write   # creates .github/workflows/rust-ci.yml
 ```
 
 <!-- chart:rust-ci -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-dark.svg?v=3da06bb52acb"><img alt="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no cache): every job and test 513 s, one source file 273 s, documentation edit 54 s; git-cliff, 2 crates (full run: no cache for tests): every job and test 452 s, one source file 189 s, documentation edit 54 s; just, 3 packages (full run: warm cache): every job and test 136 s, documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving.." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-light.svg?v=31ce0eabfadd" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-dark.svg?v=47d0319650bb"><img alt="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no Rust cache): Every job and test 513 s, One source file 273 s, Documentation edit 54 s; git-cliff, 2 crates (full run: no Rust cache for tests): Every job and test 452 s, One source file 189 s, Documentation edit 54 s; just, 3 packages (full run: warm Rust cache): Every job and test 136 s, Documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/rust-ci-light.svg?v=4f032b4e9544" width="720"></picture>
 <!-- /chart -->
 
 [Rust guide, with the runs and cache state behind this chart](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/)
@@ -165,22 +167,22 @@ Select `bun test` files from Bun's own import graph. Your repository supplies th
 ```
 
 <!-- chart:bun-selection -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-dark.svg?v=8926fce2c0f7"><img alt="Bun: 60% fewer test files, 6% less waiting. Percent of the run with all 829 files, mean of two runs each on one commit. Before, 829 files 100%, files run, 328 40%, runner time 81%, estimated cost 86%, time to green 94%." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-light.svg?v=c144dbde2006" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-dark.svg?v=71eb516e9303"><img alt="Bun: 60% fewer test files, 6% less waiting. Percent of the run with all 829 files, mean of two runs each on one commit. Before, 829 files 100%, Files run, 328 40%, Runner time 81%, Estimated cost 86%, Time to green 94%." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/bun-selection-light.svg?v=f4711ba50394" width="720"></picture>
 <!-- /chart -->
 
 Here, most of the remaining wait was a build that selection does not shorten. [Bun guide and inventory format](https://ci-esta.readthedocs.io/en/latest/docs/bun-test-selection/)
 
 Using Jest, Vitest, Playwright, Go or something else? CI-esta can still [skip and reuse whole jobs](https://ci-esta.readthedocs.io/en/latest/docs/non-python/) and [resume an interrupted Playwright run](actions/test-recovery/README.md).
 
-## Passing work rests, even after the merge
+## Passing work can rest, even after the merge
 
-A pull request that passed has already tested the code that lands on `main`. CI-esta can reuse that result, along with lanes that passed earlier in the same pull request.
+CI-esta can reuse a lane that passed earlier in the same pull request. It can also reuse the pull request's result on `main`, if the merge leaves the lane's declared inputs unchanged. To allow that, set `reuse-after-merge: 'true'`, declare the lane's inputs, and add the step that marks which pull request a run belongs to.
 
 <!-- chart:lane-reuse -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-dark.svg?v=23e5cc3c3bbc"><img alt="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): checks run again 3m 48s, passing pr reused 49s; CI-esta PR #423, next push (same pull request): first run 3m 55s, passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): pull request 4m 25s, passing pr reused 58s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-light.svg?v=b73627fd4731" width="720"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-dark.svg?v=5775c6e56859"><img alt="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): Checks run again 3m 48s, Passing PR reused 49s; CI-esta PR #423, next push (same pull request): First run 3m 55s, Passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): Pull request 4m 25s, Passing PR reused 58s." src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/charts/lane-reuse-light.svg?v=b5235cd278c9" width="720"></picture>
 <!-- /chart -->
 
-[Set up job reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/)
+[Set up job reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/) · [Every condition for reuse after a merge](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#reuse-after-a-merge)
 
 <details>
 <summary><b>All measured results, with what changed in each repository</b></summary>
@@ -192,7 +194,7 @@ A pull request that passed has already tested the code that lands on `main`. CI-
 | Full-stack monorepo (TS + Python + Docker, anonymized) | `5m 3s` PR (`4m 0s` app PR) | **`1m 15s`** app PR · **`2m 27s`** full-Docker PR (**-51%**) · **`36s`** post-merge `main` | Per-lane `lanes-config`, [`setup-native-postgres@v1`](actions/setup-native-postgres/README.md) (`-34%`/`-35%`), [`docker-stage-key@v1`](actions/docker-stage-key/README.md) (`260s → 28s` image build), `reuse-after-merge` |
 | [`gigaverse-app/dry-lint`](https://github.com/gigaverse-app/dry-lint/pull/259) | `4m 20s` PR (`3m 48s` prior `main` push; `23%` repeat waste) | **`49s`** post-merge `main` (**`59s`** runner time vs. `554s`) | `resolve-lane-evidence@v1` with `reuse-after-merge: 'true'` |
 | [`gigaverse-app/ci-esta`](https://github.com/gigaverse-app/ci-esta/pull/423) (dogfooding) | `3m 55s`–`4m 25s` full PR (`632s`–`739s` runner time) | **`1m 19s`** same-PR reuse (`102s` runner) · **`58s`** post-merge `main` (`52s` runner) | 4/4 heavy lanes reused; 14-day `doctor` waste at **2.6%** |
-| Rust trio: `git-cliff`, `just`, 69-crate `oxc` ([case study](https://ci-esta.readthedocs.io/en/latest/docs/benchmarks/2027-01-02-rust-ci-acceleration/)) | Same-workflow full: `452s` (`git-cliff`), `136s` (`just`), `513s` (`oxc`) · Adjusted pre-adoption (cold Rust): `698s`, `131s`, `345–420s` | Docs: **`54s`** (`git-cliff`, **-88.1%** full / **-92.3%** adj.), **`52s`** (`just`, **-61.8%** / **-60.3%**), **`54s`** (`oxc`, **-89.5%** / **-84.3–87.1%**) · Warm code: **`189s`** (`git-cliff`), **`273s`** (`oxc`, **-20.9–35.0%** adj.) | [`cargo-selective v0.2.0`](https://github.com/aviadr1/cargo-selective) + [`ci-esta v1.58.0`](docs/rust-test-selection.md) (`run-cargo-tests@v1`, scoped `cargo check`, `.gv-dependencies.yaml`; code runs combine selection + warm cache) |
+| Rust trio: `git-cliff`, `just`, 69-crate `oxc` ([case study](https://ci-esta.readthedocs.io/en/latest/docs/benchmarks/2027-01-02-rust-ci-acceleration/)) | Same-workflow full: `452s` (`git-cliff`), `136s` (`just`), `513s` (`oxc`) · Adjusted pre-adoption (Rust checks and tests cold): `698s`, `131s`, `345–420s` | Docs: **`54s`** (`git-cliff`, **-88.1%** full / **-92.3%** adj.), **`52s`** (`just`, **-61.8%** / **-60.3%**), **`54s`** (`oxc`, **-89.5%** / **-84.3–87.1%**) · Warm code: **`189s`** (`git-cliff`), **`273s`** (`oxc`, **-20.9–35.0%** adj.) | [`cargo-selective v0.2.0`](https://github.com/aviadr1/cargo-selective) + [`ci-esta`](docs/rust-test-selection.md) (`run-cargo-tests`, scoped `cargo check`, `.gv-dependencies.yaml`; code runs combine selection + warm cache). Measured on CI-esta's `main` branch; adopters get these actions on `@v1` since `v1.58.0` |
 
 [![Watch the CI-esta Rust promo video (19s): "Passed checks sleep. Only what's needed runs. 88% faster on Rust."](https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/rust-ci-promo-poster.jpg)](https://github.com/aviadr1/cargo-selective/releases/download/v0.2.0/ci-esta-rust-promo.mp4)
 

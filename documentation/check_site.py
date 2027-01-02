@@ -6,7 +6,7 @@ import struct
 from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
 import charts
@@ -108,22 +108,40 @@ def check_diagrams(page, markdown):
             assert re.search(rf"^\s*{label}\s*:\s*\S", diagram, flags=re.M), f"{page}: Mermaid diagram without {label}"
 
 
+# A link target in Markdown, and one in an HTML attribute.
+MARKDOWN_TARGET = re.compile(r"(?:\]\(|^\[[^]]+\]:\s*)([^\s)]+)", re.M)
+HTML_TARGET = re.compile(r'\b(?:href|src|poster)="([^"]+)"')
+
+
 def check_llms_full(site, canonical_urls):
-    """llms-full.txt must hold every page, word for word, with links that work outside the page."""
-    def words(markdown):
+    """llms-full.txt must hold every page, word for word, with each link leading where the page's own link leads."""
+    def readable(markdown):
         markdown = re.sub(r"\A---\n.*?\n---\n", "", markdown, flags=re.S)
-        return re.sub(r"(\]\()[^\s)]+", r"\1", re.sub(r"<(style|svg|script)\b.*?</\1>\n?", "", markdown, flags=re.S)).strip()
+        return re.sub(r"<(style|svg|script)\b.*?</\1>\n?", "", markdown, flags=re.S).strip()
+
+    def split_targets(markdown):
+        """Return the text without its link targets, then the Markdown targets and the HTML targets outside examples."""
+        prose = re.sub(r"^```.*?^```", "", markdown, flags=re.M | re.S)
+        words = markdown
+        for pattern in (MARKDOWN_TARGET, HTML_TARGET):
+            words = pattern.sub(lambda link: link[0].replace(link[1], ""), words)
+        return words, MARKDOWN_TARGET.findall(prose), HTML_TARGET.findall(prose)
 
     text = (site / "llms-full.txt").read_text(encoding="utf-8")
     sections = dict(re.findall(r"\n---\n\nSource: (\S+)\n\n(.*?)(?=\n---\n\nSource: |\Z)", text, flags=re.S))
     assert sections.keys() == canonical_urls, f"llms-full.txt pages differ: {sorted(sections.keys() ^ canonical_urls)}"
     base = min(canonical_urls, key=len)
     for url, body in sections.items():
-        raw = (site / f"{url[len(base):].strip('/') or 'index'}.md").read_text(encoding="utf-8")
-        assert words(body) == words(raw), f"llms-full.txt differs from {url}"
-        prose = re.sub(r"^```.*?^```", "", body, flags=re.M | re.S)
-        relative = [link for link in re.findall(r"\]\(([^)\s]+)", prose) if not urlsplit(link).scheme]
-        assert not relative, f"llms-full.txt has relative links from {url}: {relative}"
+        source = f"{url[len(base):].strip('/') or 'index'}.md"
+        words, links, attributes = split_targets(readable((site / source).read_text(encoding="utf-8")))
+        found_words, found_links, found_attributes = split_targets(body.strip())
+        assert found_words == words, f"llms-full.txt differs from {url}"
+        expected = [urljoin(base + source, link) for link in links] + [urljoin(url, link) for link in attributes]
+        for found, target in zip(found_links + found_attributes, expected, strict=True):
+            assert found == target, f"llms-full.txt links to {found} instead of {target} in {url}"
+            if target.startswith(base):
+                path = site / urlsplit(target[len(base):]).path
+                assert path.is_file() or (path / "index.html").is_file(), f"{url} links to missing {target}"
 
 
 def check_robots(site, base):

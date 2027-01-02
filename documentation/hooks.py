@@ -25,6 +25,7 @@ PAGES: list = []
 CHART = re.compile(r'<!-- chart:[\w-]+ -->\n<picture><source [^>]*srcset="([^"]+)">'
                    r'<img alt="([^"]*)" src="([^"]+)"[^>]*></picture>\n<!-- /chart -->')
 DARK_IMAGE = re.compile(r"\n!\[[^\]]*\]\([^)]*#only-dark\)(?:\{[^}]*\})?")
+FENCE = re.compile(r"(^```[^\n]*\n.*?^```[^\n]*$)", re.M | re.S)
 PAGE_ART = re.compile(r"<(style|svg|script)\b.*?</\1>\n?", re.S)
 
 
@@ -110,7 +111,7 @@ def on_page_markdown(markdown, page, config, files):
 
     markdown = CHART.sub(themed, markdown)
     # Preserve executable examples verbatim. Rewrite inline and reference Markdown links.
-    parts = re.split(r"(^```[^\n]*\n.*?^```[^\n]*$)", markdown, flags=re.M | re.S)
+    parts = FENCE.split(markdown)
     for index in range(0, len(parts), 2):
         parts[index] = re.sub(r"(\]\()([^\s)]+)([^)]*\))", lambda m: m[1] + rewrite(m[2]) + m[3], parts[index])
         parts[index] = re.sub(r"^(\[[^]]+\]:\s*)(\S+)", lambda m: m[1] + rewrite(m[2]), parts[index], flags=re.M)
@@ -127,13 +128,15 @@ def llms_full(config):
     """Every page, in navigation order, as one Markdown file with absolute links."""
     parts = [f"# {config.site_name}: full documentation\n\n> {config.site_description}\n"]
     for page in PAGES:
-        url = config.site_url + page.file.src_uri
-
-        def absolute(link, url=url):
-            return link[1] + urljoin(url, link[2])
-
-        body = re.sub(r"(\]\()([^\s)]+)", absolute, PAGE_ART.sub("", RAW_PAGES[page.file.src_uri])).strip()
-        parts.append(f"\n---\n\nSource: {page.canonical_url}\n\n{body}\n")
+        # Markdown links are written for the page's `.md` file, HTML attributes for the rendered page.
+        markdown_base, html_base = config.site_url + page.file.src_uri, page.canonical_url
+        blocks = FENCE.split(PAGE_ART.sub("", RAW_PAGES[page.file.src_uri]))
+        for index in range(0, len(blocks), 2):
+            for pattern, base in ((r"(\]\()([^\s)]+)", markdown_base), (r"^(\[[^]]+\]:\s*)(\S+)", markdown_base),
+                                  (r'(\b(?:href|src|poster)=")([^"]+)', html_base)):
+                blocks[index] = re.sub(pattern, lambda link, base=base: link[1] + urljoin(base, link[2]),
+                                       blocks[index], flags=re.M)
+        parts.append(f"\n---\n\nSource: {page.canonical_url}\n\n{''.join(blocks).strip()}\n")
     return "".join(parts)
 
 

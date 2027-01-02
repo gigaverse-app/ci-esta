@@ -156,7 +156,7 @@ def bars(theme: str, title: str, subtitle: str, groups, show, saved: bool = True
             if saved and index:
                 reduction = 100 * (1 - value / entries[0][1])
                 text(WIDTH - PAD, y + 13, f"\N{MINUS SIGN}{reduction:.0f}%", weight=600, anchor="end")
-            spoken.append(f"{label.lower() if index or name else label} {show(value)}")
+            spoken.append(f"{label} {show(value)}")
             y += 24
         y += 16
         described = f"{name} ({detail})" if name and detail else name
@@ -165,7 +165,7 @@ def bars(theme: str, title: str, subtitle: str, groups, show, saved: bool = True
         text(PAD, y + 6, note, size=13, color="muted")
         y += 19
     height = y + 8
-    alt = ". ".join([title, subtitle, "; ".join(data), *notes]) + "."
+    alt = ". ".join(part.rstrip(".") for part in (title, subtitle, "; ".join(data), *notes)) + "."
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height:g}" viewBox="0 0 {WIDTH} {height:g}" '
         f'role="img" aria-label="{escape(alt, quote=True)}" '
@@ -200,7 +200,7 @@ def rust_ci(theme):
         entries = [("Every job and test", number(full)), ("Documentation edit", number(docs))]
         if NUMBER.search(source):
             entries.insert(1, ("One source file", number(source)))
-        groups.append((f"{fork}, {size}", f"full run: {cache.lower()}", entries))
+        groups.append((f"{fork}, {size}", f"full run: {cache[0].lower()}{cache[1:]}", entries))
     return bars(
         theme,
         "Rust: CI time follows the size of the change",

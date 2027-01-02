@@ -60,7 +60,8 @@ Rollout phases referenced below:
   - Warm scoped code PRs used **`58.2%` fewer runner-seconds on `git-cliff`** (`452s → 189s`,
     `178s → 119s` gate wall) and **`46.8%` fewer on `oxc`** (`513s → 273s`, `405s → 219s` gate
     wall); these combine selection with warm Rust caches against cold full runs.
-- **Adjusted pre-adoption comparisons (all pre-adoption Rust jobs ran without a Rust cache):**
+- **Adjusted pre-adoption comparisons (no pre-adoption check, lint or test job restored a
+  Rust cache; `just`'s `6s` `pages` job did):**
   - **`aviadr1/git-cliff`** (`698s` adjusted baseline, which still includes a `61s` `Check` job and
     `cargo tarpaulin` coverage dropped in the adopted workflow; `637s` without `Check`): Wave 2
     docs-only `54s` (**-92.3%** vs. `698s`; **-91.5%** vs. `637s`); Wave 2 warm scoped `logger.rs`
@@ -88,10 +89,10 @@ Rollout phases referenced below:
 
 <video controls playsinline preload="metadata" poster="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/rust-ci-promo-poster.jpg" style="width: 100%; max-width: 960px; border-radius: 10px;">
   <source src="https://github.com/aviadr1/cargo-selective/releases/download/v0.2.0/ci-esta-rust-promo.mp4" type="video/mp4">
-  <a href="https://github.com/aviadr1/cargo-selective/releases/download/v0.2.0/ci-esta-rust-promo.mp4">
-    <img src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/rust-ci-promo-poster.jpg" alt="Watch the 19-second CI-esta Rust promo video: Passed checks sleep. Only what's needed runs. 88% faster on Rust." style="width: 100%; max-width: 960px; border-radius: 10px;">
-  </a>
 </video>
+
+<!-- GitHub removes the player above and the style below, so it shows this poster. The site shows only the player. -->
+<p style="display: none"><a href="https://github.com/aviadr1/cargo-selective/releases/download/v0.2.0/ci-esta-rust-promo.mp4"><img src="https://raw.githubusercontent.com/gigaverse-app/ci-esta/main/docs/assets/rust-ci-promo-poster.jpg" alt="Watch the 19-second CI-esta Rust promo video: Passed checks sleep. Only what's needed runs. 88% faster on Rust." width="960"></a></p>
 
 *19-second overview (1920×1080, 60 fps, H.264/AAC; music: "Disco Medusae" by Kevin MacLeod, CC BY 4.0):
 "Every push. Every check. Every time. Again." → "CI-esta — Passed checks sleep. Only what's needed
@@ -143,7 +144,7 @@ performed extra check/coverage work noted below.
 
 **Exact derivation of the adjusted pre-adoption totals (from raw GitHub API timestamps):**
 
-- **`git-cliff` `698s` adjusted (`637s` without `Check`)** ([PR #1](https://github.com/aviadr1/git-cliff/pull/1), run [`53223874639`](https://github.com/aviadr1/git-cliff/actions/runs/53223874639)): sums `Test suite` (`273s`) + `Doctests` (`97s`) + `Lints` (`94s`) + `Formatting` (`16s`) + `Check Rust version` (`83s`) + `Check NodeJS tarball` (`20s`) + `Links` (`48s`) + `Typos` (`6s`) + `Check` (`61s`) = **`698s`**, excluding dropped `Benchmarks` (`496s`), `Run profiler` (`310s`), and `Build Nix flake` (`250s`). **Important workflow differences:** (1) `Check` (`61s`) has no job in the adopted workflow (`637s` without it); (2) `Test suite` (`273s`) ran `cargo tarpaulin` coverage and a Codecov upload (and pedantic Clippy was dropped in the adopted workflow) — its tests passed, and the job failed on the Codecov upload (`Token required - not valid tokenless upload`); (3) all pre-adoption Rust jobs with a cache step were cold, whereas `189s` (`53301038543`) restored warm caches.
+- **`git-cliff` `698s` adjusted (`637s` without `Check`)** ([PR #1](https://github.com/aviadr1/git-cliff/pull/1), run [`53223874639`](https://github.com/aviadr1/git-cliff/actions/runs/53223874639)): sums `Test suite` (`273s`) + `Doctests` (`97s`) + `Lints` (`94s`) + `Formatting` (`16s`) + `Check Rust version` (`83s`) + `Check NodeJS tarball` (`20s`) + `Links` (`48s`) + `Typos` (`6s`) + `Check` (`61s`) = **`698s`**, excluding dropped `Benchmarks` (`496s`), `Run profiler` (`310s`), and `Build Nix flake` (`250s`). **Important workflow differences:** (1) `Check` (`61s`) has no job in the adopted workflow (`637s` without it); (2) `Test suite` (`273s`) ran `cargo tarpaulin` coverage and a Codecov upload (and pedantic Clippy was dropped in the adopted workflow) — its tests passed, and the job failed on the Codecov upload (`Token required - not valid tokenless upload`); (3) all of `git-cliff`'s pre-adoption Rust jobs with a cache step were cold, whereas `189s` (`53301038543`) restored warm caches.
 - **`oxc` `345–420s` cold Rust range** (`348–423s` elapsed): all three passing pre-adoption runs of the clean single-job `ubuntu-24.04` workflow logged `No cache found` at `rust-cache`: [`53228625380`](https://github.com/aviadr1/oxc/actions/runs/53228625380) (`345s` / `348s` wall, [PR #1](https://github.com/aviadr1/oxc/pull/1)), [`53229315307`](https://github.com/aviadr1/oxc/actions/runs/53229315307) (`348s`, `main` push), and [`53229462874`](https://github.com/aviadr1/oxc/actions/runs/53229462874) (`420s` / `423s` wall, [PR #2](https://github.com/aviadr1/oxc/pull/2) — only the `pnpm` store restored; Rust cache missed).
 - **`just` `131s` adjusted Linux subtotal** ([PR #1](https://github.com/aviadr1/just/pull/1), run [`53223679576`](https://github.com/aviadr1/just/actions/runs/53223679576)): sums the 4 Linux jobs — `test (ubuntu-latest)` (`42s`) + `msrv` (`46s`) + `lint` (`37s`) + `pages` (`6s`) = **`131s`**, excluding dropped `test (macos-latest)` (`70s`, plus `356s` queue wait) and `test (windows-latest)` (`148s`).
 

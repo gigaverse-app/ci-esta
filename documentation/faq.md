@@ -34,15 +34,15 @@ It compares your commit with its base and follows each changed file through impo
 
 ### Can CI-esta skip a test that would fail?
 
-Yes, if the test depends on something CI-esta cannot see. Examples are a file the test reads at run time without a declaration, an external service, or a container tag that moved. CI-esta reduces this risk by running everything when a dependency is uncertain, by running earlier failures again, and by letting you [replay a configuration against past failures](../docs/quickstart.md#diagnose-and-scaffold-in-one-command). Keep a scheduled full run to catch what remains.
+Yes, if the test depends on something CI-esta cannot see. Examples are a file the test reads at run time without a declaration, an external service, or a container tag that moved. CI-esta reduces this risk by running everything when it finds an uncertain dependency, and by letting you [replay a configuration against past failures](../docs/quickstart.md#diagnose-and-scaffold-in-one-command). You can also [run earlier failures again](#does-it-run-tests-that-failed-last-time). Keep a scheduled full run to catch what remains.
 
 ### What happens when planning fails?
 
-The required check fails. Every lane also runs, so you still get test results, but the validation gate does not pass without a successful plan. This matters because GitHub counts a skipped job as a success, so a broken planner could otherwise turn a pull request green. [See the diagram](how-it-works.md#when-the-plan-fails-the-gate-fails)
+The required check fails. Every lane also runs, so you still get test results, but the validation gate does not pass without a successful plan. This matters because GitHub counts a skipped job as a success, so a failed planner could otherwise turn a pull request green. [See the diagram](how-it-works.md#when-the-plan-fails-the-gate-fails)
 
 ### What is a completion receipt?
 
-A receipt is a fingerprint of a job's inputs, recorded by the job's last step after every check passed. A later run with the same fingerprint can rest that job. Receipts expire after 24 hours by default, and a later failure of the same job withdraws them. [Reuse passing jobs](../docs/evidence-reuse.md)
+A receipt is a fingerprint of a job's inputs, recorded by the job's last step after the checks before it passed. A later run with the same fingerprint can rest that job, but only if the whole job succeeded on its first attempt. Receipts expire after 24 hours by default, and a newer failure of the same job can withdraw them. [Reuse passing jobs](../docs/evidence-reuse.md)
 
 ### Why is my required check stuck when a workflow is skipped?
 
@@ -50,7 +50,7 @@ GitHub leaves a required check pending if a `paths` or `branches` filter skips i
 
 ### Does it run tests that failed last time?
 
-Yes. CI-esta reads which test files failed in the branch's previous run and runs them first, even if your fix does not touch them. If they fail again, the run stops there by default, so you hear about it sooner. [Re-run what failed first](../docs/failed-first.md)
+It can, if you add a step for it. `resolve-previous-failures` reads the JUnit reports of the branch's previous run and lists up to 100 failed test files by default. Pass that list to your test step to run those files first. Pass it to `plan-work` too, or a failing job that your push does not reach can still be skipped. The workflow from `ci-esta init cargo` passes the list to its test job only. [Re-run what failed first](../docs/failed-first.md)
 
 ## Results
 
@@ -60,7 +60,14 @@ It depends on how often your changes leave jobs unaffected. In one browser workf
 
 ### How do I find what makes my workflow slow?
 
-Run `ci-esta doctor --root . --repository OWNER/REPO --since 14d`. It reads your past runs and ranks repeated work, slow steps and missing workflow settings. For a single run, `ci-esta report --critical-path` shows the chain of jobs that delayed the merge. Neither command changes your repository. [Measure the critical path](../docs/tutorials/measure-critical-path.md)
+Run `ci-esta doctor --root . --repository OWNER/REPO --since 14d`. It reads your past runs and ranks repeated work, slow steps and missing workflow settings. For a single run, this shows the chain of jobs that delayed the merge:
+
+```bash
+ci-esta report --repository OWNER/REPO --run-id RUN_ID --run-attempt 1 \
+  --gate 'Validation gate' --critical-path
+```
+
+Replace the gate with the name of your required job. Both commands read GitHub with the token in `GH_TOKEN`. `report` writes its files to `ci-esta-report/` in the current folder, and neither command changes your repository on GitHub. [Measure the critical path](../docs/tutorials/measure-critical-path.md)
 
 ### Are runner minutes the same as my bill?
 
