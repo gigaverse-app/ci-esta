@@ -26,7 +26,7 @@ from ci_esta.git import git
 from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, changed_package_inputs
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
-from ci_esta.testing.cargo.graph import cargo_lane_reasons
+from ci_esta.testing.cargo.lanes import cargo_lane_reasons
 from ci_esta.testing.lane_inference import resolve
 from ci_esta.testing.lane_report import render
 from ci_esta.testing.lane_rules import (
