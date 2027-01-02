@@ -214,7 +214,11 @@ def test_missing_graph_entry_forces_fallback_in_selection_and_lanes(cargo_repo):
 def test_shared_declarations_apply_to_non_bun_runners_in_selection_and_lanes(cargo_repo):
     repo, _, runner = cargo_repo
     write(repo, "fixtures/input.md", "v1\n")
-    write(repo, "crates/a/src/lib.rs.gv-dependency.yaml", 'dependencies:\n  - inputs: ["//fixtures/input.md"]\n')
+    write(
+        repo,
+        "crates/a/src/lib.rs.gv-dependency.yaml",
+        'dependencies:\n  - inputs: ["//fixtures/input.md"]\n    kind: content\n',
+    )
     base = commit(repo)
     write(repo, "fixtures/input.md", "v2\n")
     commit(repo)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from selective_deps import is_declaration
+from selective_deps import file_of, is_declaration
 
 from ci_esta.resources import load_per_lane_inputs
 
@@ -111,14 +111,18 @@ def matches_environment(path: str, patterns: Sequence[str]) -> bool:
 
 
 def _close_declarations(deps: set[str], declarations: Mapping[str, set[str]]) -> set[str]:
-    closed = set(deps)
+    closed = {file_of(node) for node in deps}
+    visited = set(closed)
     pending = list(closed)
     while pending:
         current = pending.pop()
         for target in declarations.get(current, ()):
-            if target not in closed:
-                closed.add(target)
-                pending.append(target)
+            path = file_of(target)
+            closed.add(path)
+            # Only `kind: import` targets (unprefixed) recurse; `@contents:` content leaves stop here.
+            if path == target and path not in visited:
+                visited.add(path)
+                pending.append(path)
     return closed
 
 
