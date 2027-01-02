@@ -572,3 +572,97 @@ test('resolveLanes default-branch direct 403 emits permission_denied mentioning 
   assert.match(result.decisions.tests.reason, /actions: read/);
   assert.ok(warnings.some((line) => /actions: read/.test(line)));
 });
+
+test('boundExecutionContext preserves values up to 4000 chars and deterministically bounds longer contexts', () => {
+  const crypto = require('node:crypto');
+  const { boundExecutionContext, MAX_EXECUTION_CONTEXT_LENGTH } = require('../../actions/resolve-lane-evidence/record.cjs');
+
+  assert.equal(MAX_EXECUTION_CONTEXT_LENGTH, 4000);
+  assert.equal(boundExecutionContext(''), '');
+  const exact = 'x'.repeat(4000);
+  assert.equal(boundExecutionContext(exact), exact);
+
+  const selectedFiles = Array.from({ length: 111 }, (_, i) => `tests/suite_${String(i).padStart(3, '0')}/test_module_${i}.py`);
+  const oversized = `scoped ${JSON.stringify(selectedFiles)}`;
+  assert.ok(oversized.length > 4000, `expected > 4000 chars, got ${oversized.length}`);
+
+  const bounded = boundExecutionContext(oversized);
+  const expectedHash = crypto.createHash('sha256').update(oversized, 'utf8').digest('hex').slice(0, 16);
+  const expectedSuffix = ` ... [truncated; len=${oversized.length}, sha256=${expectedHash}]`;
+  assert.equal(bounded.length, 4000);
+  assert.ok(bounded.endsWith(expectedSuffix));
+  assert.equal(bounded, `${oversized.slice(0, 4000 - expectedSuffix.length)}${expectedSuffix}`);
+  assert.equal(boundExecutionContext(oversized), bounded);
+
+  // Surrogate pair right at the truncation boundary must not leave a lone high surrogate.
+  const emoji = '🚀'; // 2 UTF-16 code units
+  const probeMarker = ` ... [truncated; len=4005, sha256=${'0'.repeat(16)}]`;
+  const boundaryIdx = 4000 - probeMarker.length - 1;
+  const withEmojiAtCut = `${'a'.repeat(boundaryIdx)}${emoji}${'b'.repeat(4005 - boundaryIdx - 2)}`;
+  assert.equal(withEmojiAtCut.length, 4005);
+  const boundedEmoji = boundExecutionContext(withEmojiAtCut);
+  assert.ok(boundedEmoji.length <= 4000);
+  const prefixBeforeMarker = boundedEmoji.slice(0, boundedEmoji.indexOf(' ... [truncated;'));
+  const lastCode = prefixBeforeMarker.charCodeAt(prefixBeforeMarker.length - 1);
+  assert.equal(lastCode >= 0xD800 && lastCode <= 0xDBFF, false);
+});
+
+test('writeRecord disambiguates lane-decision artifact names per lane map using the shared suffix', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { writeRecord, lanesSuffix } = require('../../actions/resolve-lane-evidence/record.cjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-esta-record-test-'));
+  const savedEnv = {
+    GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT,
+    GITHUB_WORKFLOW: process.env.GITHUB_WORKFLOW,
+    GITHUB_JOB: process.env.GITHUB_JOB,
+    PLANNER_JOB: process.env.PLANNER_JOB,
+    RUNNER_TEMP: process.env.RUNNER_TEMP,
+    EVIDENCE_LANES: process.env.EVIDENCE_LANES,
+  };
+  try {
+    process.env.GITHUB_RUN_ATTEMPT = '1';
+    process.env.GITHUB_WORKFLOW = 'CI Workflow';
+    process.env.GITHUB_JOB = 'plan';
+    process.env.PLANNER_JOB = 'Evidence plan';
+    process.env.RUNNER_TEMP = tmpDir;
+
+    const context = {
+      repo: { owner: 'o', repo: 'r' },
+      runId: 500,
+      sha: 'a'.repeat(40),
+      payload: {},
+    };
+
+    const callWrite = (lanesObj, decisions) => {
+      const lanesJson = JSON.stringify(lanesObj);
+      process.env.EVIDENCE_LANES = lanesJson;
+      const outputs = {};
+      writeRecord(context, { setOutput: (k, v) => { outputs[k] = v; } }, decisions, [], new Map());
+      return { outputs, suffix: lanesSuffix(lanesJson) };
+    };
+
+    const first = callWrite(
+      { tests: 'Test suite' },
+      { tests: { job: 'Test suite', decision: 'execute', reason_code: 'no_pr_runs' } },
+    );
+    const second = callWrite(
+      { contracts: 'Runtime contracts' },
+      { contracts: { job: 'Runtime contracts', decision: 'execute', reason_code: 'no_pr_runs' } },
+    );
+
+    assert.equal(first.outputs['lanes-name'], `ci-esta-lanes-CI-Workflow-${first.suffix}-1`);
+    assert.equal(second.outputs['lanes-name'], `ci-esta-lanes-CI-Workflow-${second.suffix}-1`);
+    assert.notEqual(first.outputs['lanes-name'], second.outputs['lanes-name']);
+    assert.match(first.suffix, /^[0-9a-f]{12}$/);
+    assert.match(second.suffix, /^[0-9a-f]{12}$/);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

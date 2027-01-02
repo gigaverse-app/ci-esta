@@ -397,12 +397,16 @@ runs:
             try {
               const fs = require('fs');
               const path = require('path');
-              const suffix = require('crypto').createHash('sha256').update(process.env.EVIDENCE_LANES).digest('hex').slice(0, 12);
+              const { lanesSuffix, boundExecutionContext } = require(`${process.env.GITHUB_ACTION_PATH}/record.cjs`);
+              const suffix = lanesSuffix(process.env.EVIDENCE_LANES);
               const name = `ci-esta-reuse-${process.env.GITHUB_JOB}-${suffix}-${process.env.GITHUB_RUN_ATTEMPT}`;
               const file = path.join(process.env.RUNNER_TEMP, `${name}.json`);
               fs.writeFileSync(file, JSON.stringify({schema_version: 'ci-esta/reuse/v1',
                 run_id: context.runId, run_attempt: attempt,
-                head_sha: context.payload.pull_request?.head.sha || context.sha, receipt: measurementReceipt, execution_context: executionContext, lanes: measuredLanes}));
+                head_sha: context.payload.pull_request?.head.sha || context.sha,
+                receipt: measurementReceipt,
+                execution_context: boundExecutionContext(executionContext),
+                lanes: measuredLanes}));
               core.setOutput('measurement-path', file);
               core.setOutput('measurement-name', name);
             } catch (error) {

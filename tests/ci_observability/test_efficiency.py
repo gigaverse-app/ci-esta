@@ -148,3 +148,38 @@ def test_collector_binds_reuse_to_this_attempt_and_reads_actual_source_duration(
     else:
         assert lanes == []
         assert bool(errors) is (variant in {"foreign", "bad-source", "aggregate-no-source-receipt"})
+
+
+def test_execution_measurement_discriminated_union_emits_single_schema_error() -> None:
+    """Validation errors target only the declared schema_version instead of all union members."""
+    import json
+
+    from ci_esta.ci_observability.efficiency import MEASUREMENT
+
+    oversized_reuse = json.dumps({
+        "schema_version": "ci-esta/reuse/v1",
+        "run_id": 431,
+        "run_attempt": 1,
+        "head_sha": "a" * 40,
+        "receipt": "Validated inputs abc",
+        "execution_context": "x" * 4001,
+        "lanes": [],
+    })
+    with pytest.raises(ValidationError) as exc_info:
+        MEASUREMENT.validate_json(oversized_reuse)
+    errors = exc_info.value.errors()
+    assert len(errors) == 1
+    assert errors[0]["type"] == "string_too_long"
+    assert errors[0]["loc"][-1] == "execution_context"
+
+    missing_tag = json.dumps({"run_id": 431, "run_attempt": 1, "head_sha": "a" * 40})
+    with pytest.raises(ValidationError) as missing_exc:
+        MEASUREMENT.validate_json(missing_tag)
+    assert len(missing_exc.value.errors()) == 1
+    assert missing_exc.value.errors()[0]["type"] == "union_tag_not_found"
+
+    unknown_tag = json.dumps({"schema_version": "ci-esta/unknown/v9", "run_id": 431, "run_attempt": 1, "head_sha": "a" * 40})
+    with pytest.raises(ValidationError) as unknown_exc:
+        MEASUREMENT.validate_json(unknown_tag)
+    assert len(unknown_exc.value.errors()) == 1
+    assert unknown_exc.value.errors()[0]["type"] == "union_tag_invalid"

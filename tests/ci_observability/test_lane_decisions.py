@@ -105,3 +105,137 @@ def test_a_receipt_whose_job_is_not_listed_is_unknown_and_not_absent():
     records, errors = collect_measurements(API(), RUN, JOBS[:1])
     assert records[0].lanes == []
     assert errors == ["ci-esta-reuse-plan-2 / tests: its job is not listed in this run"]
+
+
+class MultiAPI(GitHubActionsClient):
+    """Fake client serving arbitrary lane-explanation artifacts for multi-resolver tests."""
+
+    def __init__(self, artifacts_and_payloads: list[tuple[int, str, bytes, bool]]):
+        self._repository = "o/r"
+        self.uploads = [
+            artifact(aid, 10, fork=fork).model_copy(update={"name": name})
+            for aid, name, _payload, fork in artifacts_and_payloads
+        ]
+        self.payloads = {aid: payload for aid, _name, payload, _fork in artifacts_and_payloads}
+
+    def artifact_snapshot(self, run_id):
+        assert run_id == 10
+        return self.uploads
+
+    def read_single_file_artifact(self, artifact_id):
+        return self.payloads[artifact_id]
+
+
+def _lane_payload(lanes: list[dict], *, planner_job: str = "Plan", **overrides) -> bytes:
+    return json.dumps({
+        "schema": "ci-esta/lanes/v1",
+        "repository": "o/r",
+        "run_id": 10,
+        "run_attempt": 2,
+        "head_sha": RUN.head_sha,
+        "planner_job": planner_job,
+        "lanes": lanes,
+        **overrides,
+    }).encode()
+
+
+def test_read_lane_record_merges_multiple_suffixed_artifacts_and_preserves_legacy() -> None:
+    contract_planner = PLANNER.model_copy(update={"id": 4, "name": "Contract plan"})
+    contracts_job = PLANNER.model_copy(update={"id": 5, "name": "Contracts", "conclusion": "success"})
+    jobs = [*JOBS, contract_planner, contracts_job]
+    contracts_lane = {
+        "key": "contracts",
+        "job_name": "Contracts",
+        "decision": "execute",
+        "reason_code": "no_pr_runs",
+        "source": None,
+    }
+    proof_with_seconds = PROOF.model_copy(update={
+        "lanes": [PROOF.lanes[0].model_copy(update={"source_seconds": 42})],
+    })
+
+    # Two distinct suffixed artifacts (even from two separate passing planner jobs) merge cleanly.
+    api = MultiAPI([
+        (20, "ci-esta-lanes-Test-CI-111111111111-2", _lane_payload([LANE], planner_job="Plan"), False),
+        (21, "ci-esta-lanes-Test-CI-222222222222-2", _lane_payload([contracts_lane], planner_job="Contract plan"), False),
+        # Non-matching suffix (not 12 lowercase hex chars) must be ignored cleanly.
+        (22, "ci-esta-lanes-Test-CI-nothex-2", b"{not valid json", False),
+    ])
+    merged = read_lane_record(api, RUN, jobs, [proof_with_seconds])
+    assert merged is not None
+    assert [(lane.key, lane.decision) for lane in merged.lanes] == [
+        ("tests", "reused"),
+        ("contracts", "execute"),
+    ]
+    assert merged.lanes[0].source.duration_seconds == 42
+
+    # Legacy unsuffixed artifact remains accepted alongside suffixed artifacts.
+    legacy_plus_suffixed = MultiAPI([
+        (30, "ci-esta-lanes-Test-CI-2", _lane_payload([LANE]), False),
+        (31, "ci-esta-lanes-Test-CI-abcdef012345-2", _lane_payload([contracts_lane]), False),
+    ])
+    merged_legacy = read_lane_record(legacy_plus_suffixed, RUN, jobs, [proof_with_seconds])
+    assert merged_legacy is not None
+    assert [lane.key for lane in merged_legacy.lanes] == ["tests", "contracts"]
+
+
+def test_read_lane_record_skips_malformed_individual_artifact_without_dropping_valid_sibling() -> None:
+    contracts_job = PLANNER.model_copy(update={"id": 5, "name": "Contracts", "conclusion": "success"})
+    jobs = [*JOBS, contracts_job]
+    contracts_lane = {
+        "key": "contracts",
+        "job_name": "Contracts",
+        "decision": "execute",
+        "reason_code": "no_pr_runs",
+        "source": None,
+    }
+    api = MultiAPI([
+        (20, "ci-esta-lanes-Test-CI-aaaaaaaaaaaa-2", b"{corrupt", False),
+        (21, "ci-esta-lanes-Test-CI-bbbbbbbbbbbb-2", _lane_payload([contracts_lane], run_id=999), False),
+        (22, "ci-esta-lanes-Test-CI-cccccccccccc-2", _lane_payload([contracts_lane]), False),
+    ])
+    record = read_lane_record(api, RUN, jobs, [])
+    assert record is not None
+    assert [lane.key for lane in record.lanes] == ["contracts"]
+
+
+def test_read_lane_record_rejects_colliding_duplicate_lane_keys_across_artifacts_fail_closed() -> None:
+    contracts_job = PLANNER.model_copy(update={"id": 5, "name": "Contracts", "conclusion": "success"})
+    jobs = [*JOBS, contracts_job]
+    tests_exec = {
+        "key": "tests",
+        "job_name": "Tests",
+        "decision": "execute",
+        "reason_code": "receipt_mismatch",
+        "source": None,
+    }
+    contracts_exec = {
+        "key": "contracts",
+        "job_name": "Contracts",
+        "decision": "execute",
+        "reason_code": "no_pr_runs",
+        "source": None,
+    }
+
+    # When every lane key collides across two valid artifacts, fail closed to None.
+    all_colliding = MultiAPI([
+        (20, "ci-esta-lanes-Test-CI-111111111111-2", _lane_payload([tests_exec]), False),
+        (21, "ci-esta-lanes-Test-CI-222222222222-2", _lane_payload([tests_exec]), False),
+    ])
+    assert read_lane_record(all_colliding, RUN, jobs, []) is None
+
+    # Partial collision drops only the colliding key fail-closed and preserves unambiguous lanes.
+    partial_collision = MultiAPI([
+        (20, "ci-esta-lanes-Test-CI-111111111111-2", _lane_payload([tests_exec]), False),
+        (21, "ci-esta-lanes-Test-CI-222222222222-2", _lane_payload([tests_exec, contracts_exec]), False),
+    ])
+    record = read_lane_record(partial_collision, RUN, jobs, [])
+    assert record is not None
+    assert [lane.key for lane in record.lanes] == ["contracts"]
+
+    # Duplicate exact artifact name in snapshot fails closed.
+    duplicate_artifact_name = MultiAPI([
+        (20, "ci-esta-lanes-Test-CI-111111111111-2", _lane_payload([contracts_exec]), False),
+        (21, "ci-esta-lanes-Test-CI-111111111111-2", _lane_payload([contracts_exec]), False),
+    ])
+    assert read_lane_record(duplicate_artifact_name, RUN, jobs, []) is None

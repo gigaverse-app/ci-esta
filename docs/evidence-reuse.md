@@ -73,10 +73,14 @@ The planner-failure branch is essential: missing evidence runs tests. Use the [c
 
 Give the resolver the planner's exact Actions display name with `planner-job`
 (for example, `Evidence plan`). The default is the job ID, which works when
-the job has no separate display name. Use one resolver per workflow attempt.
-It uploads `lanes.json` in `ci-esta-lanes-<workflow>-<attempt>` even when reuse
-is disabled or selection is empty. A workflow name like `Unit tests` becomes
-`Unit-tests`. A missing upload leaves reasons unavailable.
+the job has no separate display name. Multiple resolvers with distinct lane maps
+can run in the same workflow attempt. Each uploads `lanes.json` in
+`ci-esta-lanes-<workflow>-<hash>-<attempt>` (where `<hash>` is the 12-hex
+SHA-256 prefix of the `lanes` input) even when reuse is disabled or selection
+is empty. A workflow name like `Unit tests` becomes `Unit-tests`. The reader
+merges all verified lane artifacts for the run (and still accepts legacy
+unsuffixed `ci-esta-lanes-<workflow>-<attempt>` artifacts). A missing upload
+leaves reasons unavailable.
 
 The report stores checked explanations in `extensions["ci-esta/lanes/v1"]`.
 An execute decision means the resolver found no usable proof. GitHub may still
