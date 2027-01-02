@@ -716,10 +716,12 @@ def test_check_repo_dogfoods_ci_esta_repository_cleanly() -> None:
     doctor_report = diagnose(REPO_ROOT)
     assert doctor_report.status is HealthStatus.HEALTHY
     assert doctor_report.high_priority_count == 0
+    assert doctor_report.findings == []
 
     # Also verify our `matrix-setup` fix eliminated the real false positive on public-actions.yml!
     adoption = inspect_adoption(REPO_ROOT)
     assert "matrix-setup" not in {item.id for item in adoption.suggestions}
+    assert "failed-first" not in {item.id for item in adoption.suggestions}
 
 
 def test_check_repo_blocks_gha_cache_in_shell_by_default(tmp_path: Path) -> None:

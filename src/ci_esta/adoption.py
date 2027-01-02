@@ -1044,7 +1044,14 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     bun_runs = ci("run-bun-tests")
     native_runs = [*bun_runs, *cargo_runs]
     if runners or native_runs:
-        recheck = ci("resolve-previous-failures", "pytest-failure-canary")
+        recheck = [
+            item
+            for item in report.actions
+            if any(
+                is_ci_esta_action(item.uses, name)
+                for name in ("resolve-previous-failures", "pytest-failure-canary")
+            )
+        ]
         unfed = [item.source for item in native_runs if not item.inputs.get("previous-failures")]
         if not recheck or unfed:
             advise("failed-first", "Re-run what failed last time first: resolve-previous-failures reads the "

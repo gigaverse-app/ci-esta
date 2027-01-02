@@ -15,6 +15,7 @@ concurrency:
 jobs:
   select-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       lanes: ${{ steps.select.outputs.lanes }}
       reused: ${{ steps.evidence.outputs.reused }}
@@ -53,6 +54,7 @@ jobs:
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).bun_cache && !fromJSON(needs.select-tests.outputs.reused || '{}').bun)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Cold Bun dependency setup
@@ -191,6 +193,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/native-windows-git
@@ -217,6 +220,7 @@ jobs:
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).typecheck_scope && !fromJSON(needs.select-tests.outputs.reused || '{}').typecheck)) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Prepare isolated checker configuration without installing tools
@@ -262,6 +266,7 @@ jobs:
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).public_actions && !fromJSON(needs.select-tests.outputs.reused || '{}').public)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Measure runner CPU

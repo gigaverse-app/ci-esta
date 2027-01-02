@@ -1041,3 +1041,20 @@ jobs:
     )
     ids_with_rust_cache = {item["id"] for item in audit(tmp_path)["suggestions"]}
     assert "rust-cache" not in ids_with_rust_cache
+
+
+def test_adoption_recognizes_local_resolve_previous_failures_action(tmp_path):
+    write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        """on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./actions/resolve-previous-failures
+      - run: pytest -q
+""",
+    )
+    ids = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "failed-first" not in ids
