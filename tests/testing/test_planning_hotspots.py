@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 from pathlib import Path
 
@@ -10,8 +11,10 @@ import yaml
 from selective_deps import DependencyDeclarationError
 
 from ci_esta import git as git_mod
+from ci_esta import yaml_io as yaml_io_mod
 from ci_esta.testing import dependencies as deps_mod
-from ci_esta.workflow_graph import WorkflowGraph
+from ci_esta.testing.lane_inference import cargo_command_manifests
+from ci_esta.workflow_graph import PackageKind, WorkflowGraph
 from ci_esta.yaml_io import safe_load_yaml
 from tests.testing.git_repo import commit, write
 
@@ -217,3 +220,149 @@ def test_declared_edges_memoizes_by_content_and_invalidates_on_manifest_or_inven
     # Empty manifest set short-circuits without calling selective_deps.
     assert deps_mod.declared_edges(repo, {"src/a.txt", "src/reader.py"}) == {}
     assert call_count == 5
+
+
+def test_read_files_at_revision_newline_fallback_returns_only_blobs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    write(repo, "seed.txt", "seed\n")
+    seed_commit = commit(repo)
+
+    blob_oid = git_mod.git(repo, "hash-object", "-w", "--stdin", stdin="blob body\r\n").strip()
+    inner_oid = git_mod.git(repo, "hash-object", "-w", "--stdin", stdin="inside\n").strip()
+    git_mod.git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob_oid},nl\nfile.txt")
+    git_mod.git(repo, "update-index", "--add", "--cacheinfo", f"100644,{inner_oid},nl\ndir/inner.txt")
+    git_mod.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{seed_commit},nl\nsubmod")
+    tree_oid = git_mod.git(repo, "write-tree").strip()
+
+    result = git_mod.read_files_at_revision(
+        repo,
+        tree_oid,
+        ["nl\nfile.txt", "nl\ndir", "nl\nsubmod", "nl\nmissing.txt"],
+    )
+    assert result == {
+        "nl\nfile.txt": "blob body\n",
+        "nl\ndir": None,
+        "nl\nsubmod": None,
+        "nl\nmissing.txt": None,
+    }
+
+
+def test_safe_load_yaml_falls_back_to_safe_loader_on_csafeloader_syntax_differences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shorthand = "on: {pull_request:, push:}\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+    expected = yaml.safe_load(shorthand)
+    assert expected == {True: {"pull_request": None, "push": None}, "jobs": {"test": {"runs-on": "ubuntu-latest"}}}
+
+    # Default path (CSafeLoader on libyaml builds, retrying SafeLoader on YAMLError).
+    assert safe_load_yaml(shorthand) == expected
+
+    # Pure-Python SafeLoader path directly (e.g. environments without libyaml).
+    monkeypatch.setattr(yaml_io_mod, "_SAFE_LOADER", yaml.SafeLoader)
+    assert safe_load_yaml(shorthand) == expected
+
+    # Truly invalid YAML still raises yaml.YAMLError.
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml(":\n  - [\n")
+
+
+def test_workflow_graph_for_revision_pins_lazy_reads_to_immutable_tree_after_head_moves(tmp_path: Path) -> None:
+    WorkflowGraph.clear_revision_cache()
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    workflow = (
+        "on: pull_request\n"
+        "jobs:\n"
+        "  plan:\n"
+        "    outputs:\n"
+        "      lanes: ${{ steps.plan.outputs.lanes }}\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "  rust:\n"
+        "    needs: plan\n"
+        "    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}\n"
+        "    steps:\n"
+        "      - working-directory: crates/one\n"
+        "        run: cargo test\n"
+    )
+    write(repo, ".github/workflows/ci.yml", workflow)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/one"]\n')
+    write(repo, "crates/one/Cargo.toml", '[package]\nname = "one"\nversion = "0.1.0"\n')
+    commit_a = commit(repo)
+
+    # Cache via symbolic HEAD at commit A before Cargo.toml has been lazily read.
+    cached_head = WorkflowGraph.for_revision(repo, "HEAD")
+
+    # Move HEAD to commit B where crates/one is excluded from the root workspace.
+    write(repo, "Cargo.toml", '[workspace]\nmembers = []\nexclude = ["crates/one"]\n')
+    commit(repo)
+
+    # Request commit A by SHA (cache hit) and trigger lazy Cargo.toml reads.
+    hit_a = WorkflowGraph.for_revision(repo, commit_a)
+    assert hit_a is cached_head
+    fresh_a = WorkflowGraph(repo, commit_a)
+    assert cargo_command_manifests(hit_a) == cargo_command_manifests(fresh_a) == {"rust": {"Cargo.toml"}}
+
+
+def test_workflow_graph_script_package_prefilter_skips_ast_parse_and_preserves_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    WorkflowGraph.clear_revision_cache()
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    workflow = (
+        "on: pull_request\n"
+        "jobs:\n"
+        "  plan:\n"
+        "    outputs:\n"
+        "      lanes: ${{ steps.plan.outputs.lanes }}\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "  plain:\n"
+        "    needs: plan\n"
+        "    if: ${{ fromJSON(needs.plan.outputs.lanes).plain }}\n"
+        "    steps:\n"
+        "      - run: python scripts/plain.py\n"
+        "  doc_only:\n"
+        "    needs: plan\n"
+        "    if: ${{ fromJSON(needs.plan.outputs.lanes).doc_only }}\n"
+        "    steps:\n"
+        "      - run: python scripts/doc_only.py\n"
+        "  builder:\n"
+        "    needs: plan\n"
+        "    if: ${{ fromJSON(needs.plan.outputs.lanes).builder }}\n"
+        "    steps:\n"
+        "      - run: python scripts/build_pkg.py\n"
+        "  node_pack:\n"
+        "    needs: plan\n"
+        "    if: ${{ fromJSON(needs.plan.outputs.lanes).node_pack }}\n"
+        "    steps:\n"
+        "      - run: bash scripts/pack.sh\n"
+    )
+    write(repo, ".github/workflows/ci.yml", workflow)
+    write(repo, "scripts/plain.py", 'print("hello world")\n')
+    write(repo, "scripts/doc_only.py", '"""Document uv build without running it."""\n# npm pack\nprint("ok")\n')
+    write(repo, "scripts/build_pkg.py", 'import os\nos.system("uv build")\n')
+    write(repo, "scripts/pack.sh", "#!/usr/bin/env bash\nnpm\\\npack\n")
+    write(repo, "package.json", '{"name": "demo"}\n')
+    rev = commit(repo)
+
+    parsed_sources: list[str] = []
+    real_parse = ast.parse
+
+    def spy_parse(source, *args, **kwargs):
+        parsed_sources.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", spy_parse)
+
+    graph = WorkflowGraph(repo, rev)
+    # plain.py has no packaging command anywhere, so ast.parse is never invoked for it.
+    assert not any("hello world" in src for src in parsed_sources)
+    assert len(parsed_sources) == 2
+
+    assert graph.jobs[(".github/workflows/ci.yml", "plain")].package_kinds == set()
+    assert graph.jobs[(".github/workflows/ci.yml", "doc_only")].package_kinds == set()
+    assert graph.jobs[(".github/workflows/ci.yml", "builder")].package_kinds == {PackageKind.PYTHON}
+    assert graph.jobs[(".github/workflows/ci.yml", "node_pack")].node_package_dirs == {""}

@@ -509,12 +509,13 @@ class WorkflowGraph:
             tree = git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{tree}}").strip()
         except subprocess.CalledProcessError:
             return cls(repo, revision)
-        key = (repo.resolve(), tree)
+        resolved_repo = repo.resolve()
+        key = (resolved_repo, tree)
         cached = cls._revision_cache.get(key)
         if cached is not None:
             cls._revision_cache.move_to_end(key)
             return cached
-        graph = cls(repo, revision)
+        graph = cls(resolved_repo, tree)
         cls._revision_cache[key] = graph
         if len(cls._revision_cache) > cls._REVISION_CACHE_MAX:
             cls._revision_cache.popitem(last=False)

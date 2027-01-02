@@ -157,7 +157,7 @@ def read_files_at_revision(
                 results[path] = None
     for path in fallback_paths:
         try:
-            results[path] = git(repo, "show", f"{revision}:{path}", offline=offline)
+            results[path] = git(repo, "cat-file", "blob", f"{revision}:{path}", offline=offline)
         except subprocess.CalledProcessError:
             results[path] = None
     return results

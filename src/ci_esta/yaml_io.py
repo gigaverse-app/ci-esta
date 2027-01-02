@@ -11,9 +11,12 @@ _SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 def safe_load_yaml(stream: str | bytes) -> Any:
     """Parse YAML 1.1 safely, preferring PyYAML's libyaml CSafeLoader when available."""
+    if _SAFE_LOADER is yaml.SafeLoader:
+        return yaml.load(stream, Loader=yaml.SafeLoader)
     try:
         return yaml.load(stream, Loader=_SAFE_LOADER)
-    except UnicodeEncodeError:
-        # CSafeLoader encodes Python str to UTF-8 and rejects lone surrogates from surrogateescape;
-        # fall back to SafeLoader so callers receive yaml.YAMLError just like yaml.safe_load.
+    except (UnicodeEncodeError, yaml.YAMLError):
+        # CSafeLoader rejects lone surrogates (UnicodeEncodeError) and some YAML 1.1 shorthand
+        # such as `on: {pull_request:, push:}` (ScannerError) that SafeLoader accepts; retrying
+        # with SafeLoader preserves acceptance and error wording on failing inputs.
         return yaml.load(stream, Loader=yaml.SafeLoader)
