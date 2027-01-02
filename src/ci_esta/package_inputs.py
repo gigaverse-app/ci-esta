@@ -23,6 +23,8 @@ from pathlib import Path
 
 from pytest_selective.impact_graph import within
 
+from ci_esta.workflow_graph import PackageKind
+
 
 class PackageInputsUnavailable(Exception):
     """The build tools could not list a package's inputs."""
@@ -101,32 +103,100 @@ def node_inputs(repo: Path, manifest: str) -> set[str]:
     return {posixpath.join(directory, entry["path"]) for package in listing for entry in package.get("files", [])}
 
 
-def package_inputs(repo: Path, files: set[str], *, kinds: Collection[str] | None = None) -> dict[str, set[str]]:
+def _validate_kinds(kinds: Collection[PackageKind | str] | None) -> set[PackageKind]:
+    if kinds is None:
+        return set(PackageKind)
+    selected: set[PackageKind] = set()
+    for kind in kinds:
+        try:
+            selected.add(PackageKind(kind))
+        except ValueError as error:
+            known = ", ".join(sorted(member.value for member in PackageKind))
+            raise ValueError(f"unknown package kind {kind!r}; expected one of: {known}") from error
+    return selected
+
+
+def _deleted_manifests(selected: set[PackageKind], deleted: set[str]) -> list[str]:
+    reasons: list[str] = []
+    for path in sorted(deleted):
+        name = posixpath.basename(path)
+        if PackageKind.PYTHON in selected and name == "pyproject.toml":
+            reasons.append(f"package manifest deleted: {path}")
+        elif PackageKind.NODE in selected and name == "package.json" and "node_modules/" not in path:
+            reasons.append(f"package manifest deleted: {path}")
+    return reasons
+
+
+def package_inputs(
+    repo: Path,
+    files: set[str],
+    *,
+    kinds: Collection[PackageKind | str] | None = None,
+    node_directories: Collection[str] | None = None,
+) -> dict[str, set[str]]:
     """Each buildable package manifest and the repository files its package is built from.
 
-    When `kinds` is given, only manifests for those ecosystems (`"python"`, `"node"`) are inspected.
+    When `kinds` is given, only manifests for those ecosystems (`PackageKind`) are inspected.
+    `node_directories` names repository directories (`""` for the root) targeted by Node pack jobs,
+    allowing private `package.json` manifests there to be listed via `npm pack`.
     """
-    selected = {"python", "node"} if kinds is None else set(kinds)
+    selected = _validate_kinds(kinds)
     packages: dict[str, set[str]] = {}
-    for manifest in sorted(files):
-        name = posixpath.basename(manifest)
-        if "python" in selected and name == "pyproject.toml":
-            document = tomllib.loads((repo / manifest).read_text(encoding="utf-8"))
-            if "project" in document and "build-system" in document:
-                packages[manifest] = python_inputs(repo, manifest, files)
-        elif "node" in selected and name == "package.json" and "node_modules/" not in manifest:
+    if PackageKind.PYTHON in selected:
+        python_packages: dict[str, set[str]] = {}
+        has_python_manifest = False
+        for manifest in sorted(files):
+            name = posixpath.basename(manifest)
+            if name in {"pyproject.toml", "setup.py", "setup.cfg"}:
+                has_python_manifest = True
+            if name == "pyproject.toml":
+                document = tomllib.loads((repo / manifest).read_text(encoding="utf-8"))
+                if "project" in document and "build-system" in document:
+                    python_packages[manifest] = python_inputs(repo, manifest, files)
+        if not python_packages and has_python_manifest:
+            raise PackageInputsUnavailable("no buildable pyproject.toml manifest found")
+        packages.update(python_packages)
+    if PackageKind.NODE in selected:
+        node_manifests = [
+            manifest
+            for manifest in sorted(files)
+            if posixpath.basename(manifest) == "package.json" and "node_modules/" not in manifest
+        ]
+        targeted = set(node_directories or ())
+        public_or_targeted: list[str] = []
+        private_fallback: list[str] = []
+        for manifest in node_manifests:
             document = json.loads((repo / manifest).read_text(encoding="utf-8"))
-            if not document.get("private"):
-                packages[manifest] = node_inputs(repo, manifest)
+            if not document.get("private") or project_directory(manifest) in targeted:
+                public_or_targeted.append(manifest)
+            else:
+                private_fallback.append(manifest)
+        chosen = public_or_targeted or private_fallback
+        if not chosen:
+            raise PackageInputsUnavailable("no package.json manifest found")
+        for manifest in chosen:
+            packages[manifest] = node_inputs(repo, manifest)
     return packages
 
 
 def changed_package_inputs(
-    repo: Path, files: set[str], changed: set[str], *, kinds: Collection[str] | None = None
+    repo: Path,
+    files: set[str],
+    changed: set[str],
+    *,
+    kinds: Collection[PackageKind | str] | None = None,
+    node_directories: Collection[str] | None = None,
 ) -> list[str]:
-    """Reasons a package changed: a changed input, or a deleted file beside one."""
-    reasons = []
-    for manifest, inputs in package_inputs(repo, files, kinds=kinds).items():
+    """Reasons a package changed: a changed input, a deleted manifest, or a deleted file beside one."""
+    selected = _validate_kinds(kinds)
+    reasons = _deleted_manifests(selected, changed - files)
+    try:
+        discovered = package_inputs(repo, files, kinds=selected, node_directories=node_directories)
+    except PackageInputsUnavailable:
+        if reasons:
+            return reasons
+        raise
+    for manifest, inputs in discovered.items():
         reasons += [f"package input: {path} ({manifest})" for path in sorted(changed & inputs)]
         directories = {posixpath.dirname(path) for path in inputs}
         deleted = sorted(path for path in changed - files if posixpath.dirname(path) in directories)

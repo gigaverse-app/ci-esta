@@ -23,13 +23,13 @@ from pytest_selective.impact_graph import DependencyDeclarationError
 from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 
 from ci_esta.git import git
-from ci_esta.package_inputs import PackageInputsUnavailable, changed_package_inputs
+from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, changed_package_inputs
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
 from ci_esta.testing.lane_inference import resolve
 from ci_esta.testing.lane_report import render
 from ci_esta.testing.lane_rules import BUN_ENVIRONMENT, PYTHON_ENVIRONMENT, Rule, by_name, effective
-from ci_esta.workflow_graph import ALL, PACKAGE_COMMANDS, WorkflowGraph, changed_job_lanes, downstream_workflow_edit
+from ci_esta.workflow_graph import ALL, WorkflowGraph, changed_job_lanes, downstream_workflow_edit
 
 
 def plan_work(
@@ -126,11 +126,18 @@ def _plan_changes(
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()
-    for kind in PACKAGE_COMMANDS:
+    node_dirs = after.node_package_directories()
+    for kind in PackageKind:
         kind_lanes = after.package_lanes(kind)
         if kind_lanes - admitted:
             try:
-                found = changed_package_inputs(repo, after.files, set(result.changed), kinds={kind})
+                found = changed_package_inputs(
+                    repo,
+                    after.files,
+                    set(result.changed),
+                    kinds={kind},
+                    node_directories=node_dirs if kind is PackageKind.NODE else None,
+                )
             except (PackageInputsUnavailable, ValueError, OSError) as error:
                 found = [f"full-suite fallback: package inputs unavailable: {error}"]
             for reason in found:

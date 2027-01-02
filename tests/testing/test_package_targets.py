@@ -9,6 +9,7 @@ from pytest_selective.ci import Lane, LaneConfig
 from pytest_selective.impact_graph import policy_fingerprints
 from pytest_selective.impact_models import GitTree, ImpactConfig
 
+from ci_esta.package_inputs import PackageKind, package_inputs
 from ci_esta.testing.work_plan import plan_work
 from ci_esta.workflow_graph import WorkflowGraph
 from tests.testing.git_repo import commit, write
@@ -170,22 +171,47 @@ def test_a_package_that_cannot_be_built_runs_the_build(python_package):
     assert result.lane_reasons["package"][0].startswith("full-suite fallback: package inputs unavailable")
 
 
-@pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm to list the package")
+npm = pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm to list the package")
+
+
+def _write_python_project(repo: Path, *, backend: str = "hatchling.build") -> None:
+    write(repo, "pyproject.toml", PYPROJECT.format(backend=backend))
+    write(repo, "src/sample/__init__.py", "VALUE = 1\n")
+    write(repo, "README.md", "# Sample\n")
+    write(repo, "LICENSE", "Apache-2.0\n")
+
+
+def _write_node_project(repo: Path, directory: str = "", *, private: bool = False) -> None:
+    prefix = f"{directory}/" if directory else ""
+    extra = ', "private": true' if private else ""
+    write(repo, f"{prefix}package.json", f'{{"name": "pkg", "version": "1.0.0"{extra}, "files": ["lib"]}}\n')
+    write(repo, f"{prefix}lib/index.js", "module.exports = 1;\n")
+
+
+def _single_lane_config(repo: Path, lane: str = "package", *, inputs: list[str]) -> LaneConfig:
+    return reviewed(
+        repo,
+        LaneConfig(
+            graph=ImpactConfig(module_roots=["src", "."], test_roots=["."]),
+            lanes={lane: Lane(inputs=inputs)},
+        ),
+    )
+
+
+@npm
 @pytest.mark.parametrize(
     ("path", "expected"),
     [("lib/index.js", True), ("README.md", True), ("docs/guide.md", False), ("scripts/release.js", False)],
 )
 def test_an_npm_package_is_listed_by_npm_pack(tmp_path, path, expected):
     repository(tmp_path, build="npm pack")
-    write(tmp_path, "package.json", '{"name": "sample", "version": "1.0.0", "files": ["lib"]}\n')
-    write(tmp_path, "lib/index.js", "module.exports = 1;\n")
+    _write_node_project(tmp_path)
     write(tmp_path, "README.md", "# Sample\n")
     write(tmp_path, "docs/guide.md", "# Guide\n")
     write(tmp_path, "scripts/release.js", "console.log('release');\n")
     base = commit(tmp_path)
     write(tmp_path, path, "// changed\n")
-    config = lanes().model_copy(update={"lanes": {"package": Lane(inputs=["pyproject.toml"])}})
-    result = plan_work(tmp_path, reviewed(tmp_path, config), base, commit(tmp_path))
+    result = plan_work(tmp_path, _single_lane_config(tmp_path, inputs=["pyproject.toml"]), base, commit(tmp_path))
     assert result.lanes == {"package": expected}, result.lane_reasons
 
 
@@ -200,7 +226,6 @@ def test_an_npm_package_is_listed_by_npm_pack(tmp_path, path, expected):
         "poetry build",
         "pdm build",
         "flit build",
-        "maturin build --release",
         "twine check dist/*",
         "pip install .",
     ],
@@ -208,8 +233,8 @@ def test_an_npm_package_is_listed_by_npm_pack(tmp_path, path, expected):
 def test_python_packaging_commands_classify_as_python_package_lanes(tmp_path, command):
     repository(tmp_path, build=command)
     graph = WorkflowGraph(tmp_path, commit(tmp_path))
-    assert graph.package_lanes("python") == {"package"}
-    assert graph.package_lanes("node") == set()
+    assert graph.package_lanes(PackageKind.PYTHON) == {"package"}
+    assert graph.package_lanes(PackageKind.NODE) == set()
     assert graph.package_lanes() == {"package"}
 
 
@@ -218,28 +243,45 @@ def test_python_packaging_commands_classify_as_python_package_lanes(tmp_path, co
     [
         ("cargo package --locked --no-verify", set()),
         ("tar -czf release.tar.gz dist/", set()),
+        ("maturin build --release", set()),
         ("yarn pack --dry-run", {"package"}),
         ("npm pack", {"package"}),
         ("pnpm pack", {"package"}),
         ("bun pm pack", {"package"}),
     ],
 )
-def test_non_python_packaging_commands_are_not_python_package_lanes(tmp_path, command, expected_node):
+def test_non_python_packaging_commands_classify_by_ecosystem(tmp_path, command, expected_node):
+    repository(tmp_path, build=command)
+    graph = WorkflowGraph(tmp_path, commit(tmp_path))
+    assert graph.package_lanes(PackageKind.PYTHON) == set()
+    assert graph.package_lanes(PackageKind.NODE) == expected_node
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cargo package --locked --no-verify", "tar -czf release.tar.gz dist/", "maturin build --release"],
+)
+def test_unrecognized_packaging_commands_do_not_build_nested_pyproject(tmp_path, command):
     repository(tmp_path, build=command)
     write(tmp_path, "pypi/pyproject.toml", PYPROJECT.format(backend="no_such_backend.build"))
     write(tmp_path, "docs/guide.md", "# Guide\n")
     base = commit(tmp_path)
-    graph = WorkflowGraph(tmp_path, base)
-    assert graph.package_lanes("python") == set()
-    assert graph.package_lanes("node") == expected_node
-    if not expected_node:
-        write(tmp_path, "docs/guide.md", "# Changed\n")
-        config = lanes().model_copy(update={"lanes": {"package": Lane(inputs=["Cargo.toml"])}})
-        result = plan_work(tmp_path, reviewed(tmp_path, config), base, commit(tmp_path))
-        assert result.lanes == {"package": False}, result.lane_reasons
+    write(tmp_path, "docs/guide.md", "# Changed\n")
+    config = _single_lane_config(tmp_path, inputs=["Cargo.toml"])
+    result = plan_work(tmp_path, config, base, commit(tmp_path))
+    assert result.lanes == {"package": False}, result.lane_reasons
 
 
-@pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm to list the package")
+def test_unknown_package_kind_raises_value_error(tmp_path):
+    repository(tmp_path, build="uv build")
+    graph = WorkflowGraph(tmp_path, commit(tmp_path))
+    with pytest.raises(ValueError, match="unknown package kind"):
+        package_inputs(tmp_path, graph.files, kinds={"rust"})
+    with pytest.raises(ValueError, match="rust"):
+        graph.package_lanes("rust")
+
+
+@npm
 def test_yarn_tarball_job_does_not_build_nested_pyproject(tmp_path):
     """Reproduces git-cliff: a Yarn tarball job must not invoke `uv build --wheel` on `pypi/pyproject.toml`."""
     workflow = CI.replace("build:", "tarball:").replace(".package", ".tarball").replace(
@@ -249,25 +291,19 @@ def test_yarn_tarball_job_does_not_build_nested_pyproject(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     write(tmp_path, ".github/workflows/ci.yml", workflow)
     write(tmp_path, "pypi/pyproject.toml", '[build-system]\nrequires = ["maturin"]\nbuild-backend = "maturin"\n[project]\nname = "pkg"\n')
-    write(tmp_path, "npm/pkg/package.json", '{"name": "pkg", "version": "1.0.0", "files": ["lib"]}\n')
-    write(tmp_path, "npm/pkg/lib/index.js", "module.exports = 1;\n")
+    _write_node_project(tmp_path, "npm/pkg")
     write(tmp_path, "website/package.json", '{"name": "docs", "private": true}\n')
     write(tmp_path, "website/docs/index.md", "# Docs\n")
     base = commit(tmp_path)
     graph = WorkflowGraph(tmp_path, base)
-    assert graph.package_lanes("python") == set()
-    assert graph.package_lanes("node") == {"tarball"}
+    assert graph.package_lanes(PackageKind.PYTHON) == set()
+    assert graph.package_lanes(PackageKind.NODE) == {"tarball"}
 
-    config = reviewed(
-        tmp_path,
-        LaneConfig(
-            graph=ImpactConfig(module_roots=["."], test_roots=["."]),
-            lanes={"tarball": Lane(inputs=["npm/pkg/README.md"])},
-        ),
-    )
-    # Unrelated docs and nested Python manifest edits must not trigger the Yarn tarball lane.
+    config = _single_lane_config(tmp_path, "tarball", inputs=["npm/pkg/README.md"])
+    # Unrelated docs, private site manifest, and nested Python manifest edits must not trigger tarball.
     for path, content in [
         ("website/docs/index.md", "# Updated\n"),
+        ("website/package.json", '{"name": "docs", "version": "0.1.0", "private": true}\n'),
         ("pypi/pyproject.toml", '# touch\n[build-system]\nrequires = ["maturin"]\nbuild-backend = "maturin"\n[project]\nname = "pkg"\n'),
     ]:
         write(tmp_path, path, content)
@@ -311,17 +347,13 @@ jobs:
 
 
 @uv
-@pytest.mark.skipif(shutil.which("npm") is None, reason="needs npm to list the package")
+@npm
 def test_polyglot_repo_isolates_python_and_node_package_lanes(tmp_path):
     """Python and Node package lanes resolve independently and isolate fallback failures by ecosystem."""
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     write(tmp_path, ".github/workflows/ci.yml", POLYGLOT_CI)
-    write(tmp_path, "pyproject.toml", PYPROJECT.format(backend="hatchling.build"))
-    write(tmp_path, "src/sample/__init__.py", "VALUE = 1\n")
-    write(tmp_path, "README.md", "# Sample\n")
-    write(tmp_path, "LICENSE", "Apache-2.0\n")
-    write(tmp_path, "npm/pkg/package.json", '{"name": "pkg", "version": "1.0.0", "files": ["lib"]}\n')
-    write(tmp_path, "npm/pkg/lib/index.js", "module.exports = 1;\n")
+    _write_python_project(tmp_path)
+    _write_node_project(tmp_path, "npm/pkg")
     write(tmp_path, "docs/guide.md", "# Guide\n")
     base = commit(tmp_path)
     config = reviewed(
@@ -351,3 +383,135 @@ def test_polyglot_repo_isolates_python_and_node_package_lanes(tmp_path):
     result = plan_work(tmp_path, config, broken_base, commit(tmp_path))
     assert result.lanes == {"wheel": True, "tarball": False}, result.lane_reasons
     assert result.lane_reasons["wheel"][0].startswith("full-suite fallback: package inputs unavailable")
+
+
+@uv
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (
+            "      - uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          repository: ${{ github.event.pull_request.head.repo.full_name }}\n"
+            "          path: pr\n"
+            "      - working-directory: pr\n"
+            "        run: uv build"
+        ),
+        (
+            "      - uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          repository: example/tool\n"
+            "          path: tool\n"
+            "      - run: |\n"
+            "          cd tool\n"
+            "          make\n"
+            '          cd "$GITHUB_WORKSPACE"\n'
+            "          uv build"
+        ),
+    ],
+)
+def test_self_checkout_and_directory_hops_keep_python_package_coverage(tmp_path, steps):
+    workflow = CI.replace("      - run: {build}", steps)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path, ".github/workflows/ci.yml", workflow)
+    _write_python_project(tmp_path)
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["pyproject.toml"])
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 2\n")
+    result = plan_work(tmp_path, config, base, commit(tmp_path))
+    assert result.lanes == {"package": True}, result.lane_reasons
+
+
+@npm
+def test_self_checkout_keeps_bun_pm_pack_coverage(tmp_path):
+    steps = (
+        "      - uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          repository: ${{ github.repository }}\n"
+        "          path: source\n"
+        "      - working-directory: source\n"
+        "        run: bun pm pack"
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+    _write_node_project(tmp_path)
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["pyproject.toml"])
+    write(tmp_path, "package.json", '{"name": "pkg", "version": "1.0.1", "files": ["lib"]}\n')
+    result = plan_work(tmp_path, config, base, commit(tmp_path))
+    assert result.lanes == {"package": True}, result.lane_reasons
+
+
+@uv
+@npm
+@pytest.mark.parametrize("indirect", ["script", "composite", "reusable"])
+def test_indirect_python_builds_propagate_package_kinds(tmp_path, indirect):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if indirect == "script":
+        steps = "      - run: npm pack\n      - run: bash scripts/build.sh"
+        write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+        write(tmp_path, "scripts/build.sh", "#!/usr/bin/env bash\nuv build\n")
+    elif indirect == "composite":
+        steps = "      - run: npm pack\n      - uses: ./actions/build-wheel"
+        write(tmp_path, ".github/workflows/ci.yml", CI.replace("      - run: {build}", steps))
+        write(
+            tmp_path,
+            "actions/build-wheel/action.yml",
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: uv build\n",
+        )
+    else:
+        caller = CI.replace(
+            "    runs-on: ubuntu-latest\n    steps:\n      - run: {build}",
+            "    uses: ./.github/workflows/build.yml",
+        )
+        write(tmp_path, ".github/workflows/ci.yml", caller)
+        write(
+            tmp_path,
+            ".github/workflows/build.yml",
+            "on: workflow_call\njobs:\n  wheel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: uv build\n",
+        )
+    _write_python_project(tmp_path)
+    _write_node_project(tmp_path)
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["pyproject.toml"])
+    write(tmp_path, "src/sample/__init__.py", "VALUE = 2\n")
+    result = plan_work(tmp_path, config, base, commit(tmp_path))
+    assert result.lanes == {"package": True}, result.lane_reasons
+
+    # Broken backend must still fall back conservatively when the build runs indirectly.
+    write(tmp_path, "pyproject.toml", PYPROJECT.format(backend="no_such_backend.build"))
+    broken_base = commit(tmp_path)
+    write(tmp_path, "docs/guide.md", "# Docs\n")
+    fallback = plan_work(tmp_path, config, broken_base, commit(tmp_path))
+    assert fallback.lanes == {"package": True}, fallback.lane_reasons
+    assert any(r.startswith("full-suite fallback: package inputs unavailable") for r in fallback.lane_reasons["package"])
+
+
+@npm
+def test_deleted_private_and_missing_node_manifests_stay_conservative(tmp_path):
+    # 1. Deleting root package.json beside a valid Python package still runs the npm pack lane.
+    repository(tmp_path, build="npm pack")
+    _write_python_project(tmp_path)
+    _write_node_project(tmp_path)
+    base = commit(tmp_path)
+    config = _single_lane_config(tmp_path, inputs=["npm/README.md"])
+    (tmp_path / "package.json").unlink()
+    deleted_head = commit(tmp_path)
+    deleted_result = plan_work(tmp_path, config, base, deleted_head, rules=[])
+    assert deleted_result.lanes == {"package": True}, deleted_result.lane_reasons
+    assert "package manifest deleted: package.json" in deleted_result.lane_reasons["package"]
+
+    # 2. Missing package.json with an unrelated edit falls back conservatively.
+    write(tmp_path, "docs/guide.md", "# Docs\n")
+    missing_result = plan_work(tmp_path, config, deleted_head, commit(tmp_path), rules=[])
+    assert missing_result.lanes == {"package": True}, missing_result.lane_reasons
+    assert missing_result.lane_reasons["package"][0].startswith("full-suite fallback: package inputs unavailable")
+
+    # 3. Private package.json targeted by npm pack is listed via `npm pack --dry-run`.
+    _write_node_project(tmp_path, private=True)
+    private_base = commit(tmp_path)
+    write(tmp_path, "package.json", '{"name": "pkg", "version": "1.0.1", "private": true, "files": ["lib"]}\n')
+    private_edit = commit(tmp_path)
+    assert plan_work(tmp_path, config, private_base, private_edit, rules=[]).lanes == {"package": True}
+    write(tmp_path, "docs/guide.md", "# Updated docs\n")
+    assert plan_work(tmp_path, config, private_edit, commit(tmp_path), rules=[]).lanes == {"package": False}

@@ -18,6 +18,7 @@ import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -61,16 +62,38 @@ INPUT_EXPRESSION = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 COMMAND_INPUT = re.compile(r"(?:^|-)(?:command|run|script)s?$")
 #: Actions that run the repository's Bun tests from an inventory they discover.
 BUN_TEST_ACTIONS = re.compile(r"/actions/run-bun-tests@")
+class PackageKind(StrEnum):
+    """Package ecosystems whose build inputs CI-esta resolves."""
+
+    PYTHON = "python"
+    NODE = "node"
+
+
 #: Commands that build, check, install or publish the repository's own package, keyed by ecosystem.
 PYTHON_PACKAGE_COMMANDS = re.compile(
-    r"\buv build\b|\bpython3? -m build\b|\bpip wheel\b|\b(?:hatch|poetry|pdm|flit|maturin) build\b"
+    r"\buv build\b|\bpython3? -m build\b|\bpip wheel\b|\b(?:hatch|poetry|pdm|flit) build\b"
     r"|\btwine (?:check|upload)\b|\bpip install (?:-e )?\.(?:\[|\s|$)|pypa/gh-action-pypi-publish"
 )
 NODE_PACKAGE_COMMANDS = re.compile(r"\b(?:npm|pnpm|yarn) (?:pack|publish)\b|\bbun (?:pm pack|publish)\b")
-PACKAGE_COMMANDS: dict[str, re.Pattern[str]] = {
-    "python": PYTHON_PACKAGE_COMMANDS,
-    "node": NODE_PACKAGE_COMMANDS,
+PACKAGE_COMMANDS: dict[PackageKind, re.Pattern[str]] = {
+    PackageKind.PYTHON: PYTHON_PACKAGE_COMMANDS,
+    PackageKind.NODE: NODE_PACKAGE_COMMANDS,
 }
+#: File extensions scanned for indirect packaging commands when executed by a workflow job.
+SCRIPT_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".py", ".ps1", ".bat", ".cmd"})
+
+
+def _non_comment_lines(texts: list[str]) -> list[str]:
+    return [line for text in texts for line in text.splitlines() if not line.lstrip().startswith(("#", "//"))]
+
+
+def _package_kinds(texts: list[str]) -> set[PackageKind]:
+    lines = _non_comment_lines(texts)
+    return {kind for kind, pattern in PACKAGE_COMMANDS.items() if any(pattern.search(line) for line in lines)}
+
+
+def _is_script(path: str, text: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in SCRIPT_EXTENSIONS or text.startswith("#!")
 
 
 def lane_references(text: str, planner: str | None = None) -> set[str]:
@@ -84,19 +107,16 @@ class Job:
 
     lanes: set[str] = field(default_factory=set)
     inputs: set[str] = field(default_factory=set)
-    #: Package ecosystems (`"python"`, `"node"`) the job builds, checks, installs or publishes.
-    package_kinds: set[str] = field(default_factory=set)
+    #: Package ecosystems the job builds, checks, installs or publishes.
+    package_kinds: set[PackageKind] = field(default_factory=set)
+    #: Repository directories where the job runs Node packaging commands (`""` for the root).
+    node_package_dirs: set[str] = field(default_factory=set)
     #: The lanes the job-level condition reads; a step's own condition gates only that step.
     job_lanes: set[str] = field(default_factory=set)
     #: Python modules the job runs (`python -m X`, a console script), directly or through its local actions.
     modules: set[str] = field(default_factory=set)
     #: Raw inputs that select the job without contributing their own dependency edges.
     content_inputs: set[str] = field(default_factory=set)
-
-    @property
-    def packages(self) -> bool:
-        """Whether the job builds, checks, installs or publishes any repository package."""
-        return bool(self.package_kinds)
 
 
 def strings(value: Any) -> list[str]:
@@ -171,7 +191,8 @@ def foreign_checkouts(job: Any) -> list[str]:
         if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/checkout@"):
             continue
         options = step.get("with") if isinstance(step.get("with"), dict) else {}
-        if options.get("repository") and (directory := directory_of(options.get("path"))):
+        repository = options.get("repository")
+        if isinstance(repository, str) and "${{" not in repository and (directory := directory_of(options.get("path"))):
             found.append(directory)
     return found
 
@@ -360,20 +381,26 @@ class WorkflowGraph:
 
         foreign = foreign_checkouts(job)
         commands = []
+        node_package_dirs: set[str] = set()
         for command, directory in command_lines(run_steps(document, job)):
+            if not command.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(command):
+                node_package_dirs.add(directory or "")
             if any(within(directory or ".", path) for path in foreign):
                 continue
             commands.append(command)
             inputs |= self.references([command], seen, working_dir=directory)
+        package_kinds = _package_kinds(texts)
         # Only `uses` executes a reusable workflow. Reading its YAML is a direct input.
         uses = job.get("uses") if isinstance(job, dict) else None
         if isinstance(uses, str) and uses.startswith("./"):
             called = uses.removeprefix("./")
             if is_workflow(called) and called not in seen:
                 seen.add(called)
-                called_inputs, called_contents = self.reusable(called, seen)
+                called_inputs, called_contents, called_kinds, called_node_dirs = self.reusable(called, seen)
                 inputs |= called_inputs
                 content_inputs |= called_contents
+                package_kinds |= called_kinds
+                node_package_dirs |= called_node_dirs
         for directory in local_actions(job):
             if directory == "." and directory not in seen:
                 # `uses: ./` is the repository's own action, which no path token names.
@@ -384,15 +411,19 @@ class WorkflowGraph:
         content_inputs |= contents
         condition = job.get("if") if isinstance(job, dict) else None
         job_lanes = lane_references(str(condition)) if condition is not None else set()
-        package_texts = [*(line for line in commands if not line.lstrip().startswith("#")), *strings(metadata)]
-        package_kinds = {
-            kind for kind, pattern in PACKAGE_COMMANDS.items() if any(pattern.search(text) for text in package_texts)
-        }
-        commands += [*strings(metadata), *(text for path in sorted(inputs) for text in self.action_texts.get(path, []))]
+        action_texts = [text for path in sorted(inputs) for text in self.action_texts.get(path, [])]
+        script_texts = [
+            text
+            for path in sorted(inputs)
+            if not is_workflow(path) and (text := self.text(path)) and _is_script(path, text)
+        ]
+        package_kinds |= _package_kinds([*action_texts, *script_texts])
+        commands += [*strings(metadata), *action_texts]
         return Job(
             lanes=lanes,
             inputs=inputs,
             package_kinds=package_kinds,
+            node_package_dirs=node_package_dirs,
             job_lanes=job_lanes & lanes or lanes,
             modules=self.modules(commands),
             content_inputs=content_inputs,
@@ -571,19 +602,34 @@ class WorkflowGraph:
                 )
         return set()
 
-    def reusable(self, path: str, seen: set[str]) -> tuple[set[str], set[str]]:
-        """A called workflow's own executed files; its jobs run inside the caller's job."""
+    def reusable(self, path: str, seen: set[str]) -> tuple[set[str], set[str], set[PackageKind], set[str]]:
+        """A called workflow's own executed files and package metadata; its jobs run inside the caller's job."""
         document = self.documents.get(path) or load_workflow(self.repo, self.revision, path)
         jobs = [self.describe(document, job, seen) for job in document["jobs"].values()]
-        return set().union(*(job.inputs for job in jobs)), set().union(*(job.content_inputs for job in jobs))
+        return (
+            set().union(*(job.inputs for job in jobs)),
+            set().union(*(job.content_inputs for job in jobs)),
+            set().union(*(job.package_kinds for job in jobs)),
+            set().union(*(job.node_package_dirs for job in jobs)),
+        )
 
-    def package_lanes(self, kind: str | None = None) -> set[str]:
+    def package_lanes(self, kind: PackageKind | str | None = None) -> set[str]:
         """Lanes gating a job that builds the package (optionally filtered by ecosystem); a planner job is not one."""
+        target = PackageKind(kind) if kind is not None else None
         return {
             lane
             for job in self.jobs.values()
-            if (kind in job.package_kinds if kind is not None else job.packages) and ALL not in job.lanes
+            if (target in job.package_kinds if target is not None else bool(job.package_kinds)) and ALL not in job.lanes
             for lane in job.job_lanes
+        }
+
+    def node_package_directories(self) -> set[str]:
+        """Repository directories where gated jobs run Node packaging commands (`""` for the root)."""
+        return {
+            directory
+            for job in self.jobs.values()
+            if PackageKind.NODE in job.package_kinds and job.job_lanes and ALL not in job.lanes
+            for directory in job.node_package_dirs
         }
 
     def lanes_of_workflow(self, path: str) -> set[str]:
