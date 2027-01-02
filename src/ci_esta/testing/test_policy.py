@@ -6,22 +6,21 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from ci_esta.policy import ExecutionPlan
 from ci_esta.policy.cli import main
 from ci_esta.resources import source_root
 from ci_esta.testing.gha_expressions import evaluate_value
+from ci_esta.yaml_io import safe_load_yaml
 
 
 def workflow_inputs(workflow: Path, job: str, context: dict[str, Any], *, step: str = "policy",
                     root: Path | None = None) -> dict[str, str]:
     """Resolve the real action defaults, expressions and repository paths once."""
-    document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    document = safe_load_yaml(workflow.read_text(encoding="utf-8"))
     call = next(item for item in document["jobs"][job]["steps"] if item.get("id") == step)
     if "/plan-test-policy@" not in call.get("uses", ""):
         raise AssertionError("Expected the public plan-test-policy action")
-    action = yaml.safe_load((source_root() / "actions/plan-test-policy/action.yml").read_text(encoding="utf-8"))
+    action = safe_load_yaml((source_root() / "actions/plan-test-policy/action.yml").read_text(encoding="utf-8"))
     inputs = {key: spec["default"] for key, spec in action["inputs"].items() if "default" in spec}
     inputs.update(call.get("with", {}))
 

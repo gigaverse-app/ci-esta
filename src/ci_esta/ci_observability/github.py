@@ -18,7 +18,6 @@ from time import perf_counter
 from typing import Any, Literal, Self, overload
 
 import httpx
-import yaml
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from ci_esta.ci_observability.models import (
@@ -33,6 +32,7 @@ from ci_esta.ci_observability.models import (
 )
 from ci_esta.ci_observability.workflow_graph import dependencies
 from ci_esta.pagination import collect_pages
+from ci_esta.yaml_io import safe_load_yaml
 
 
 class GitHubJobsPageV1(BaseModel):
@@ -245,7 +245,7 @@ class GitHubActionsClient:
         content = base64.b64decode(data["content"])
         if len(content) > 1_000_000:
             raise ValueError("Workflow content is too large")
-        return yaml.safe_load(content)
+        return safe_load_yaml(content)
 
     def list_jobs(self, run_id: int | str, *, include_all_attempts: bool = False,
                   run_attempt: int | None = None) -> list[GitHubJobV1]:

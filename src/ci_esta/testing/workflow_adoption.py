@@ -6,8 +6,6 @@ import json
 import re
 from pathlib import Path
 
-import yaml
-
 from ci_esta.adoption import find_resolve_lane_evidence_permission_gaps
 from ci_esta.testing.lane_inference import EXTENDS, resolve
 from ci_esta.testing.workflow_policy import (
@@ -16,6 +14,7 @@ from ci_esta.testing.workflow_policy import (
 )
 from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
+from ci_esta.yaml_io import safe_load_yaml
 
 DEFAULT_GATE = "Validation gate"
 
@@ -27,7 +26,7 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
     A workflow with no lane conditions and no lane file has a plain gate: every job must reach it, and no lanes apply.
     Returns what was checked.
     """
-    parsed = yaml.safe_load(workflow.read_text())
+    parsed = safe_load_yaml(workflow.read_text())
     jobs = parsed["jobs"]
     gate_ids = [name for name, job in jobs.items() if job.get("name", name) == gate_name]
     if len(gate_ids) != 1:

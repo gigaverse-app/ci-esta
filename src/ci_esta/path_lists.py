@@ -18,6 +18,7 @@ import yaml
 from pydantic import BaseModel
 
 from ci_esta.workflow_graph import WorkflowGraph, is_workflow, strings
+from ci_esta.yaml_io import safe_load_yaml
 
 PATHS_FILTER = re.compile(r"[\w.-]+/paths-filter@", re.IGNORECASE)
 #: Files a job executes. A README or a lock file it names may be a cache key, so those are left out.
@@ -79,7 +80,7 @@ def path_lists(graph: WorkflowGraph, job: dict[str, Any]) -> Iterator[tuple[str,
         # The action also accepts the path of a YAML file that holds the filters.
         text = source if ":" in source else graph.text(source.strip().removeprefix("./"))
         try:
-            filters = yaml.safe_load(text or "")
+            filters = safe_load_yaml(text or "")
         except yaml.YAMLError:
             continue
         for name, value in (filters if isinstance(filters, dict) else {}).items():

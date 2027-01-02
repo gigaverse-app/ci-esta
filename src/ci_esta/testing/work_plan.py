@@ -120,7 +120,7 @@ def _plan_changes(
     if full or not result.changed or result.reason.startswith("full-suite fallback"):
         return result
     try:
-        before, after = WorkflowGraph(repo, base), WorkflowGraph(repo, head)
+        before, after = WorkflowGraph.for_revision(repo, base), WorkflowGraph.for_revision(repo, head)
         reasons = changed_job_lanes(before, after, set(result.changed))
         for reason, lanes in python_entry_lanes(repo, config, base, head, (before, after), set(result.changed)).items():
             reasons.setdefault(reason, set()).update(lanes)
