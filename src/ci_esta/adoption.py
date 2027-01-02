@@ -26,11 +26,17 @@ from ci_esta.testing.cargo_targets import CARGO_NEXTEST, CARGO_TEST
 from ci_esta.workflow_contracts import (
     PR_EVIDENCE_STEP_EXPRESSION_PATTERN,
     PR_EVIDENCE_STEP_TEMPLATE,
+    active_resolve_lane_evidence_steps,
     is_ci_esta_action,
     is_ci_esta_workflow,
     is_ci_observability_call,
+    iter_resolve_lane_evidence_steps,
+    load_repo_lanes_config,
     missing_job_permissions,
     normalize_uses_target,
+    parse_static_input_paths,
+    parse_static_json_map,
+    resolve_static_input_text,
     split_top_level_operator,
     strip_outer_parens,
     unwrap_expression,
@@ -44,6 +50,7 @@ GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checkl
 PACKING_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/pack-matrix-jobs/"
 GATE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/selected-gates/"
 PATH_LIST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#lists-that-decide-whether-a-check-runs"
+PER_LANE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/#guarding-lane-input-scoping-and-receipts"
 REUSE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/"
 OBSERVABILITY_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/"
 WASTE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/"
@@ -125,25 +132,43 @@ _REF_EQ_BRANCH = re.compile(
 )
 
 
+_OVERBROAD_CI_GLOBALS = frozenset(
+    {
+        ".github",
+        ".github/*",
+        ".github/**",
+        ".github/workflows",
+        ".github/workflows/*",
+        ".github/workflows/**",
+        ".github/actions",
+        ".github/actions/*",
+        ".github/actions/**",
+        "*",
+        "**",
+    }
+)
+_OVERBROAD_DOC_GLOBALS = frozenset(
+    {
+        "readme.md",
+        "readme.rst",
+        "changelog.md",
+        "docs",
+        "docs/*",
+        "docs/**",
+        "docs/**/*.md",
+        "documentation",
+        "documentation/*",
+        "documentation/**",
+        "documentation/**/*.md",
+        "*.md",
+        "**/*.md",
+    }
+)
+
+
 def _has_true_input(step: dict[object, object], name: str) -> bool:
     inputs = step.get("with")
     return isinstance(inputs, dict) and str(inputs.get(name, "")).strip().lower() == "true"
-
-
-def _active_resolve_lane_evidence_steps(job: dict[object, object]) -> list[dict[object, object]]:
-    steps = job.get("steps")
-    if not isinstance(steps, list):
-        return []
-    return [
-        step
-        for step in steps
-        if isinstance(step, dict)
-        and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
-        and not (
-            isinstance(step.get("with"), dict)
-            and str(step["with"].get("allow-reuse", "")).strip().lower() == "false"
-        )
-    ]
 
 
 @dataclass(frozen=True)
@@ -170,7 +195,7 @@ def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -
     for job_id, job in raw_jobs.items():
         if not isinstance(job, dict):
             continue
-        active_steps = _active_resolve_lane_evidence_steps(job)
+        active_steps = active_resolve_lane_evidence_steps(job)
         if not active_steps:
             continue
         merged_pr_flags: list[str] = [
@@ -310,7 +335,7 @@ def find_reuse_after_merge_cache_starvation(workflow: dict[object, object]) -> l
         str(job_id).lower()
         for job_id, job in raw_jobs.items()
         if isinstance(job, dict)
-        and any(_has_true_input(step, "reuse-after-merge") for step in _active_resolve_lane_evidence_steps(job))
+        and any(_has_true_input(step, "reuse-after-merge") for step in active_resolve_lane_evidence_steps(job))
     }
     if not reuse_planners:
         return []
@@ -462,6 +487,15 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     ),
     "reuse-receipt": SuggestionMeta(
         "high", "Evidence reuse lacks a completion receipt step", "ci-esta add evidence-reuse"
+    ),
+    "per-lane-receipt-mismatch": SuggestionMeta(
+        "high", "Per-lane evidence reuse reads legacy singular receipt output", "ci-esta add evidence-reuse"
+    ),
+    "coarse-lane-inputs": SuggestionMeta(
+        "medium", "Multiple lanes share one coarse global input-paths list", "ci-esta add evidence-reuse"
+    ),
+    "overbroad-global-inputs": SuggestionMeta(
+        "medium", "lanes-config global_inputs includes catch-all CI or docs paths"
     ),
     "reuse-no-lanes": SuggestionMeta(
         "high", "Evidence reuse configured with empty lanes", "ci-esta add evidence-reuse"
@@ -685,7 +719,284 @@ def _is_reporting_action(uses: object) -> bool:
     return target in _EXTERNAL_REPORTING_ACTIONS if target is not None else False
 
 
-def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary, list[Suggestion]]:
+def _distinct_lane_count(inputs: dict[object, object], env_map: dict[str, object]) -> int:
+    """Return the number of distinct logical lanes declared on a ``resolve-lane-evidence`` step."""
+    lanes_map, lanes_dynamic, lanes_error = parse_static_json_map(inputs.get("lanes"), env_map, "lanes")
+    if lanes_dynamic or lanes_error or not lanes_map:
+        return 0
+    lane_keys_map, lane_keys_dynamic, lane_keys_error = parse_static_json_map(
+        inputs.get("lane-keys"), env_map, "lane-keys"
+    )
+    if lane_keys_map and not lane_keys_dynamic and not lane_keys_error:
+        return len(lane_keys_map)
+    return len(lanes_map)
+
+
+def _has_multiple_receipt_scopes(
+    inputs: dict[object, object],
+    env_map: dict[str, object],
+    parsed_config: object | None,
+) -> bool:
+    """True when per-lane mode can produce distinct receipts across declared lanes."""
+    lanes_map, lanes_dynamic, lanes_error = parse_static_json_map(inputs.get("lanes"), env_map, "lanes")
+    if lanes_dynamic or lanes_error or not lanes_map or len(lanes_map) < 2:
+        return False
+    if parsed_config is not None and hasattr(parsed_config, "lanes"):
+        lane_defs = getattr(parsed_config, "lanes")
+        if isinstance(lane_defs, dict):
+            distinct_patterns: set[tuple[str, ...]] = set()
+            all_known = True
+            for key in lanes_map:
+                lane_entry = lane_defs.get(key)
+                if lane_entry is None or not hasattr(lane_entry, "patterns"):
+                    all_known = False
+                    break
+                distinct_patterns.add(tuple(sorted(set(lane_entry.patterns))))
+            if all_known:
+                return len(distinct_patterns) >= 2
+    return _distinct_lane_count(inputs, env_map) >= 2
+
+
+def _has_per_lane_inputs(inputs: dict[object, object], env_map: dict[str, object]) -> bool:
+    """True when ``resolve-lane-evidence`` configures ``lanes-config`` or non-empty ``lane-input-paths``."""
+    raw_config = inputs.get("lanes-config")
+    if raw_config is not None and str(raw_config).strip():
+        return True
+    raw_overrides = inputs.get("lane-input-paths")
+    if isinstance(raw_overrides, dict):
+        return bool(raw_overrides)
+    if raw_overrides is None:
+        return False
+    stripped = str(raw_overrides).strip()
+    if not stripped or stripped == "{}":
+        return False
+    resolved, is_dynamic = resolve_static_input_text(raw_overrides, env_map)
+    if is_dynamic:
+        return True
+    return bool(resolved and resolved != "{}")
+
+
+def _has_non_empty_global_input_paths(inputs: dict[object, object], env_map: dict[str, object]) -> bool:
+    """True when ``input-paths`` is explicitly supplied and not empty (``[]``)."""
+    raw_paths = inputs.get("input-paths")
+    if raw_paths is None:
+        return False
+    if isinstance(raw_paths, list):
+        return bool(raw_paths)
+    stripped = str(raw_paths).strip()
+    if not stripped or stripped == "[]":
+        return False
+    resolved, is_dynamic = resolve_static_input_text(raw_paths, env_map)
+    if is_dynamic:
+        return True
+    return bool(resolved and resolved != "[]")
+
+
+def _classify_overbroad_globals(patterns: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """Split global input patterns into catch-all CI/repo globs and pure documentation paths."""
+    broad_ci = [pat for pat in patterns if pat.lower() in _OVERBROAD_CI_GLOBALS]
+    broad_docs = [pat for pat in patterns if pat.lower() in _OVERBROAD_DOC_GLOBALS]
+    return broad_ci, broad_docs
+
+
+def _overbroad_global_advice(
+    source: str,
+    target_label: str,
+    broad_ci: list[str],
+    broad_docs: list[str],
+) -> str:
+    parts: list[str] = []
+    if broad_ci:
+        formatted = ", ".join(f"`{item}`" for item in broad_ci)
+        parts.append(
+            f"catch-all CI/repo pattern(s) {formatted} (list only specific files that affect every lane, "
+            "such as `.github/ci-lanes.json`, `.github/workflows/ci.yml`, or `.github/actions/<shared>/**`, "
+            "so edits to observer, dependabot, or checkpoint workflows do not invalidate all lanes)"
+        )
+    if broad_docs:
+        formatted = ", ".join(f"`{item}`" for item in broad_docs)
+        parts.append(
+            f"documentation path(s) {formatted} (move `README.md` or docs out of `global_inputs` and list "
+            "them only in the specific lane(s) whose tests, packaging, or doc checks actually read them)"
+        )
+    return (
+        f"{source}: {target_label} includes "
+        + " and ".join(parts)
+        + ". Verify the narrowed config against run history with "
+        "`ci-esta replay --root . --history runs.jsonl --lanes-config <path> --strict`."
+    )
+
+
+def _find_per_lane_receipt_mismatch(
+    source: str,
+    raw: dict[object, object],
+    plan_job_id: str,
+    plan_job: dict[object, object],
+    step: dict[object, object],
+) -> Suggestion | None:
+    """Flag multi-lane per-lane ``resolve-lane-evidence`` wired to singular ``outputs.receipt``."""
+    step_id = str(step.get("id") or "").strip()
+    if not step_id:
+        return None
+    singular_step_ref = re.compile(rf"\bsteps\.{re.escape(step_id)}\.outputs\.receipt(?![A-Za-z0-9_-])")
+    plural_step_ref = re.compile(rf"\bsteps\.{re.escape(step_id)}\.outputs\.receipts(?![A-Za-z0-9_-])")
+    plan_outputs = plan_job.get("outputs") if isinstance(plan_job.get("outputs"), dict) else {}
+    singular_job_outputs = [
+        str(key)
+        for key, value in plan_outputs.items()
+        if singular_step_ref.search(str(value or "")) and not plural_step_ref.search(str(value or ""))
+    ]
+    plural_job_outputs = [
+        str(key)
+        for key, value in plan_outputs.items()
+        if plural_step_ref.search(str(value or ""))
+    ]
+    missing_plural_output = bool(singular_job_outputs) and not plural_job_outputs
+
+    plural_names = set(plural_job_outputs) | {"receipts"}
+    # Only include the default "receipt" output name when the planner does not explicitly bind
+    # "receipt" to a different step (e.g. a separate single-lane resolve-lane-evidence step).
+    receipt_output_value = str(plan_outputs.get("receipt") or "")
+    other_step_owns_receipt = bool(receipt_output_value) and not singular_step_ref.search(receipt_output_value)
+    default_singular = set() if other_step_owns_receipt else ({"receipt"} - plural_names)
+    singular_names = set(singular_job_outputs) | default_singular
+    raw_jobs = raw.get("jobs") if isinstance(raw.get("jobs"), dict) else {}
+    downstream_singular_jobs: list[str] = []
+    if singular_names:
+        singular_pattern = re.compile(
+            rf"\bneeds\.{re.escape(plan_job_id)}\.outputs\.(?:{'|'.join(re.escape(n) for n in sorted(singular_names))})(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        plural_pattern = re.compile(
+            rf"\bneeds\.{re.escape(plan_job_id)}\.outputs\.(?:{'|'.join(re.escape(n) for n in sorted(plural_names))})(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        for other_job_id, other_job in raw_jobs.items():
+            if str(other_job_id) == plan_job_id or not isinstance(other_job, dict):
+                continue
+            other_steps = other_job.get("steps")
+            if not isinstance(other_steps, list):
+                continue
+            for other_step in other_steps:
+                if not isinstance(other_step, dict):
+                    continue
+                step_name = str(other_step.get("name") or "")
+                if singular_pattern.search(step_name) and not plural_pattern.search(step_name):
+                    downstream_singular_jobs.append(str(other_job_id))
+                    break
+
+    if not missing_plural_output and not downstream_singular_jobs:
+        return None
+
+    details: list[str] = []
+    if missing_plural_output:
+        details.append(
+            f"planner job '{plan_job_id}' exports singular `steps.{step_id}.outputs.receipt` "
+            f"without `steps.{step_id}.outputs.receipts`"
+        )
+    if downstream_singular_jobs:
+        quoted = ", ".join(f"'{job_id}'" for job_id in downstream_singular_jobs)
+        details.append(f"lane job(s) {quoted} still read singular `needs.{plan_job_id}.outputs.receipt`")
+    return Suggestion(
+        id="per-lane-receipt-mismatch",
+        evidence=[source],
+        guide=PER_LANE_GUIDE,
+        advice=(
+            f"{source}: "
+            + " and ".join(details)
+            + " while `resolve-lane-evidence` runs in per-lane mode with multiple lanes. "
+            "Per-lane mode leaves singular `outputs.receipt` empty whenever lanes have distinct receipts, "
+            "silently producing 0% reuse. Export `receipts: ${{ steps."
+            f"{step_id}.outputs.receipts || '{{}}' }}` on '{plan_job_id}' and name each lane's receipt step "
+            f"`${{{{ fromJSON(needs.{plan_job_id}.outputs.receipts || '{{}}').<lane> || 'Uncached validation completed' }}}}`."
+        ),
+    )
+
+
+def _find_lane_scoping_findings(
+    source: str,
+    raw: dict[object, object],
+    root: Path,
+) -> list[Suggestion]:
+    """Detect coarse shared lane inputs, overbroad ``global_inputs``, and per-lane receipt mismatches."""
+    findings: list[Suggestion] = []
+    seen_configs: set[str] = set()
+
+    for job_id, job, step, env_map in iter_resolve_lane_evidence_steps(raw, include_disabled=False):
+        inputs = step.get("with")
+        if not isinstance(inputs, dict):
+            continue
+        distinct_lanes = _distinct_lane_count(inputs, env_map)
+        per_lane_mode = _has_per_lane_inputs(inputs, env_map)
+
+        if distinct_lanes >= 2 and not per_lane_mode and _has_non_empty_global_input_paths(inputs, env_map):
+            findings.append(
+                Suggestion(
+                    id="coarse-lane-inputs",
+                    evidence=[source],
+                    guide=PER_LANE_GUIDE,
+                    advice=(
+                        f"{source}: job '{job_id}' declares {distinct_lanes} lanes in `resolve-lane-evidence` "
+                        "with one shared `input-paths` list instead of `lanes-config` or `lane-input-paths`, "
+                        "so editing a file in one lane invalidates unrelated lanes. Move lane paths into "
+                        "`.github/ci-lanes.json` with per-lane `receipts` and verify against run history with "
+                        "`ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict`."
+                    ),
+                )
+            )
+
+        parsed_config = None
+        config_text, config_dynamic = resolve_static_input_text(inputs.get("lanes-config"), env_map)
+        if config_text is not None and not config_dynamic:
+            normalized_path, loaded_config, error_kind, _ = load_repo_lanes_config(root, config_text)
+            if error_kind is None and normalized_path is not None and loaded_config is not None:
+                parsed_config = loaded_config
+                if normalized_path not in seen_configs:
+                    seen_configs.add(normalized_path)
+                    broad_ci, broad_docs = _classify_overbroad_globals(parsed_config.global_inputs)
+                    if broad_ci or broad_docs:
+                        findings.append(
+                            Suggestion(
+                                id="overbroad-global-inputs",
+                                evidence=[source, normalized_path],
+                                guide=PER_LANE_GUIDE,
+                                advice=_overbroad_global_advice(
+                                    source,
+                                    f"`{normalized_path}` `global_inputs`",
+                                    broad_ci,
+                                    broad_docs,
+                                ),
+                            )
+                        )
+
+        if per_lane_mode and _has_multiple_receipt_scopes(inputs, env_map, parsed_config):
+            mismatch = _find_per_lane_receipt_mismatch(source, raw, job_id, job, step)
+            if mismatch is not None:
+                findings.append(mismatch)
+
+        if per_lane_mode and inputs.get("input-paths") is not None:
+            inline_paths, inline_dynamic, inline_error = parse_static_input_paths(inputs.get("input-paths"), env_map)
+            if not inline_dynamic and inline_error is None:
+                broad_ci, broad_docs = _classify_overbroad_globals(inline_paths)
+                if broad_ci or broad_docs:
+                    findings.append(
+                        Suggestion(
+                            id="overbroad-global-inputs",
+                            evidence=[source],
+                            guide=PER_LANE_GUIDE,
+                            advice=_overbroad_global_advice(
+                                source,
+                                f"job '{job_id}' global `input-paths`",
+                                broad_ci,
+                                broad_docs,
+                            ),
+                        )
+                    )
+
+    return findings
+
+
+def _summarize(source: str, parsed: _Source, raw: dict, root: Path) -> tuple[WorkflowSummary, list[Suggestion]]:
     jobs = []
     provider_findings: list[Suggestion] = []
     planners = {job_id for job_id, job in parsed.jobs.items()
@@ -839,6 +1150,7 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
                 "scheduled cache warmer."
             ),
         ))
+    provider_findings.extend(_find_lane_scoping_findings(source, raw, root))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=triggers, jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])
@@ -874,7 +1186,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
             return
         if workflow:
             documents[source] = raw
-            summary, findings = _summarize(source, parsed, raw)
+            summary, findings = _summarize(source, parsed, raw, root)
             report.workflows.append(summary)
             provider_findings.extend(findings)
         steps = [*parsed.runs.steps]

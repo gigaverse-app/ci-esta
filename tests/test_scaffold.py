@@ -189,6 +189,77 @@ jobs:
     assert "resolve-lane-evidence-permissions" not in suggestion_ids
 
 
+def test_evidence_reuse_snippet_defaults_to_per_lane_lanes_config_and_receipts(tmp_path: Path) -> None:
+    """Multi-lane scaffold emits per-lane lanes-config + plural receipts and triggers zero lane-scoping warnings."""
+    _write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        """name: CI
+on: [pull_request, push]
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    steps:
+      - run: bun test
+""",
+    )
+    result = generate(Feature.EVIDENCE_REUSE, root=tmp_path)
+    assert "ci-esta replay" in result.content
+    assert result.notes and "ci-esta replay" in result.notes[0]
+
+    parsed = yaml.safe_load(result.content)
+    assert parsed["jobs"]["plan"]["outputs"]["receipts"] == "${{ steps.evidence.outputs.receipts || '{}' }}"
+    resolve_step = next(
+        step for step in parsed["jobs"]["plan"]["steps"] if "resolve-lane-evidence@v1" in step.get("uses", "")
+    )
+    assert resolve_step["with"]["lanes-config"] == ".github/ci-lanes.json"
+    assert "input-paths" not in resolve_step["with"]
+    assert json.loads(resolve_step["with"]["lanes"]) == {
+        "backend": "Backend tests",
+        "frontend": "Frontend tests",
+    }
+
+    for lane_key in ("backend", "frontend"):
+        assert lane_key in parsed["jobs"]
+        receipt_step = parsed["jobs"][lane_key]["steps"][-1]
+        assert f"fromJSON(needs.plan.outputs.receipts || '{{}}').{lane_key}" in receipt_step["name"]
+
+    # Assemble into a full workflow with the matching narrow .github/ci-lanes.json and confirm zero warnings.
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    full_workflow = "name: CI\non: [pull_request, push]\n" + result.content
+    _write(tmp_path, ".github/workflows/ci.yml", full_workflow)
+    adoption = inspect_adoption(tmp_path)
+    suggestion_ids = {item.id for item in adoption.suggestions}
+    assert not {
+        "reuse-receipt",
+        "per-lane-receipt-mismatch",
+        "coarse-lane-inputs",
+        "overbroad-global-inputs",
+        "reuse-no-lanes",
+        "reuse-ownership-marker",
+        "reuse-after-merge-permissions",
+        "resolve-lane-evidence-permissions",
+    } & suggestion_ids
+
+
 def test_evidence_reuse_quotes_yaml_special_job_names_and_rejects_invalid_lane_keys(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

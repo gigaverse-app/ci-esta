@@ -9,9 +9,10 @@ Set up CI-esta in this repository. Fetch https://ci-esta.readthedocs.io/en/lates
 That file is the [skill](../skills/ci-esta/SKILL.md), published byte for byte with
 each documentation build, so the procedure matches the documentation version it
 came from. It is one self-contained procedure: preflight the repository's
-conventions, measure completed runs, choose one optimization from a decision table,
-implement it, verify it on the same commit, open a draft pull request and stop for
-the human. CI-esta supports GitHub Actions for any application language. It does
+conventions, diagnose measured and static bottlenecks with `ci-esta doctor`,
+scaffold workflows with `ci-esta init` / `ci-esta add`, validate lane configs
+with `ci-esta replay --strict` and `ci-esta check-repo --strict`, verify on the
+same commit, open a draft pull request, and stop for the human. CI-esta supports GitHub Actions for any application language. It does
 not turn a non-GitHub CI provider into GitHub Actions or require your application
 to use Python.
 

@@ -66,7 +66,38 @@ human keeps merging, required-check settings, runner groups and secrets.
   inapplicable features (for example a floating compatibility probe cannot reuse a locked-environment receipt).
 - For a narrowly scoped optimization, choose one measured improvement. That limit never narrows an
   explicit full-adoption request. Keep every existing test, required check, coverage threshold and full run.
-- Offer `ci-esta checkpoint init` for a weekly full checkpoint. It generates a small adopter-owned schedule
+- **Lane scoping & soundness protocol** whenever configuring `resolve-lane-evidence@v1`:
+  - For workflows with **2 or more independent lanes**, always use per-lane `lanes-config` (e.g.
+    `.github/ci-lanes.json`) and plural `receipts` (`fromJSON(needs.plan.outputs.receipts || '{}').<lane>`)
+    rather than one shared global `input-paths` array (otherwise editing a file in lane A invalidates
+    lanes B..N and makes cross-lane reuse impossible).
+  - Keep `global_inputs` narrow: list only files that genuinely affect every lane (for example
+    `.github/ci-lanes.json`, `.github/workflows/ci.yml`, `.github/actions/<shared>/**`, root lockfiles).
+    Never put `.github/**` or pure documentation (`README.md`, `docs/**`, `documentation/**`,
+    `CHANGELOG.md`, `*.md`) in `global_inputs`.
+  - **Empirically verify before excluding any file:** before removing `README.md`, `docs/**`, or a
+    `.github/` file from `global_inputs` or a lane, grep tests, build scripts, packaging configs
+    (`pyproject.toml`, `Cargo.toml`, `package.json`), and linters to prove which lanes actually read
+    it. Add `README.md` or docs ONLY to the specific packaging or doc-test lane(s) that read them.
+  - **Counterfactual replay before merging:** run
+    `ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict`
+    against real run history before merging lane configs to verify **0 hidden historical failures**
+    and measure the projected reuse rate.
+- **Hard-won anti-patterns to avoid from day one:**
+
+  | Trap | Symptom | Error-proof fix |
+  | --- | --- | --- |
+  | Missing `checks: read`, `actions: read`, or `pull-requests: read` with `resolve-lane-evidence` / `reuse-after-merge: 'true'` | 403 `permission_denied` -> silent `0/N` reuse (job-level `permissions:` replaces workflow-level) | Grant `actions: read`, `checks: read`, `contents: read`, and `pull-requests: read` on the planner job |
+  | Unquoted `name: PR evidence #${{ ... }}` | YAML parses `#` as a comment and truncates the ownership marker -> post-merge reuse rejects every PR run | Always double-quote `name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"` |
+  | Single global `input-paths` on >= 2 lanes, or `.github/**` / `README.md` / `docs/**` in `global_inputs` | Editing lane A invalidates lanes B..N (`0/N rested`), or docs-only PRs run OS/Docker builds | Use per-lane `lanes-config` + `receipts` with narrow `global_inputs`; put `README.md`/docs only in lanes that read them |
+  | Switching to `lanes-config` while leaving singular `outputs.receipt` | Per-lane mode leaves singular `outputs.receipt` empty -> silent `0%` reuse | Export `receipts: ${{ steps.evidence.outputs.receipts || '{}' }}` and read `fromJSON(needs.plan.outputs.receipts || '{}').<lane>` |
+  | `reuse-after-merge: 'true'` + default-branch-only `cache-to` or `actions/cache/save` | Post-merge skips starve caches to 0% hits (cache starvation catch-22) | Warm base layers conditionally on PR misses via `gigaverse-app/ci-esta/actions/docker-stage-key@v1`, use `promote-merged-pr-timings@v1`, or add a scheduled warmer |
+  | `docker buildx --cache-from type=gha` inside a shell `run:` step without runtime env | Missing `ACTIONS_CACHE_URL` / `ACTIONS_RUNTIME_TOKEN` -> silent 0% cache hit | Add `crazy-max/ghaction-github-runtime@v3` earlier in the job, or use `docker/build-push-action` |
+  | Docker `services:` Postgres container startup on every job | 20-35s/job initialization overhead | Replace with `gigaverse-app/ci-esta/actions/setup-native-postgres@v1` (2-5s) where applicable, or gate the job with `resolve-lane-evidence` / `plan-work` |
+  | `workflow_run` observer cancelling in-progress reports or relying only on `pull_requests[0]` | PR stickies freeze or older updates overwrite newer ones when `workflow_run.pull_requests` is empty | Scaffold with `ci-esta init observer`: shared `concurrency` group keyed on `head_branch \|\| id` with `cancel-in-progress: false` and `format('{0}', github.event.workflow_run.pull_requests[0].number \|\| '')` (`ci-observability@v1` auto-resolves empty `pull_requests[]`) |
+  | Misreading `0 reused` on Push #1 of a PR sticky | Confusing skipped lanes with broken reuse | Distinguish **Lane Selection (skipped)** (unaffected by diff) vs **Lane Reuse (rested)** (identical inputs matched a prior passing receipt on Push #2+, rebases, cross-lane edits) vs **post-merge `main` reuse** (`reuse-after-merge: 'true'`) |
+
+- Offer `ci-esta init weekly-checkpoint` (or `ci-esta checkpoint init`) for a weekly full checkpoint. It generates a small adopter-owned schedule
   using `gigaverse-app/ci-esta/actions/weekly-checkpoint@v1`; configure the target workflows, ref and inputs
   as needed. Verify each target runs full validation on `workflow_dispatch` and bypasses receipt reuse.
   See [weekly checkpoints](https://github.com/gigaverse-app/ci-esta/blob/main/docs/weekly-checkpoints.md).
@@ -248,13 +279,19 @@ In a clone of a fork, `gh` defaults to the upstream repository, so name `$REPO` 
 
 *Check:* every bullet above has a written answer.
 
-## 2. Install and inventory
+## 2. Install and diagnose
 
 ```bash
-uv tool install --upgrade --refresh 'ci-esta[selection]>=1.13,<2'   # or: pipx install --force 'ci-esta[selection]>=1.13,<2'
-ci-esta --version                                                     # expect ci-esta 1.13.0 or newer
-ci-esta adoption --root .
+uv tool install --upgrade --refresh 'ci-esta[selection]>=1.57,<2'   # or: pipx install --force 'ci-esta[selection]>=1.57,<2'
+ci-esta --version                                                     # expect ci-esta 1.57.0 or newer
+export GH_TOKEN="$(gh auth token)"
+ci-esta doctor --root . --repository "$REPO"                          # measured waste + step breakdown + static bottlenecks in one shot
+ci-esta adoption --root .                                             # full static workflow & gate inventory
 ```
+
+Start with `ci-esta doctor --root . --repository "$REPO"` (or `ci-esta doctor --root .` if API access is
+unavailable) so you see measured avoidable waste, intra-job step overhead (containers, setup, cache, queue),
+and static workflow defects ranked in one pass before editing any workflow.
 
 Act on each suggestion or record why not: after checking the evidence (run timings, required checks, how a
 verdict fails), add an entry with a `reason` to `.github/ci-esta-reviewed.yaml` so the next reader sees the
@@ -274,8 +311,8 @@ export PATH="$(cygpath -u "$(uv tool dir --bin)"):$PATH"  # Git Bash on Windows
 $env:PATH = "$(uv tool dir --bin);$env:PATH"              # PowerShell
 ```
 
-Or skip the install and prefix each command with `uvx --refresh --from 'ci-esta[selection]>=1.13,<2'`, for example
-`uvx --refresh --from 'ci-esta[selection]>=1.13,<2' ci-esta adoption --root .`. The `selection` extra is required for
+Or skip the install and prefix each command with `uvx --refresh --from 'ci-esta[selection]>=1.57,<2'`, for example
+`uvx --refresh --from 'ci-esta[selection]>=1.57,<2' ci-esta doctor --root .`. The `selection` extra is required for
 `ci-esta check-workflow`, `ci-esta lanes` and `ci-esta-pytest`; without it they exit and print the install command.
 
 Expected: a pinning line, one line per workflow with its triggers, job count and aggregate gate candidate, the
@@ -376,7 +413,10 @@ Apply the gate repair whenever needed, alongside the requested capabilities.
 | The tests themselves take the time, also after sharding | List slow tests and repeated setup with `ci-esta-pytest slow`, then judge each by the guide; removing a test stays the human's decision | [Test review](https://ci-esta.readthedocs.io/en/latest/docs/test-review.md) |
 | Unrelated jobs run on documentation-only PRs | Whole-lane selection with pytest-selective; keep the existing gate name | [Skip unrelated CI](https://pytest-selective.readthedocs.io/en/latest/docs/tutorials/skip-unrelated-ci/) |
 | Overlapping runs for the same PR (`overlapping_prior_runner_cost`) | Add or scope a `concurrency` group to the PR and workflow; keep full and scheduled runs | [Critical path](https://ci-esta.readthedocs.io/en/latest/docs/critical-path.md) |
-| Identical declared work repeats after it already passed | Completion-evidence reuse, only with eligible and changed-input controls | [Evidence reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
+| Identical declared work repeats after it already passed | Scaffold per-lane `lanes-config` + `receipts` with `ci-esta add evidence-reuse`, verify zero hidden failures with `ci-esta replay --strict`, and test eligible + changed-input controls | [Evidence reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
+| `coarse-lane-inputs`, `overbroad-global-inputs`, or `per-lane-receipt-mismatch` in `ci-esta doctor` / `adoption` | Migrate multi-lane reuse to `.github/ci-lanes.json` with narrow `global_inputs` and plural `outputs.receipts`; verify with `ci-esta replay --strict` | [Lane input scoping](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md#guarding-lane-input-scoping-and-receipts) |
+| `service-container-overhead` or slow `Initialize containers` in `ci-esta doctor` | Replace Docker `services:` Postgres with `setup-native-postgres@v1` (2-5s) where applicable, or gate the job with `resolve-lane-evidence` / `plan-work` | [Quickstart](https://ci-esta.readthedocs.io/en/latest/docs/quickstart.md) |
+| `gha-cache-in-shell` or `reuse-after-merge-starves-cache` in `ci-esta doctor` / `check-repo` | Add `crazy-max/ghaction-github-runtime@v3` before shell `docker buildx --cache-from type=gha`, and warm Docker base stages on PR misses with `docker-stage-key@v1` | [Evidence reuse](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
 | Jobs rerun although "nothing relevant changed" | Keep whole-tree receipts. First look for the same code running twice, on label, body-edit or push-after-merge events. Narrow inputs only after pricing the saving (minutes times runner price, and seconds to green) and replaying past runs to see which failures the narrower list would hide. If it is not worth a day of work, stop. | [Whole tree](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
 | `no-cancel-rule`, `push-and-pull-request`, `no-time-limit` or `install-without-cache` in `ci-esta adoption` | Check the finding against completed runs, then change the workflow. Never cancel deploys, publishing or default-branch runs. | [Workflow waste](https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste.md) |
 | `path-list-gap` in `ci-esta adoption` | Check whether another job covers a change to each named file; if none does, add it to the list | [Path lists](https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse.md) |
@@ -394,6 +434,10 @@ including a small gate-time cost.
 
 ## 5. Implement
 
+- **Scaffold before hand-writing boilerplate.** Generate error-proof starter workflows and snippets with:
+  - `ci-esta init observer --root . --write` (pass `--no-sticky` unless the human asked for PR sticky comments)
+  - `ci-esta add evidence-reuse --root .` (emits per-lane `lanes-config`, plural `receipts`, narrow `global_inputs` guidance, required read permissions, and a double-quoted `PR evidence #...` marker)
+  - `ci-esta add lint-ci-code`, `ci-esta add measure-runner-cpu`, and `ci-esta init weekly-checkpoint --root . --write`
 - Match the repository: its test runner (tox, nox, uv, pytest), its setup actions, its pinning policy, its job
   names and its workflow file extension (`.yml` or `.yaml`; name new files the same way). Copy the recipe's
   commands, not its interpreter versions, paths or environment names. For tox, list the environments with
@@ -436,8 +480,12 @@ including a small gate-time cost.
     and skip `Swatinem/rust-cache@v2`. Keep a separate `check` lane for `test = false` targets.
 - **Same-head control.** When the change is the workflow layout itself, add a `workflow_dispatch` input that
   reproduces the old layout (for example `entries-per-runner: '1'`), so step 6 can compare both on one commit.
-- **Reporting observer**, outside the gate. Save as `.github/workflows/observe-ci.yml` (`.yaml` if the
-  repository uses that), with `CI` set to the workflow's `name:` and `GATE` to the required job's exact name:
+- **Reporting observer**, outside the gate. Prefer `ci-esta init observer --root . --no-sticky --write`
+  (or `--sticky` when the human asks for PR sticky comments). Save as `.github/workflows/observe-ci.yml`
+  (`.yaml` if the repository uses that), with `CI` set to the workflow's `name:` and `GATE` to the required
+  job's exact name. Always use `cancel-in-progress: false` on a shared `head_branch || id` concurrency group
+  when posting sticky PR comments so an older update never overwrites a newer one and `requested`/`completed`
+  events stay serialized even when GitHub omits `workflow_run.pull_requests`:
 
 ```yaml
 name: CI report
@@ -446,12 +494,13 @@ on:
     workflows: [CI]
     types: [completed]
 permissions: {}
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.id }}
-  cancel-in-progress: true
 jobs:
   report:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ci-esta-publish-${{ github.repository }}-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+      cancel-in-progress: false
     permissions:
       actions: read        # the observed run's jobs, steps and artifacts
       checks: read         # check runs for the required gate
@@ -464,12 +513,10 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           run-attempt: ${{ github.event.workflow_run.run_attempt }}
           commit-sha: ${{ github.event.workflow_run.head_sha }}
+          pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
           required-gates-json: '[{"kind":"actions_job","job_name":"GATE"}]'
           analyze-critical-path: 'true'
           post-sticky: 'false'
-          # When enabling post-sticky: 'true', grant `pull-requests: write` and optionally pass:
-          # pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
-          # (ci-observability@v1 also auto-resolves the PR when workflow_run.pull_requests is empty.)
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -484,15 +531,24 @@ jobs:
   It checks out and runs nothing from the observed run. Write `actions/upload-artifact` with the reference the
   repository already uses for it, SHA or tag; only the CI-esta action stays `@v1`. If the repository runs zizmor, add
   `# zizmor: ignore[dangerous-triggers]` above `workflow_run` with that reason. Post PR comments
-  (`post-sticky: 'true'`, `pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}`,
-  and `pull-requests: write`) only if the human asks for them; `ci-observability@v1` auto-resolves the PR when
-  GitHub omits `workflow_run.pull_requests`.
+  (`post-sticky: 'true'`, `pull-requests: write`, and `types: [requested, completed]` via `ci-esta init observer`)
+  only if the human asks for them; `ci-observability@v1` auto-resolves the PR when GitHub omits
+  `workflow_run.pull_requests`.
 - Full adoption selects the applicable capabilities above. For narrower reporting-only tasks, keep the requested scope. Do not reinterpret full adoption as reporting-only.
 
-*Check:* the repository's own workflow linters pass (`actionlint`, `zizmor` or pre-commit, whichever it uses), and
-`ci-esta check-workflow --workflow .github/workflows/FILE.yml --gate 'GATE'` passes. Run it after the gate exists.
-Without lanes it checks that the gate uses the shared action and that every job in the workflow reaches it
-(`every job reaches the gate (no lanes)`); with lanes it also checks the lane routing.
+*Check (mandatory gate before pushing or opening the PR):* the repository's own workflow linters pass
+(`actionlint`, `zizmor` or pre-commit, whichever it uses), and ALL of the following pass cleanly:
+
+```bash
+ci-esta check-repo --root . --strict
+ci-esta doctor --root .
+ci-esta check-workflow --workflow .github/workflows/FILE.yml --gate 'GATE'
+```
+
+When introducing or editing `.github/ci-lanes.json`, also run
+`ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict` and confirm 0 hidden
+historical failures. `check-repo --strict` validates workflow policy, effective permissions, `lanes-config`
+soundness, per-lane receipt wiring, cache starvation, stale reviews, and gate coverage in one pass.
 
 ## 6. Verify
 
@@ -537,6 +593,7 @@ result.
 
 ## 7. Open the pull request and stop
 
+Confirm `ci-esta check-repo --root . --strict` and `ci-esta doctor --root .` pass cleanly before opening the PR.
 Use the repository's pull request template and attribution rules. The body states what changed and why (BEFORE/AFTER
 of the job layout), the measured table, the inventory comparison, the probe, and what was not measured.
 

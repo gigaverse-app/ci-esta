@@ -12,7 +12,11 @@ from ci_esta.testing.workflow_policy import (
     find_implicit_success_in_workflow,
     find_release_scope_issues_in_workflow,
 )
-from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
+from ci_esta.workflow_contracts import (
+    is_ci_esta_action,
+    normalize_uses_target,
+    parse_static_json_map,
+)
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 from ci_esta.yaml_io import safe_load_yaml
 
@@ -171,7 +175,6 @@ def _check_no_unmapped_skips(jobs: dict, gate_id: str, reached: set[str] | None 
         )
 
 
-ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 
 
@@ -209,16 +212,11 @@ def _check_reuse_coverage(workflow_env: dict, jobs: dict, planner: str) -> None:
 
 
 def _json_input(value: object, environment: dict, job_id: str, name: str) -> dict:
-    text = str(value).strip()
-    reference = ENV_REFERENCE.match(text)
-    if reference:
-        text = str(environment.get(reference.group(1), ""))
-    try:
-        parsed = json.loads(text)
-    except ValueError as error:
-        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks") from error
-    if not isinstance(parsed, dict):
+    parsed, _, error = parse_static_json_map(value, environment, name)
+    if error and "expected a JSON object" in error:
         raise ValueError(f"{job_id}: {name} must be a JSON object")
+    if parsed is None:
+        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks")
     return parsed
 
 
