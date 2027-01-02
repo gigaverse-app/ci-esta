@@ -34,7 +34,10 @@ class CargoPackage(JsonContract):
     manifest_path: str
     normal_deps: tuple[str, ...] = ()
     dev_deps: tuple[str, ...] = ()
+    # Build dependencies also remain normal edges for transitive package selection.
+    build_deps: tuple[str, ...] = ()
     build_script: str | None = None
+    proc_macro: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,8 +96,9 @@ def _load_external_path_package(
         raise ValueError(f"Could not resolve external Cargo package metadata at {manifest}")
 
     pkg_name = str(raw_pkg["name"])
-    _, build_script = extract_package_targets(repo, raw_pkg, pkg_root=pkg_root, allow_outside=True)
+    targets, build_script = extract_package_targets(repo, raw_pkg, pkg_root=pkg_root, allow_outside=True)
     normal_deps: set[str] = set()
+    build_deps: set[str] = set()
     for dep in raw_pkg.get("dependencies") or ():
         if not isinstance(dep, dict) or not isinstance(dep.get("path"), str):
             continue
@@ -109,13 +113,16 @@ def _load_external_path_package(
         )
         if dep_pkg is not None:
             normal_deps.add(dep_pkg.name)
+            if dep.get("kind") == "build":
+                build_deps.add(dep_pkg.name)
 
     pkg = CargoPackage(
         name=pkg_name,
         package_root=pkg_root,
         manifest_path=f"{pkg_root}/Cargo.toml" if pkg_root != "." else "Cargo.toml",
         normal_deps=tuple(sorted(normal_deps)),
-        dev_deps=(),
+        build_deps=tuple(sorted(build_deps)),
+        proc_macro=any(t.kind == "proc-macro" for t in targets),
         build_script=build_script,
     )
     packages_by_root[pkg_root] = pkg
@@ -135,6 +142,7 @@ def _collect_member_dependencies(
         current = packages_by_name[pkg_name]
         normal_deps: set[str] = set()
         dev_deps: set[str] = set()
+        build_deps: set[str] = set()
         for dep in raw_pkg.get("dependencies") or ():
             if not isinstance(dep, dict) or not isinstance(dep.get("path"), str):
                 continue
@@ -151,8 +159,14 @@ def _collect_member_dependencies(
                 dev_deps.add(dep_pkg.name)
             else:
                 normal_deps.add(dep_pkg.name)
+                if dep.get("kind") == "build":
+                    build_deps.add(dep_pkg.name)
         updated = current.model_copy(
-            update={"normal_deps": tuple(sorted(normal_deps)), "dev_deps": tuple(sorted(dev_deps))}
+            update={
+                "normal_deps": tuple(sorted(normal_deps)),
+                "dev_deps": tuple(sorted(dev_deps)),
+                "build_deps": tuple(sorted(build_deps)),
+            }
         )
         packages_by_name[pkg_name] = updated
         packages_by_root[current.package_root] = updated
@@ -189,6 +203,7 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
             name=str(raw_pkg["name"]),
             package_root=pkg_root,
             manifest_path=rel_manifest,
+            proc_macro=any(t.kind == "proc-macro" for t in targets),
             build_script=build_script,
         )
         packages_by_name[pkg.name] = pkg

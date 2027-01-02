@@ -38,6 +38,16 @@ except PackageNotFoundError:
 if TYPE_CHECKING:
     from pytest_selective.ci import Lane
 
+    from ci_esta.testing.cargo.workspace import CargoTarget
+
+CargoUnits = Literal["tests", "all"]
+CHECK_ENVIRONMENT = ("clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml")
+
+
+def _environment(units: CargoUnits) -> tuple[str, ...]:
+    return CARGO_ENVIRONMENT_NAMES + (CHECK_ENVIRONMENT if units == "all" else ())
+
+
 CI_TEST = re.compile(r"\.github/tests/test_[a-zA-Z0-9_]+\.py")
 _MODULE_GRAPH_SOURCE = "Cargo module dependency graph (cargo-selective) and shared dependency declarations"
 _PACKAGE_GRAPH_SOURCE = "Cargo package dependency graph and shared dependency declarations"
@@ -345,6 +355,14 @@ def _collect_cross_package_includes(
     return extra_edges, unresolved
 
 
+def _package_roots(workspace: CargoWorkspace) -> list[tuple[str, str]]:
+    return sorted(
+        ((pkg.package_root, pkg.name) for pkg in workspace.packages.values()),
+        key=lambda item: (0 if item[0] == "." else len(item[0].split("/")), len(item[0])),
+        reverse=True,
+    )
+
+
 def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
     """Permanent package-level fallback graph preserving Invariant I6 (non-transitive dev-deps).
 
@@ -358,11 +376,7 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
       without routing `package:<name>` through them so `dev_deps` remain non-transitive.
     """
     standalone_roots = {t.file for t in workspace.targets if t.kind in {"test", "bench"} and t.test}
-    roots_longest_first = sorted(
-        ((pkg.package_root, pkg.name) for pkg in workspace.packages.values()),
-        key=lambda item: (0 if item[0] == "." else len(item[0].split("/")), len(item[0])),
-        reverse=True,
-    )
+    roots_longest_first = _package_roots(workspace)
     pkg_files: dict[str, set[str]] = {name: set() for name in workspace.packages}
     for path in files:
         if path in standalone_roots:
@@ -426,31 +440,21 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
     )
 
 
-def _validate_graph_targets(graph: CargoGraph, workspace: CargoWorkspace) -> None:
-    """Validate both `test=true` and `doctest=true` target membership against `cargo metadata`."""
-    checks = (
-        ("test", {t.file: t.binary_id for t in workspace.test_targets}, {t.file: t.binary_id for t in graph.targets if t.test}),
-        (
-            "doctest",
-            {t.file: t.binary_id for t in workspace.doctest_targets},
-            {t.file: t.binary_id for t in graph.targets if t.doctest},
-        ),
-    )
-    parts: list[str] = []
-    for label, expected, actual in checks:
-        if expected == actual:
-            continue
-        missing = sorted(set(expected) - set(actual))
-        extra = sorted(set(actual) - set(expected))
-        mismatched = sorted(f for f in set(expected) & set(actual) if expected[f] != actual[f])
-        if missing:
-            parts.append(f"missing_{label}={missing}")
-        if extra:
-            parts.append(f"extra_{label}={extra}")
-        if mismatched:
-            parts.append(f"{label}_binary_id_mismatch={mismatched}")
-    if parts:
-        raise ValueError(f"cargo-selective targets do not match cargo metadata ({'; '.join(parts)})")
+def _validate_graph_targets(graph: CargoGraph, workspace: CargoWorkspace, *, units: CargoUnits = "tests") -> None:
+    """Compare identities, including multiple targets with the same root."""
+
+    def inventory(targets: Iterable[CargoTarget | GraphTarget]):
+        return {
+            (t.file, t.package, t.kind, t.name, t.binary_id, t.test, t.doctest)
+            for t in targets if units == "all" or t.test or t.doctest
+        }
+
+    expected, actual = inventory(workspace.targets), inventory(graph.targets)
+    if expected != actual:
+        raise ValueError(
+            "cargo-selective targets do not match cargo metadata "
+            f"(missing={sorted(expected - actual)}, extra={sorted(actual - expected)})"
+        )
 
 
 def load_graph(
@@ -460,6 +464,7 @@ def load_graph(
     *,
     selector: Literal["auto", "package", "module"] = "auto",
     cargo_selective: str = "cargo-selective",
+    units: CargoUnits = "tests",
 ) -> tuple[CargoGraph, list[str]]:
     """Load `cargo-selective/graph/v1`, falling back to `package_graph` when `selector == 'auto'`."""
     if selector == "package":
@@ -476,7 +481,7 @@ def load_graph(
     try:
         completed = subprocess.run(command, cwd=repo, check=True, capture_output=True, text=True)
         graph = CargoGraph.model_validate_json(completed.stdout)
-        _validate_graph_targets(graph, workspace)
+        _validate_graph_targets(graph, workspace, units=units)
         return graph, []
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if selector == "module":
@@ -549,6 +554,81 @@ def reachable_nodes(seeds: Iterable[str], adj: Mapping[str, set[str]]) -> set[st
     return seen
 
 
+def _compile_graph(
+    graph: CargoGraph, workspace: CargoWorkspace, adj: Mapping[str, set[str]]
+) -> CargoGraph:
+    """Runtime reads matter only in code that can execute during compilation."""
+    runtime = {"fs_read", "process"}
+    if not any(item.kind in runtime for item in graph.unresolved):
+        return graph
+    seeds = {pkg.build_script for pkg in workspace.packages.values() if pkg.build_script}
+    seeds.update(f"package:{dep}" for pkg in workspace.packages.values() for dep in pkg.build_deps)
+    seeds.update(f"package:{pkg.name}" for pkg in workspace.packages.values() if pkg.proc_macro)
+    seeds.update(t.file for t in workspace.targets if t.kind == "proc-macro")
+    compile_time = reachable_nodes(seeds, adj)
+    unresolved = [item for item in graph.unresolved if item.kind not in runtime or item.file in compile_time]
+    return graph.model_copy(update={"unresolved": unresolved})
+
+
+def resolve_cargo_readers(
+    cargo_graph: CargoGraph,
+    files: set[str],
+    declarations: Mapping[str, set[str]],
+    workspace: CargoWorkspace | None,
+    units: CargoUnits,
+) -> tuple[CargoGraph, dict[str, set[str]], set[str]]:
+    """Resolve exactly the same reader scopes for lane admission and declaration audits."""
+    adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
+    if units == "all":
+        if workspace is None:
+            raise ValueError("Cargo compile units require workspace metadata")
+        _validate_graph_targets(cargo_graph, workspace, units=units)
+        filtered = _compile_graph(cargo_graph, workspace, adj)
+        if filtered is not cargo_graph:
+            cargo_graph = filtered
+            adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
+        if cargo_graph.precision == "package":
+            # Without module analysis we have no proof of a build script's input boundaries.
+            undeclared_any.update(
+                pkg.build_script for pkg in workspace.packages.values()
+                if pkg.build_script and pkg.build_script not in declarations
+            )
+    return cargo_graph, adj, undeclared_any
+
+
+def target_seeds(
+    graph: CargoGraph, workspace: CargoWorkspace | None, units: CargoUnits
+) -> dict[str, set[str]]:
+    """Union shared roots. Dev edges belong only on units, never on transitive package nodes."""
+    seeds: dict[str, set[str]] = {}
+    for target in graph.targets:
+        if units == "tests" and not (target.test or target.doctest):
+            continue
+        inputs = seeds.setdefault(target.file, {target.file})
+        inputs.update(target.inputs)
+        if units == "all" and workspace is not None:
+            inputs.update(f"package:{dep}" for dep in workspace.packages[target.package].dev_deps)
+    return seeds
+
+
+def _attribute_unmodeled_rust(
+    workspace: CargoWorkspace, files: set[str], seeds: dict[str, set[str]], adj: dict[str, set[str]]
+) -> None:
+    # A second foo/mod.rs beside foo.rs breaks mod resolution even with no edge to the new file.
+    modeled = reachable_nodes((node for inputs in seeds.values() for node in inputs), adj)
+    roots = _package_roots(workspace)
+    extra: dict[str, set[str]] = {}
+    for path in files - modeled:
+        if path.endswith(".rs") and (owner := _owner_package(path, roots)):
+            extra.setdefault(owner, set()).add(path)
+    # Excluded path dependencies have no units. Their changes reach members via package edges.
+    for name in extra.keys() - set(workspace.workspace_members):
+        adj.setdefault(f"package:{name}", set()).update(extra[name])
+    for target in workspace.targets:
+        if target.package in extra:
+            seeds[target.file].update(extra[target.package])
+
+
 def close_cargo_graph(
     cargo_graph: CargoGraph,
     tests: list[str],
@@ -556,29 +636,33 @@ def close_cargo_graph(
     declarations: Mapping[str, set[str]],
     *,
     extra_ignored: frozenset[str] = frozenset(),
+    units: CargoUnits = "tests",
+    workspace: CargoWorkspace | None = None,
 ) -> InputGraph:
-    """Expand `directory_inputs`, resolve `unresolved` scopes/declarations, and compute closure."""
-    adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
+    """Expand directory inputs, resolve unresolved scopes/declarations, and compute closure."""
+    cargo_graph, adj, undeclared_any = resolve_cargo_readers(cargo_graph, files, declarations, workspace, units)
+    seeds = target_seeds(cargo_graph, workspace, units)
+    if units == "all" and workspace is not None and cargo_graph.precision == "module":
+        _attribute_unmodeled_rust(workspace, files, seeds, adj)
 
-    targets_by_file = {t.file: t for t in cargo_graph.targets if t.test or t.doctest}
     inputs: dict[str, set[str]] = {}
     reached_undeclared: set[str] = set()
     for test in tests:
-        target = targets_by_file.get(test)
-        if target is None:
+        if test not in seeds:
             continue
-        seen = reachable_nodes((test, *target.inputs), adj)
+        seen = reachable_nodes(seeds[test], adj)
         reached_undeclared.update(seen & undeclared_any)
         inputs[test] = {file_of(node) for node in seen if not node.startswith("package:")}
 
     if reached_undeclared:
+        audit = "ci-esta cargo-declarations" + (" --units all" if units == "all" else "")
         raise ValueError(
             f"Undeclared non-import dependencies in {', '.join(sorted(reached_undeclared))}; "
             "add reader-owned declarations in .gv-dependencies.yaml "
-            "(`ci-esta cargo-declarations` lists them with file:line:reason)"
+            f"(`{audit}` lists them with file:line:reason)"
         )
 
-    env_patterns = environment_patterns(CARGO_ENVIRONMENT_NAMES)
+    env_patterns = environment_patterns(_environment(units))
     extra_globals = {
         path
         for path in cargo_graph.global_inputs
@@ -620,7 +704,6 @@ class CargoRunner:
 
     name: ClassVar[str] = "cargo"
     display_name: ClassVar[str] = "Cargo"
-    environment: ClassVar[tuple[str, ...]] = CARGO_ENVIRONMENT_NAMES
     graph_kind: ClassVar[str] = "dependency graph"
     setup_label: ClassVar[str] = "workspace setup"
     dependency_verb: ClassVar[str] = "depends on"
@@ -632,11 +715,19 @@ class CargoRunner:
     cargo_graph: CargoGraph | None = None
     include_doctests: bool = False
     extra_ignored_paths: frozenset[str] = frozenset()
+    units: CargoUnits = "tests"
+
+    @property
+    def environment(self) -> tuple[str, ...]:
+        return _environment(self.units)
 
     def tests(self, repo: Path, files: set[str]) -> list[str]:
         del repo
         if self.workspace is not None and self.workspace.manifest_path in files:
-            live = {t.file for t in self.workspace.targets if t.test or (self.include_doctests and t.doctest)}
+            live = {
+                t.file for t in self.workspace.targets
+                if self.units == "all" or t.test or (self.include_doctests and t.doctest)
+            }
             return sorted(path for path in files if path in live)
         return sorted(path for path in files if _looks_like_rust_target(path))
 
@@ -652,14 +743,14 @@ class CargoRunner:
                 inputs={},
                 setup={},
                 source=_PACKAGE_GRAPH_SOURCE,
-                can_ignore=_cargo_can_ignore("package", environment_patterns(CARGO_ENVIRONMENT_NAMES)),
+                can_ignore=_cargo_can_ignore("package", environment_patterns(self.environment)),
             )
         workspace = self.workspace or load_workspace(repo, manifest_path=self.manifest_path)
         if self.cargo_graph is not None:
             cargo_graph = self.cargo_graph
         else:
             cargo_graph, _warnings = load_graph(
-                repo, workspace, files, selector=self.selector, cargo_selective=self.cargo_selective
+                repo, workspace, files, selector=self.selector, cargo_selective=self.cargo_selective, units=self.units
             )
         return close_cargo_graph(
             cargo_graph,
@@ -667,6 +758,8 @@ class CargoRunner:
             files,
             declarations,
             extra_ignored=self.extra_ignored_paths,
+            units=self.units,
+            workspace=workspace,
         )
 
     def can_ignore(self, path: str, files: set[str]) -> bool:
