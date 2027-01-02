@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.56.0](https://github.com/gigaverse-app/ci-esta/compare/v1.55.0...v1.56.0) (2027-01-02)
+
+
+### Features
+
+* **doctor:** live mode, step breakdown, check-repo gate, and signal cleanup ([#422](https://github.com/gigaverse-app/ci-esta/issues/422)) ([317addf](https://github.com/gigaverse-app/ci-esta/commit/317addfc723f5adcc530d102e2e5834e54e5c837))
+* **replay,actions:** counterfactual lane replay, setup-native-postgres, and docker-stage-key ([#423](https://github.com/gigaverse-app/ci-esta/issues/423)) ([e27145d](https://github.com/gigaverse-app/ci-esta/commit/e27145d642e102911ab58b3d69b4b07502a44f6c))
+
+
+### Bug fixes
+
+* **evidence,adoption:** classify HTTP 403 permission denial and guard checks: read ([#426](https://github.com/gigaverse-app/ci-esta/issues/426)) ([c0e2795](https://github.com/gigaverse-app/ci-esta/commit/c0e27957b4889597c34474d25cc13c562264ace0))
+
 ## [1.55.0](https://github.com/gigaverse-app/ci-esta/compare/v1.54.1...v1.55.0) (2027-01-01)
 
 
