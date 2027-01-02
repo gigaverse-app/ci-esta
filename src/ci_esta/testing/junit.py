@@ -113,6 +113,19 @@ def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def _is_terminal_failure(testcase: Element) -> bool:
+    """Return True for `<failure>`/`<error>` without `<flakyFailure>`/`<flakyError>`.
+
+    `cargo-nextest >= 0.9.131` with `flaky-fail-status = "failure"` marks flaky passes
+    with `<flakyFailure>`/`<flakyError>` alongside `<failure>`; terminal rerun failures use
+    `<rerunFailure>`/`<rerunError>` instead.
+    """
+    tags = {_local_name(child.tag) for child in testcase}
+    if tags & {"flakyFailure", "flakyError"}:
+        return False
+    return bool(tags & {"failure", "error"})
+
+
 def _parse_junit(path: Path) -> Element | None:
     try:
         return ET.parse(path).getroot()
@@ -190,7 +203,7 @@ def junit_counts(path: Path, clean_name: Callable[[str], str] = str) -> JUnitCou
             continue
         total += 1
         results = {_local_name(child.tag) for child in case}
-        if results & {"failure", "error"}:
+        if _is_terminal_failure(case):
             failed.append("::".join(filter(None, (case.get("classname"), case.get("name")))))
         elif "skipped" in results:
             skipped += 1
@@ -275,7 +288,7 @@ def learn_junit_timings(
                         raise ValueError(f"unsuccessful JUnit report: {path}")
             if _local_name(element.tag) != "testcase":
                 continue
-            if any(_local_name(child.tag) in {"failure", "error"} for child in element):
+            if _is_terminal_failure(element):
                 raise ValueError(f"unsuccessful JUnit report: {path}")
             if any(_local_name(child.tag) == "skipped" for child in element):
                 skipped += 1
@@ -342,8 +355,7 @@ def plan_failure_canary(
         for testcase in root.iter():
             if _local_name(testcase.tag) != "testcase":
                 continue
-            terminal = any(_local_name(child.tag) in {"failure", "error"} for child in testcase)
-            if not terminal:
+            if not _is_terminal_failure(testcase):
                 continue
             terminal_failure_count += 1
             # Enforcement point: validate every dialect's resolved path centrally before

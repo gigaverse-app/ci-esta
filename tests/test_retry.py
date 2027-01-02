@@ -176,3 +176,30 @@ def test_retry_says_when_the_log_names_nothing_it_can_rerun(tmp_path, capsys):
     assert "no pytest, Bun or Lake failure" in err
     assert cli.main(["retry", str(tmp_path / "missing.log")]) == 1
     assert "missing.log" in capsys.readouterr().err
+
+
+def test_retry_parses_cargo_nextest_failures_and_skips_retries_and_unknown_binaries(tmp_path, capsys):
+    repo = tmp_path / "rust-repo"
+    repo.mkdir()
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    (repo / "src").mkdir()
+    (repo / "src/lib.rs").write_text("#[test] fn broken() {}\n")
+    (repo / "tests").mkdir()
+    (repo / "tests/integ.rs").write_text("#[test] fn bad_case() {}\n")
+    log = tmp_path / "nextest.log"
+    log.write_text(
+        "  TRY 1 FAIL [   0.010s] (1/3) demo tests::flaky\n"
+        "        PASS [   0.011s] (1/3) demo tests::flaky\n"
+        "        FAIL [   0.025s] (2/3) demo tests::broken\n"
+        "        FAIL [   0.015s] demo::integ bad_case\n"
+        "        FAIL [   0.005s] gone-crate::integ removed_test\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["retry", str(log), "--repo", str(repo)]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip() == (
+        "cargo nextest run -E "
+        "'(binary_id(=demo) & test(/^(?:tests::broken)$/)) | "
+        "(binary_id(=demo::integ) & test(/^(?:bad_case)$/))'"
+    )
+    assert "gone-crate::integ removed_test" in err

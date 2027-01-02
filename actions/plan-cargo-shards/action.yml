@@ -1,0 +1,77 @@
+name: Plan Cargo nextest shards
+description: Balance cargo-nextest test cases across shards using learned timing history and emit ARG_MAX-safe --tool-config-file TOMLs.
+inputs:
+  shards:
+    description: Number of duration-balanced shards to generate.
+    required: true
+  manifest-path:
+    description: Repository-relative path to Cargo.toml.
+    default: 'Cargo.toml'
+  profile:
+    description: Base cargo-nextest profile to inherit from (.config/nextest.toml). Defaults to 'default'.
+    default: 'default'
+  list-json:
+    description: Optional precomputed `cargo nextest list --message-format json` file. When omitted, invokes cargo nextest list directly.
+    default: ''
+  archive-file:
+    description: Optional prebuilt cargo-nextest archive (.tar.zst) to list tests from when list-json is omitted.
+    default: ''
+  timing-history:
+    description: Optional retained TimingHistory JSON (or flat duration map) used to balance shards on canonical <target_file>::<test_name> keys.
+    default: ''
+  output-directory:
+    description: Directory where shard-1.toml .. shard-N.toml and shards.json are written.
+    default: '${{ runner.temp }}/cargo-shards'
+outputs:
+  shards:
+    description: JSON matrix array of `{shard, profile, config}` entries ready for `strategy.matrix`.
+    value: ${{ steps.plan.outputs.shards }}
+  plan-file:
+    description: Path to the written shards.json summary file.
+    value: ${{ steps.plan.outputs.plan-file }}
+runs:
+  using: composite
+  steps:
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
+      with:
+        enable-cache: false
+    - id: plan
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        CARGO_SHARDS: ${{ inputs.shards }}
+        CARGO_MANIFEST_PATH: ${{ inputs.manifest-path }}
+        CARGO_PROFILE: ${{ inputs.profile }}
+        CARGO_LIST_JSON: ${{ inputs.list-json }}
+        CARGO_ARCHIVE_FILE: ${{ inputs.archive-file }}
+        CARGO_TIMING_HISTORY: ${{ inputs.timing-history }}
+        CARGO_SHARD_OUTPUT: ${{ inputs.output-directory }}
+      run: |
+        export PYTHONPATH="$SHARED_ACTION_PATH/../../src"
+        CI_ESTA_PYTHON=$(bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" --prepare)
+        args=(
+          --shards "$CARGO_SHARDS"
+          --manifest-path "$CARGO_MANIFEST_PATH"
+          --profile "$CARGO_PROFILE"
+          --output-dir "$CARGO_SHARD_OUTPUT"
+        )
+        if [ -n "$CARGO_LIST_JSON" ]; then
+          args+=(--list-json "$CARGO_LIST_JSON")
+        fi
+        if [ -n "$CARGO_ARCHIVE_FILE" ]; then
+          args+=(--archive-file "$CARGO_ARCHIVE_FILE")
+        fi
+        if [ -n "$CARGO_TIMING_HISTORY" ]; then
+          args+=(--timing-history "$CARGO_TIMING_HISTORY")
+        fi
+        "$CI_ESTA_PYTHON" -m ci_esta.testing.cargo.cli plan-shards "${args[@]}"

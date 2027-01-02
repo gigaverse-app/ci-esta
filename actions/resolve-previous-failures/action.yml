@@ -1,7 +1,7 @@
 name: Resolve previous test failures
 description: >-
   Find the test files that failed in this branch's previous run of the same workflow, from its
-  JUnit artifacts, so the next run re-checks them first. Works for pytest and Bun reports.
+  JUnit artifacts, so the next run re-checks them first. Works for pytest, Bun, and cargo-nextest reports.
 
 inputs:
   parent-run-id:
@@ -19,7 +19,7 @@ inputs:
   test-files:
     description: >-
       Which runner wrote the reports: `pytest` resolves modules from the classname, `bun` reads
-      each testcase's file.
+      each testcase's file, `nextest` resolves Cargo target root files from each testcase's binary_id classname.
     required: true
   max-files:
     description: Most failed files to return, the most-failing first.

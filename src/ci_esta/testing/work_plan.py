@@ -26,9 +26,17 @@ from ci_esta.git import git
 from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, changed_package_inputs
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
+from ci_esta.testing.cargo.graph import cargo_lane_reasons
 from ci_esta.testing.lane_inference import resolve
 from ci_esta.testing.lane_report import render
-from ci_esta.testing.lane_rules import BUN_ENVIRONMENT, PYTHON_ENVIRONMENT, Rule, by_name, effective
+from ci_esta.testing.lane_rules import (
+    BUN_ENVIRONMENT,
+    CARGO_ENVIRONMENT,
+    PYTHON_ENVIRONMENT,
+    Rule,
+    by_name,
+    effective,
+)
 from ci_esta.workflow_graph import ALL, WorkflowGraph, changed_job_lanes, downstream_workflow_edit
 
 
@@ -64,6 +72,11 @@ def admit_previous_failures(result: LanePlan, config: LaneConfig, failures: list
     return result.model_copy(update={"lanes": lanes, "lane_reasons": evidence})
 
 
+def _environment_when(rules: list[Rule], name: str, select_target: str) -> list[str] | None:
+    rule = by_name(rules, name)
+    return rule.when if rule is not None and rule.select == [select_target] else None
+
+
 def _plan_changes(
     repo: Path,
     config: LaneConfig,
@@ -81,13 +94,10 @@ def _plan_changes(
         patterns = python.when if python is not None and python.select == ["all"] else []
         graph = config.graph.model_copy(update={"global_inputs": patterns})
         config = config.model_copy(update={"graph": graph, "global_inputs": patterns})
-    bun_rule = by_name(rules, BUN_ENVIRONMENT)
-    bun_environment = bun_rule.when if bun_rule is not None and bun_rule.select == ["bun"] else None
-    generic = [
-        rule
-        for rule in rules
-        if (rule.name, tuple(rule.select)) not in {(PYTHON_ENVIRONMENT, ("all",)), (BUN_ENVIRONMENT, ("bun",))}
-    ]
+    bun_environment = _environment_when(rules, BUN_ENVIRONMENT, "bun")
+    cargo_environment = _environment_when(rules, CARGO_ENVIRONMENT, "cargo")
+    built_in_pairs = {(PYTHON_ENVIRONMENT, ("all",)), (BUN_ENVIRONMENT, ("bun",)), (CARGO_ENVIRONMENT, ("cargo",))}
+    generic = [rule for rule in rules if (rule.name, tuple(rule.select)) not in built_in_pairs]
     if config.global_inputs is None:
         # The selector's built-in policy treats non-Markdown .github/ files as global inputs because
         # it cannot see workflows. The workflow graph can, so keep only the environment defaults.
@@ -106,23 +116,23 @@ def _plan_changes(
     except Exception as error:  # noqa: BLE001 - an unreadable workflow must run work, never skip it
         reason = f"full-suite fallback: workflow graph unavailable: {error}"
         return result.model_copy(
-            update={
-                "lanes": dict.fromkeys(config.lanes, True),
-                "reason": reason,
-                "lane_reasons": {name: [reason] for name in config.lanes},
-            }
+            update={"lanes": dict.fromkeys(config.lanes, True), "reason": reason,
+                    "lane_reasons": {name: [reason] for name in config.lanes}}
         )
-    # Bun tests reach lanes through Bun's own module graph, built from the checked-out head.
+    # Bun and Cargo tests reach lanes through their native dependency graphs, built from the checked-out head.
     selected_files = set(result.selected)
     admitted = {name for name, selected in result.lanes.items() if selected}
+    downstream = {
+        path for path in result.changed
+        if downstream_workflow_edit(before.documents.get(path, {}), after.documents.get(path, {}))
+    }
     bun_reasons = bun_lane_reasons(
         repo, config.lanes, set(result.changed), bun, bun_environment,
-        admitted=admitted,
-        selected_files=selected_files,
-        downstream_workflows={
-            path for path in result.changed
-            if downstream_workflow_edit(before.documents.get(path, {}), after.documents.get(path, {}))
-        },
+        admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
+    )
+    cargo_reasons = cargo_lane_reasons(
+        repo, config.lanes, set(result.changed), cargo_environment,
+        admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()
@@ -145,7 +155,7 @@ def _plan_changes(
     for rule in generic:
         for path in rule.fired_by(set(result.changed)):
             reasons[f"rule {rule.name}: {path}" + (f" ({rule.reason})" if rule.reason else "")] = targets(
-                rule, after, package_lanes, set(bun_reasons)
+                rule, after, package_lanes, set(bun_reasons), set(cargo_reasons)
             )
     lanes = dict(result.lanes)
     evidence = {
@@ -157,7 +167,7 @@ def _plan_changes(
     }
     for name in config.lanes:
         added = [reason for reason, selected in reasons.items() if ALL in selected or name in selected]
-        added += bun_reasons.get(name, [])
+        added += bun_reasons.get(name, []) + cargo_reasons.get(name, [])
         if added:
             if not lanes[name]:
                 evidence[name] = []
@@ -166,9 +176,9 @@ def _plan_changes(
     reason = result.reason
     if len(selected_files) != len(result.selected) and reason.startswith("dependency closure:"):
         reason = f"dependency closure: {len(selected_files)} test files"
-    return result.model_copy(update={
-        "lanes": lanes, "lane_reasons": evidence, "selected": sorted(selected_files), "reason": reason,
-    })
+    return result.model_copy(
+        update={"lanes": lanes, "lane_reasons": evidence, "selected": sorted(selected_files), "reason": reason}
+    )
 
 
 def python_entry_lanes(
@@ -230,7 +240,13 @@ def python_entry_lanes(
     return reasons
 
 
-def targets(rule: Rule, graph: WorkflowGraph, package_lanes: set[str], bun_lanes: set[str]) -> set[str]:
+def targets(
+    rule: Rule,
+    graph: WorkflowGraph,
+    package_lanes: set[str],
+    bun_lanes: set[str],
+    cargo_lanes: set[str] = frozenset(),
+) -> set[str]:
     """The lanes a rule selects."""
     selected: set[str] = set()
     for value in rule.select:
@@ -240,6 +256,8 @@ def targets(rule: Rule, graph: WorkflowGraph, package_lanes: set[str], bun_lanes
             selected |= package_lanes
         elif value == "bun":
             selected |= bun_lanes
+        elif value == "cargo":
+            selected |= cargo_lanes
         elif value.startswith("lane:"):
             selected.add(value.removeprefix("lane:"))
         else:

@@ -1,4 +1,4 @@
-"""Print the commands that rerun what failed in a CI log: pytest tests, Bun test files and Lake modules."""
+"""Print the commands that rerun what failed in a CI log: pytest tests, Bun test files, Cargo nextest, and Lake modules."""
 
 import argparse
 import re
@@ -23,6 +23,9 @@ _BUN_FAILED = re.compile(r"\(fail\) |# Unhandled error between tests$")
 # Where a file's results end: its log group closes, the next `bun test` starts, or Bun lists the run's
 # failed and skipped tests again, this time under no file.
 _BUN_END = re.compile(r"(?:##\[endgroup\]|::endgroup::)$|bun test v\d|\d+ tests? \w+:$")
+# cargo-nextest terminal failure lines: `FAIL [   0.002s] (1/2) crate-a::integ test_name` or without `(1/2)`.
+# Excludes intermediate retry lines (`TRY 1 FAIL [...]`).
+_NEXTEST_FAIL = re.compile(r"^\s*(?:FAIL|TIMEOUT)\s+\[\s*[\d.]+s\]\s+(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
 
 
 def _plain(raw: str) -> str:
@@ -88,14 +91,46 @@ def bun_files(repo: Path, lines: Iterable[str], skipped: list[str]) -> list[str]
     return list(found)
 
 
+def nextest_cases(repo: Path, lines: Iterable[str], skipped: list[str]) -> list[tuple[str, str]]:
+    """Failed cargo-nextest `(binary_id, test_name)` pairs in log order."""
+    from ci_esta.testing.cargo.workspace import load_workspace
+
+    raw_cases: dict[tuple[str, str], None] = {}
+    for line in lines:
+        if match := _NEXTEST_FAIL.match(line):
+            raw_cases[(match[1], match[2])] = None
+    if not raw_cases:
+        return []
+    known_binaries: set[str] | None = None
+    if (repo / "Cargo.toml").is_file():
+        try:
+            known_binaries = set(load_workspace(repo).binary_to_file)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            known_binaries = None
+    else:
+        known_binaries = set()
+    found: list[tuple[str, str]] = []
+    for binary_id, test_name in raw_cases:
+        if known_binaries is None or binary_id in known_binaries:
+            found.append((binary_id, test_name))
+        else:
+            skipped.append(f"{binary_id} {test_name}")
+    return found
+
+
 def commands(repo: Path, raw: Iterable[str], skipped: list[str]) -> list[list[str]]:
     """One command per tool that reported a failure this checkout can rerun."""
+    from ci_esta.testing.cargo.nextest import NextestCase, build_filterset
+
     lines = [_plain(line) for line in raw]
     found = []
     if tests := pytest_ids(repo, lines, skipped):
         found.append(["pytest", *tests])
     if files := bun_files(repo, lines, skipped):
         found.append(["bun", "test", *files])
+    if rust_cases := nextest_cases(repo, lines, skipped):
+        expr = build_filterset([NextestCase(binary_id=bid, test_name=name) for bid, name in rust_cases])
+        found.append(["cargo", "nextest", "run", "-E", expr])
     if any(lake._FAILED.match(line) or lake._ERROR.match(line) or lake._SUMMARY.match(line) for line in lines):
         if modules := lake.targets(repo, None, lines, skipped):
             found.append(["lake", "build", *(f"+{module}" for module in modules)])

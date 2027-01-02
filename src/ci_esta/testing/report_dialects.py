@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import functools
+import json
+import os
+import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -15,6 +19,48 @@ from xml.etree.ElementTree import Element
 #: Test file suffixes a prior-failure report may name, per runner. Bun reports name the file directly.
 PYTEST_SUFFIXES: tuple[str, ...] = (".py",)
 BUN_SUFFIXES: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+RUST_SUFFIXES: tuple[str, ...] = (".rs",)
+_LIB_KINDS = frozenset({"lib", "rlib", "dylib", "cdylib", "staticlib"})
+
+
+def normalize_cargo_target_kind(kinds: Sequence[str]) -> str | None:
+    """Normalize Cargo metadata target `kind` list to a canonical single kind, skipping build scripts."""
+    kind_set = set(kinds)
+    if "custom-build" in kind_set:
+        return None
+    if "proc-macro" in kind_set:
+        return "proc-macro"
+    if kind_set & _LIB_KINDS:
+        return "lib"
+    for kind in ("test", "bin", "example", "bench"):
+        if kind in kind_set:
+            return kind
+    return None
+
+
+def cargo_binary_id(package_name: str, kind: str, target_name: str) -> str:
+    """Compute the exact `cargo-nextest` `binary_id` for a Cargo target."""
+    if kind in {"lib", "proc-macro"}:
+        return package_name
+    if kind == "test":
+        return f"{package_name}::{target_name}"
+    if kind in {"bin", "example", "bench"}:
+        return f"{package_name}::{kind}/{target_name}"
+    raise ValueError(f"Unsupported Cargo target kind: {kind!r}")
+
+
+def cargo_metadata_json(repo: Path, manifest_path: Path | None = None) -> dict[str, object]:
+    """Run `cargo metadata --format-version 1 --no-deps --offline`, never mutating `Cargo.lock`."""
+    manifest_args = ["--manifest-path", str(manifest_path)] if manifest_path is not None else []
+    base_cmd = ["cargo", "metadata", "--format-version", "1", "--no-deps", *manifest_args]
+    result = subprocess.run([*base_cmd, "--offline"], cwd=repo, capture_output=True, text=True)
+    if result.returncode != 0:
+        lock_dir = manifest_path.parent if manifest_path is not None else repo
+        locked = ["--locked"] if (lock_dir / "Cargo.lock").is_file() else []
+        result = subprocess.run([*base_cmd, *locked], cwd=repo, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    return json.loads(result.stdout)
 
 
 def validate_relative_test_path(value: str | None) -> str | None:
@@ -84,6 +130,62 @@ def _bun_test_file(case: Element, repo: Path) -> str | None:
     return safe_relative_test_path(case.get("file"), BUN_SUFFIXES)
 
 
+def _manifest_signature(repo: Path) -> tuple[int, int] | None:
+    manifest = repo / "Cargo.toml"
+    try:
+        stat = manifest.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=16)
+def _cargo_binary_map(repo_resolved: str, signature: tuple[int, int]) -> dict[str, str]:
+    del signature
+    repo = Path(repo_resolved)
+    try:
+        metadata = cargo_metadata_json(repo)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    mapping: dict[str, str] = {}
+    packages = metadata.get("packages")
+    if not isinstance(packages, list):
+        return mapping
+    repo_real = os.path.realpath(repo)
+    for package in packages:
+        if not isinstance(package, dict):
+            continue
+        pkg_name = package.get("name")
+        targets = package.get("targets")
+        if not isinstance(pkg_name, str) or not isinstance(targets, list):
+            continue
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            kind = normalize_cargo_target_kind(target.get("kind") or ())
+            target_name = target.get("name")
+            src_path = target.get("src_path")
+            if kind is None or not isinstance(target_name, str) or not isinstance(src_path, str):
+                continue
+            rel = os.path.relpath(os.path.realpath(src_path), repo_real)
+            safe = safe_relative_test_path(rel, RUST_SUFFIXES)
+            if safe is not None:
+                mapping[cargo_binary_id(pkg_name, kind, target_name)] = safe
+    return mapping
+
+
+def _nextest_test_file(case: Element, repo: Path) -> str | None:
+    classname = (case.get("classname") or "").strip()
+    if classname:
+        resolved_repo = repo.resolve()
+        signature = _manifest_signature(resolved_repo)
+        if signature is not None:
+            mapped = _cargo_binary_map(str(resolved_repo), signature).get(classname)
+            if mapped is not None:
+                return safe_relative_test_path(mapped, RUST_SUFFIXES)
+    return safe_relative_test_path(case.get("file"), RUST_SUFFIXES)
+
+
 @dataclass(frozen=True)
 class ReportDialect:
     """How one test runner maps JUnit testcases and Git inventories to test files."""
@@ -105,6 +207,7 @@ DIALECTS: dict[str, ReportDialect] = {
     for dialect in (
         ReportDialect("pytest", PYTEST_SUFFIXES, _pytest_test_file),
         ReportDialect("bun", BUN_SUFFIXES, _bun_test_file),
+        ReportDialect("nextest", RUST_SUFFIXES, _nextest_test_file),
     )
 }
 

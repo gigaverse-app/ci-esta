@@ -45,6 +45,8 @@ def test_canary_installs_uv_only_when_the_caller_has_none(tmp_path: Path, existi
         "test-budget",
         "report-bun-tests",
         "run-bun-tests",
+        "run-cargo-tests",
+        "plan-cargo-shards",
         "promote-merged-pr-timings",
         "collect-pytest-changes",
         "pytest-timings",

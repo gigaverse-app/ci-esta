@@ -1,0 +1,43 @@
+{
+  "schema_version": "cargo-selective/graph/v1",
+  "generator": { "name": "cargo-selective", "version": "0.1.0" },
+  "precision": "module",
+  "workspace_root": ".",
+  "global_inputs": [
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".config/nextest.toml",
+    "Cargo.toml"
+  ],
+  "targets": [
+    {
+      "file": "git-cliff-core/src/lib.rs",
+      "package": "git-cliff-core",
+      "kind": "lib",
+      "name": "git_cliff_core",
+      "binary_id": "git-cliff-core",
+      "test": true,
+      "doctest": true,
+      "inputs": ["git-cliff-core/src/lib.rs", "package:git-cliff-core"]
+    }
+  ],
+  "edges": {
+    "package:git-cliff-core": ["git-cliff-core/Cargo.toml", "git-cliff-core/src/lib.rs"],
+    "git-cliff-core/src/lib.rs": ["git-cliff-core/src/embed.rs"]
+  },
+  "directory_inputs": {
+    "git-cliff-core/src/embed.rs": ["config"]
+  },
+  "unresolved": [
+    {
+      "file": "git-cliff-core/src/embed.rs",
+      "line": 22,
+      "kind": "embed",
+      "scope": { "kind": "dir", "path": "config" },
+      "reason": "RustEmbed folder ../config/"
+    }
+  ]
+}

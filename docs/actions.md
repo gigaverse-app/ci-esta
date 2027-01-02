@@ -109,6 +109,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/native-windows-git@v1` | [native-windows-git](../actions/native-windows-git/action.yml) |
 | `gigaverse-app/ci-esta/actions/observe-deployment@v1` | [observe-deployment](../actions/observe-deployment/action.yml) |
 | `gigaverse-app/ci-esta/actions/test-recovery@v1` | [test-recovery](../actions/test-recovery/README.md) |
+| `gigaverse-app/ci-esta/actions/plan-cargo-shards@v1` | [plan-cargo-shards](../actions/plan-cargo-shards/action.yml) |
 | `gigaverse-app/ci-esta/actions/plan-pytest-shards@v1` | [plan-pytest-shards](../actions/plan-pytest-shards/action.yml) |
 | `gigaverse-app/ci-esta/actions/plan-runner-pools@v1` | [plan-runner-pools](../actions/plan-runner-pools/action.yml) |
 | `gigaverse-app/ci-esta/actions/postgres-client@v1` | [postgres-client](../actions/postgres-client/action.yml) |
@@ -131,6 +132,7 @@ A planning job cannot establish type safety for a real change.
 | `gigaverse-app/ci-esta/actions/reuse-ecr-image@v1` | [reuse-ecr-image](../actions/reuse-ecr-image/action.yml) |
 | `gigaverse-app/ci-esta/actions/report-bun-tests@v1` | [report-bun-tests](../actions/report-bun-tests/action.yml) |
 | `gigaverse-app/ci-esta/actions/run-bun-tests@v1` | [run-bun-tests](../actions/run-bun-tests/action.yml) |
+| `gigaverse-app/ci-esta/actions/run-cargo-tests@v1` | [run-cargo-tests](../actions/run-cargo-tests/action.yml) |
 | `gigaverse-app/ci-esta/actions/semgrep-scan@v1` | [semgrep-scan](../actions/semgrep-scan/action.yml) |
 | `gigaverse-app/ci-esta/actions/plan-work@v1` | [plan-work](../actions/plan-work/action.yml) |
 | `gigaverse-app/ci-esta/actions/semgrep-scan-ci-code@v1` | [semgrep-scan-ci-code](../actions/semgrep-scan-ci-code/action.yml) |

@@ -83,6 +83,35 @@ def test_failure_canary_selects_whole_files_with_terminal_failures(tmp_path: Pat
     assert plan.truncated is False
 
 
+def test_failure_canary_treats_flaky_failure_as_pass_and_rerun_failure_as_terminal(tmp_path: Path) -> None:
+    _touch_test_files(tmp_path, "tests/test_flaky.py", "tests/test_rerun_fail.py")
+    report = _write_junit(
+        tmp_path,
+        "nextest-flaky.xml",
+        """
+        <testcase file="tests/test_flaky.py" name="test_flaky_pass">
+          <failure message="attempt 1 failed" />
+          <flakyFailure message="attempt 1 failed" />
+        </testcase>
+        <testcase file="tests/test_flaky.py" name="test_flaky_error">
+          <error message="attempt 1 errored" />
+          <flakyError message="attempt 1 errored" />
+        </testcase>
+        <testcase file="tests/test_rerun_fail.py" name="test_still_fails">
+          <failure message="attempt 2 failed" />
+          <rerunFailure message="attempt 1 failed" />
+        </testcase>
+        """,
+    )
+
+    plan = plan_failure_canary([report], working_directory=tmp_path)
+    assert plan.selected_files == ["tests/test_rerun_fail.py"]
+    assert plan.failing_file_count == 1
+    assert plan.terminal_failure_count == 1
+    counts = junit.junit_counts(report)
+    assert counts is not None and counts.failed == 1 and counts.passed == 2
+
+
 def test_failure_canary_deduplicates_and_ranks_files_by_failure_count(tmp_path: Path) -> None:
     _touch_test_files(tmp_path, "tests/test_one.py", "tests/test_two.py", "tests/test_three.py")
     first = _write_junit(

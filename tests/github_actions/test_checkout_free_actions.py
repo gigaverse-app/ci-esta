@@ -14,8 +14,10 @@ NEEDS_CHECKOUT = [
     "setup-cached-uv",
     "setup-python-uv",
     "plan-pytest-shards",
+    "plan-cargo-shards",
     "typecheck-scope",
     "run-bun-tests",
+    "run-cargo-tests",
     "verify-release-lock",
 ]
 
