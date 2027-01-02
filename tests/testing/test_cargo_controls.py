@@ -898,6 +898,67 @@ def test_package_graph_nested_mod_behind_path_char_raw_strings_and_all_include_d
 
 
 @requires_cargo_nextest
+@pytest.mark.parametrize(
+    ("lib_source", "shared_file", "shared_content", "edited_file", "edited_content"),
+    [
+        (
+            '# [path = "../../b/src/shared/mod.rs"]\nmod shared;\n'
+            "#[test] fn a_ok() { assert_eq!(shared::VALUE, 1); }\n",
+            "crates/b/src/shared/mod.rs",
+            "mod child;\npub use self::child::VALUE;\n",
+            "crates/b/src/shared/child.rs",
+            "pub const VALUE: i32 = 2;\n",
+        ),
+        (
+            'const DATA: &str = include_str !["../../b/data.txt"];\n'
+            '#[test] fn a_ok() { assert_eq!(DATA, "ok"); }\n',
+            "crates/b/data.txt",
+            "ok",
+            "crates/b/data.txt",
+            "broken",
+        ),
+        (
+            '#[path = "../../b/src/shared/mod.inc"]\nmod shared;\n'
+            "#[test] fn a_ok() { assert_eq!(shared::VALUE, 1); }\n",
+            "crates/b/src/shared/mod.inc",
+            "mod child;\npub use self::child::VALUE;\n",
+            "crates/b/src/shared/child.rs",
+            "pub const VALUE: i32 = 2;\n",
+        ),
+    ],
+    ids=["spaced-path-attr", "spaced-include-str", "non-rs-path-inc"],
+)
+def test_package_graph_isolated_spaced_tokens_and_non_rs_path_module(
+    tmp_path: Path,
+    lib_source: str,
+    shared_file: str,
+    shared_content: str,
+    edited_file: str,
+    edited_content: str,
+):
+    """GV R4 #1 & #2: isolated repos proving spaced # [path]/include_str ! and .inc #[path] modules."""
+    repo = tmp_path / "iso"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, ".gitignore", "target/\n")
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/a", "crates/b"]\nresolver = "2"\n')
+    write(repo, "crates/a/Cargo.toml", '[package]\nname = "crate-a"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/Cargo.toml", '[package]\nname = "crate-b"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/src/lib.rs", "#[test] fn b_ok() {}\n")
+    write(repo, shared_file, shared_content)
+    if edited_file != shared_file:
+        write(repo, edited_file, "pub const VALUE: i32 = 1;\n")
+    write(repo, "crates/a/src/lib.rs", lib_source)
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    base = commit(repo)
+
+    write(repo, edited_file, edited_content)
+    commit(repo)
+    res = run_cargo_tests(CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "out", selector="package"))
+    assert res.exit_code != 0
+    assert res.failed_files == ["crates/a/src/lib.rs"]
+
+
+@requires_cargo_nextest
 def test_saved_shard_plan_rejects_partial_archive_omitting_testless_binaries(tmp_path: Path):
     """GV R3 #2: saved full shard plan fails closed if a partial archive drops binaries at the same SHA."""
     repo, _base = _init_rust_workspace(tmp_path)

@@ -43,11 +43,11 @@ _MODULE_GRAPH_SOURCE = "Cargo module dependency graph (cargo-selective) and shar
 _PACKAGE_GRAPH_SOURCE = "Cargo package dependency graph and shared dependency declarations"
 
 _RUST_STRING_LIT = r'(?:r(#*)"([^"]*)"\1|"((?:[^"\\]|\\.)*)")'
-_RUST_PATH_ATTR = re.compile(rf"#\[[^\]]*\bpath\s*=\s*{_RUST_STRING_LIT}[^\]]*\]")
-_RUST_INCLUDE_HEAD = re.compile(r'(?<![\w"\'\\])include(?:_str|_bytes)?!\s*([(\[{])')
+_RUST_PATH_ATTR = re.compile(rf"#\s*\[[^\]]*\bpath\s*=\s*{_RUST_STRING_LIT}[^\]]*\]")
+_RUST_INCLUDE_HEAD = re.compile(r'(?<![\w"\'\\])(include(?:_str|_bytes)?)\s*!\s*([(\[{])')
 _RUST_SINGLE_LITERAL = re.compile(rf"^\s*{_RUST_STRING_LIT}\s*,?\s*$")
 _RUST_MANIFEST_CONCAT = re.compile(
-    rf'^\s*concat!\s*[(\[{{]\s*env!\s*[(\[{{]\s*"CARGO_MANIFEST_DIR"\s*[)\]}}]\s*,\s*{_RUST_STRING_LIT}\s*,?\s*[)\]}}]\s*,?\s*$'
+    rf'^\s*concat\s*!\s*[(\[{{]\s*env\s*!\s*[(\[{{]\s*"CARGO_MANIFEST_DIR"\s*[)\]}}]\s*,\s*{_RUST_STRING_LIT}\s*,?\s*[)\]}}]\s*,?\s*$'
 )
 _DELIM_CLOSE = {"(": ")", "[": "]", "{": "}"}
 
@@ -246,7 +246,7 @@ def _scan_rust_compile_includes(
     rs_file: str,
     pkg_root: str,
     files: set[str],
-) -> tuple[set[str], bool]:
+) -> tuple[set[tuple[str, bool]], bool]:
     """Scan a Rust source file for literal `include*!` and `#[path = "..."]` compile-time inputs."""
     file_path = repo / rs_file
     if not file_path.is_file():
@@ -256,7 +256,7 @@ def _scan_rust_compile_includes(
     except OSError:
         return set(), True
 
-    resolved: set[str] = set()
+    resolved: set[tuple[str, bool]] = set()
     unresolved = not ok
     base_dir = posixpath.dirname(rs_file) or "."
 
@@ -266,12 +266,13 @@ def _scan_rust_compile_includes(
             continue
         target = _resolve_include_target(base_dir, literal, files)
         if target is not None:
-            resolved.add(target)
+            resolved.add((target, True))
         else:
             unresolved = True
 
     for match in _RUST_INCLUDE_HEAD.finditer(cleaned):
-        arg = _balanced_delim_arg(cleaned, match.end(), match.group(1))
+        is_rust_source = match.group(1) == "include"
+        arg = _balanced_delim_arg(cleaned, match.end(), match.group(2))
         if arg is None:
             unresolved = True
             continue
@@ -287,7 +288,7 @@ def _scan_rust_compile_includes(
             unresolved = True
             continue
         if target is not None:
-            resolved.add(target)
+            resolved.add((target, is_rust_source))
         else:
             unresolved = True
 
@@ -300,7 +301,7 @@ def _collect_cross_package_includes(
     owner_nodes: Mapping[str, tuple[set[str], str, str]],
     roots_longest_first: list[tuple[str, str]],
 ) -> tuple[dict[str, set[str]], list[UnresolvedDependency]]:
-    """Follow literal `include*!` and `#[path]` edges transitively, including cross-package submodules."""
+    """Follow literal `include*!` and `#[path]` edges transitively, including non-`.rs` Rust modules."""
     extra_edges: dict[str, set[str]] = {}
     unresolved: list[UnresolvedDependency] = []
     for owner_node, (seed_files, pkg_root, owner_pkg) in owner_nodes.items():
@@ -314,13 +315,13 @@ def _collect_cross_package_includes(
             found, has_unresolved = _scan_rust_compile_includes(workspace.repo, rs_file, pkg_root, files)
             if found:
                 bucket = extra_edges.setdefault(owner_node, set())
-                bucket.update(found)
-                for nxt in found:
-                    if not nxt.endswith(".rs"):
+                for nxt, is_rust_source in found:
+                    bucket.add(nxt)
+                    if not (is_rust_source or nxt.endswith(".rs")):
                         continue
                     nxt_owner = _owner_package(nxt, roots_longest_first)
                     # A `#[path]` or `include!` crossing into another package or shared dir may
-                    # load nested `mod child;` files relative to `nxt`'s directory.
+                    # load nested `mod child;` files relative to `nxt`'s directory regardless of suffix.
                     if nxt_owner != owner_pkg:
                         if nxt_owner is not None:
                             bucket.add(f"package:{nxt_owner}")
