@@ -33,7 +33,7 @@ def on_files(files, config):
             raise ValueError(f"Missing published source: {source}")
         files.append(File.generated(config, uri, abs_src_path=str(path)))
         SOURCE_URIS[source] = uri
-    for name in ("logo.svg", "icon.png", "banner.svg", "social-preview.png"):
+    for name in ("logo.svg", "icon.png", "banner.svg", "social-preview.png", "rust-ci-promo-poster.jpg"):
         files.append(File.generated(config, f"assets/{name}", abs_src_path=str(ROOT / "docs/assets" / name)))
         SOURCE_URIS[f"docs/assets/{name}"] = f"assets/{name}"
         ASSET_VERSIONS[f"docs/assets/{name}"] = sha256((ROOT / "docs/assets" / name).read_bytes()).hexdigest()[:12]
