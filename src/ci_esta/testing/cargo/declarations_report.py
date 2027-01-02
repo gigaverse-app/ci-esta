@@ -36,30 +36,19 @@ def _format_unresolved(item: UnresolvedDependency) -> str:
 
 
 def _workspace_owned_paths(workspace: CargoWorkspace, files: set[str]) -> set[str]:
-    """Tracked paths owned by the audited workspace's packages (including in-repo path dependencies)."""
-    roots = tuple(pkg.package_root for pkg in workspace.packages.values())
-    foreign_manifest_dirs = tuple(
-        posixpath.dirname(path)
-        for path in files
-        if posixpath.basename(path) == "Cargo.toml"
-        and path != workspace.manifest_path
-        and posixpath.dirname(path) not in {"", "."}
-        and posixpath.dirname(path) not in roots
-    )
-    owned: set[str] = set()
-    for path in files:
-        matched_root = next(
-            (root for root in roots if root == "." or path == root or path.startswith(f"{root}/")),
-            None,
-        )
-        if matched_root is None:
-            continue
-        if matched_root == "." and any(
-            path == fdir or path.startswith(f"{fdir}/") for fdir in foreign_manifest_dirs
-        ):
-            continue
-        owned.add(path)
-    return owned
+    """Assign each tracked file to its nearest enclosing `Cargo.toml` and keep owned package roots."""
+    roots = {pkg.package_root for pkg in workspace.packages.values()}
+    manifest_dirs = roots | {
+        posixpath.dirname(path) or "." for path in files if posixpath.basename(path) == "Cargo.toml"
+    }
+
+    def nearest_manifest(path: str) -> str | None:
+        parent = posixpath.dirname(path)
+        while parent and parent not in manifest_dirs:
+            parent = posixpath.dirname(parent)
+        return parent or ("." if "." in manifest_dirs else None)
+
+    return {path for path in files if nearest_manifest(path) in roots}
 
 
 def audit_cargo_declarations(

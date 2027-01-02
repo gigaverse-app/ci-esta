@@ -394,6 +394,106 @@ def test_two_workspace_repo_scopes_unreached_and_crowded_to_audited_workspace(tm
     assert audit_cargo_declarations(repo, manifest_path="b/Cargo.toml", cargo_selective=str(tool_b)).audit.unreached == []
 
 
+def test_nested_workspace_under_member_crate_is_not_flagged_by_outer_audit(tmp_path: Path, monkeypatch):
+    """Nested independent workspaces (e.g. `crates/core/fuzz`) belong to their nearest `Cargo.toml`."""
+    repo = tmp_path / "nested-ws"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/core"]\nexclude = ["crates/core/fuzz"]\n')
+    for root, pkg_name in (("crates/core", "core"), ("crates/core/fuzz", "core-fuzz")):
+        write(repo, f"{root}/Cargo.toml", f'[package]\nname = "{pkg_name}"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(repo, f"{root}/src/lib.rs", "pub fn run() {}\n")
+        write(
+            repo,
+            f"{root}/src/.gv-dependencies.yaml",
+            "dependencies:\n  - readers: [lib.rs]\n    inputs: []\n    reason: Reviewed runtime reader\n",
+        )
+    commit(repo)
+
+    def _ws_and_graph(manifest_path: str, ws_root: str, pkg_root: str, pkg_name: str) -> tuple[CargoWorkspace, CargoGraph]:
+        target = CargoTarget(
+            file=f"{pkg_root}/src/lib.rs",
+            package=pkg_name,
+            kind="lib",
+            name=pkg_name.replace("-", "_"),
+            binary_id=pkg_name,
+            test=True,
+            doctest=True,
+            package_root=pkg_root,
+        )
+        ws = CargoWorkspace(
+            repo=repo.resolve(),
+            manifest_path=manifest_path,
+            workspace_root=ws_root,
+            target_directory=repo.resolve() / "target",
+            packages={pkg_name: CargoPackage(name=pkg_name, package_root=pkg_root, manifest_path=f"{pkg_root}/Cargo.toml")},
+            workspace_members=(pkg_name,),
+            targets=(target,),
+            test_targets=(target,),
+            doctest_targets=(target,),
+            binary_to_file={pkg_name: f"{pkg_root}/src/lib.rs"},
+            file_to_target={f"{pkg_root}/src/lib.rs": target},
+        )
+        g = CargoGraph(
+            schema_version="cargo-selective/graph/v1",
+            generator=GraphGenerator(name="cargo-selective", version="0.1.0"),
+            precision="module",
+            workspace_root=ws_root,
+            global_inputs=[manifest_path],
+            targets=[
+                GraphTarget(
+                    file=f"{pkg_root}/src/lib.rs",
+                    package=pkg_name,
+                    kind="lib",
+                    name=pkg_name.replace("-", "_"),
+                    binary_id=pkg_name,
+                    test=True,
+                    doctest=True,
+                    inputs=[f"{pkg_root}/Cargo.toml", f"{pkg_root}/src/lib.rs"],
+                )
+            ],
+            edges={f"{pkg_root}/src/lib.rs": []},
+            directory_inputs={},
+            unresolved=[
+                UnresolvedDependency(
+                    file=f"{pkg_root}/src/lib.rs",
+                    line=1,
+                    kind="fs_read",
+                    scope=UnresolvedScope(kind="any"),
+                    reason="fs::read_to_string()",
+                )
+            ],
+        )
+        return ws, g
+
+    ws_outer, graph_outer = _ws_and_graph("Cargo.toml", ".", "crates/core", "core")
+    ws_fuzz, graph_fuzz = _ws_and_graph("crates/core/fuzz/Cargo.toml", "crates/core/fuzz", "crates/core/fuzz", "core-fuzz")
+    tool_outer = _make_fake_tool(tmp_path / "cs-outer", graph_outer.model_dump_json())
+    tool_fuzz = _make_fake_tool(tmp_path / "cs-fuzz", graph_fuzz.model_dump_json())
+
+    monkeypatch.setattr(
+        cargo_decl_mod,
+        "load_workspace",
+        lambda _r, *, manifest_path="Cargo.toml": ws_outer if manifest_path == "Cargo.toml" else ws_fuzz,
+    )
+
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool_outer), "--strict"]) == 0
+    assert (
+        cli_main(
+            [
+                "cargo-declarations",
+                "--repo",
+                str(repo),
+                "--manifest-path",
+                "crates/core/fuzz/Cargo.toml",
+                "--cargo-selective",
+                str(tool_fuzz),
+                "--strict",
+            ]
+        )
+        == 0
+    )
+
+
 def test_typed_scopes_survive_declarations_and_doctest_only_targets_are_audited(tmp_path: Path, monkeypatch):
     repo, workspace, graph = _setup_audit_repo(tmp_path)
     write(repo, "crates/doclib/Cargo.toml", '[package]\nname = "doclib"\nversion = "0.1.0"\nedition = "2021"\n')

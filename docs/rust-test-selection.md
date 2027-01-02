@@ -81,7 +81,7 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
 - id: cargo
   uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
   with:
-    profile: ci
+    profile: ci  # requires [profile.ci] in .config/nextest.toml; omit to use `default`
     previous-failures: ${{ steps.prev.outputs.failures-file }}
     doctests: 'true'
 - if: always()
@@ -120,14 +120,18 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
     ],
     "lanes": {
       "check": {
-        "inputs": ["crates/**", "src/**"]
+        "inputs": ["build.rs", "crates/**", "src/**", "tests/**"]
       },
       "rust": {
-        "inputs": ["crates/**", "src/**", "tests/**"]
+        "inputs": ["build.rs", "crates/**", "src/**", "tests/**"]
       }
     }
   }
   ```
+
+  Include any additional target directories (`benches/**`, `examples/**`) and external fixture or
+  cross-language inputs (such as `config/**` or `npm/runtime/**`) read by builds or tests, or keep
+  whole-tree evidence until the closed input set is verified.
 
 - **Fail-open lane guards and gate condition:** GitHub Actions coerces both `null` and `false` to
   `0`, so `fromJSON(needs.plan.outputs.lanes || '{}').rust != false` evaluates to `false` and
@@ -150,7 +154,9 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
   relative path creates an untracked file in the checkout and trips `require_committed_tree`). Upload
   `ci-work-selection.json` as its own single-file artifact separate from `junit*.xml`, and pass
   `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'`. Pass `profile: ci`
-  on `run-cargo-tests` when relying on `[profile.ci]` filters in `.config/nextest.toml`. Nextest
+  on `run-cargo-tests` (and on `plan-cargo-shards` when sharding, because a profile mismatch is
+  rejected) only when `.config/nextest.toml` defines `[profile.ci]`; otherwise omit `profile:` to
+  use `default`. Nextest
   resolves `[profile.<name>.junit] path` relative to `<store.dir>/<profile-name>` (default
   `<target-dir>/nextest/<profile-name>/junit.xml`).
 - **Doctests, `test = false` crates, `[test-groups]`, and `build.rs`:** `cargo-nextest` does not run
