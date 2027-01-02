@@ -43,10 +43,19 @@ def render(resolved: ResolvedLanes, plan: LanePlan | None = None) -> str:
 
 def template(resolved: ResolvedLanes) -> dict[str, object]:
     """A lane file that extends the workflow, starting from what was inferred: delete what you keep."""
-    return {
-        EXTENDS: "workflow",
-        "lanes": {name: lane.model_dump(exclude_defaults=True) for name, lane in resolved.config.lanes.items()},
-    }
+    lanes: dict[str, dict[str, object]] = {}
+    for name, lane in resolved.config.lanes.items():
+        by_runner = resolved.runner_roots.get(name)
+        if by_runner is not None:
+            root_sets = {tuple(sorted(roots)) for roots in by_runner.values()}
+            if len(root_sets) > 1 or (root_sets and next(iter(root_sets)) != tuple(sorted(lane.roots))):
+                # Runners own different roots in this lane; omit it so the inferred lane stays in force.
+                continue
+        entry = lane.model_dump(exclude_defaults=True)
+        if by_runner:
+            entry["runners"] = [runner.value for runner in by_runner]
+        lanes[name] = entry
+    return {EXTENDS: "workflow", "lanes": lanes}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,7 +84,14 @@ def report(args: argparse.Namespace) -> int:
     if args.base:
         from ci_esta.testing.work_plan import plan_work
 
-        plan = plan_work(args.repo, resolved.config, args.base, args.head, rules=resolved.rules)
+        plan = plan_work(
+            args.repo,
+            resolved.config,
+            args.base,
+            args.head,
+            rules=resolved.rules,
+            runner_roots=resolved.runner_roots,
+        )
     if args.json:
         payload = resolved.model_dump(mode="json")
         if plan is not None:

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import posixpath
+import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import ConfigDict
 from pydantic.alias_generators import to_camel
 
+from ci_esta.git import tracked_files
 from ci_esta.testing.cargo_targets import (
     CargoTarget as CargoTarget,
 )
@@ -110,8 +113,14 @@ def _load_external_path_package(
         if dep_pkg is not None:
             normal_deps.add(dep_pkg.name)
 
+    node_name = pkg_name
+    existing_by_name = packages_by_name.get(pkg_name)
+    if existing_by_name is not None and existing_by_name.package_root != pkg_root:
+        # Preserve distinct in-repo path/patch packages that share a crate name (e.g. v1 and v2 patches).
+        node_name = f"{pkg_name}@{pkg_root}"
+
     pkg = CargoPackage(
-        name=pkg_name,
+        name=node_name,
         package_root=pkg_root,
         manifest_path=f"{pkg_root}/Cargo.toml" if pkg_root != "." else "Cargo.toml",
         normal_deps=tuple(sorted(normal_deps)),
@@ -119,7 +128,7 @@ def _load_external_path_package(
         build_script=build_script,
     )
     packages_by_root[pkg_root] = pkg
-    packages_by_name[pkg_name] = pkg
+    packages_by_name[node_name] = pkg
     return pkg
 
 
@@ -156,6 +165,162 @@ def _collect_member_dependencies(
         )
         packages_by_name[pkg_name] = updated
         packages_by_root[current.package_root] = updated
+
+
+def _extract_patch_dirs(document: dict[str, object], base_dir: Path, *, include_paths: bool) -> list[Path]:
+    """Collect relative/absolute `path` directories from `[patch.*]`, `[replace]`, and optional config `paths`."""
+    dirs: list[Path] = []
+    patch = document.get("patch")
+    if isinstance(patch, dict):
+        for entries in patch.values():
+            if not isinstance(entries, dict):
+                continue
+            for spec in entries.values():
+                if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                    dirs.append((base_dir / spec["path"]).resolve())
+    replace = document.get("replace")
+    if isinstance(replace, dict):
+        for spec in replace.values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                dirs.append((base_dir / spec["path"]).resolve())
+    if include_paths:
+        paths = document.get("paths")
+        if isinstance(paths, list):
+            for entry in paths:
+                if isinstance(entry, str):
+                    dirs.append((base_dir / entry).resolve())
+    return dirs
+
+
+def _cargo_config_files(
+    workspace_root_path: Path,
+    repo: Path,
+    member_roots: tuple[str, ...],
+) -> list[Path]:
+    """In-repo `.cargo/config.toml` and `.cargo/config` files reachable from workspace, members, or tracked dirs."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    repo_resolved = repo.resolve()
+
+    def record(candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved not in seen and candidate.is_file():
+            seen.add(resolved)
+            found.append(candidate)
+
+    def walk_up(start: Path) -> None:
+        current = start.resolve()
+        while True:
+            for name in ("config.toml", "config"):
+                record(current / ".cargo" / name)
+            if current == repo_resolved or not current.is_relative_to(repo_resolved) or current.parent == current:
+                break
+            current = current.parent
+
+    walk_up(workspace_root_path)
+    for member_root in member_roots:
+        walk_up(repo_resolved if member_root == "." else repo_resolved / member_root)
+
+    try:
+        tracked = tracked_files(repo_resolved)
+    except (OSError, subprocess.CalledProcessError):
+        tracked = ()
+    for rel in sorted(tracked):
+        if rel in {".cargo/config.toml", ".cargo/config"} or rel.endswith(("/.cargo/config.toml", "/.cargo/config")):
+            record(repo_resolved / rel)
+    return found
+
+
+def _load_patch_packages(
+    repo: Path,
+    candidate_dir: Path,
+    packages_by_root: dict[str, CargoPackage],
+    packages_by_name: dict[str, CargoPackage],
+    visiting: set[str],
+) -> list[CargoPackage]:
+    """Load one package (or all members of a virtual sub-workspace) referenced by a Cargo patch/path override."""
+    patch_root = in_repository_path(candidate_dir, repo)
+    if patch_root is None:
+        return []
+    manifest = candidate_dir / "Cargo.toml"
+    if not manifest.is_file():
+        raise ValueError(f"In-repo Cargo patch/path override has no Cargo.toml at {patch_root}")
+    if existing := packages_by_root.get(patch_root):
+        return [existing]
+    try:
+        doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Invalid Cargo manifest TOML for patch override at {manifest}: {exc}") from exc
+    if isinstance(doc.get("package"), dict) or isinstance(doc.get("project"), dict):
+        pkg = _load_external_path_package(repo, candidate_dir, packages_by_root, packages_by_name, visiting)
+        if pkg is None:
+            raise ValueError(f"Could not resolve in-repo Cargo patch package at {patch_root}")
+        return [pkg]
+    if isinstance(doc.get("workspace"), dict):
+        metadata = cargo_metadata_json(candidate_dir, manifest)
+        loaded: list[CargoPackage] = []
+        for raw_pkg in metadata.get("packages") or ():
+            if not isinstance(raw_pkg, dict) or not isinstance(raw_pkg.get("manifest_path"), str):
+                continue
+            member_dir = Path(str(raw_pkg["manifest_path"])).parent.resolve()
+            pkg = _load_external_path_package(repo, member_dir, packages_by_root, packages_by_name, visiting)
+            if pkg is not None:
+                loaded.append(pkg)
+        if not loaded:
+            raise ValueError(f"In-repo Cargo patch workspace at {patch_root} resolved no packages")
+        return loaded
+    raise ValueError(f"Unrecognized Cargo manifest for in-repo patch override at {patch_root}")
+
+
+def _collect_patch_dependencies(
+    repo: Path,
+    workspace_root_path: Path,
+    workspace_members: tuple[str, ...],
+    packages_by_root: dict[str, CargoPackage],
+    packages_by_name: dict[str, CargoPackage],
+) -> None:
+    """Attach in-repo `[patch.*]`, `[replace]`, and `.cargo/config*` `paths` crates to every workspace member.
+
+    `cargo metadata --no-deps` cannot show which registry crate pulls a patched crate in, so
+    over-approximating each in-repo patched crate as a normal dependency of every workspace member
+    (except itself) is the only sound package-level answer.
+    """
+    candidate_dirs: list[Path] = []
+    root_manifest = workspace_root_path / "Cargo.toml"
+    if root_manifest.is_file():
+        try:
+            root_doc = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid Cargo manifest TOML at {root_manifest}: {exc}") from exc
+        candidate_dirs.extend(_extract_patch_dirs(root_doc, workspace_root_path, include_paths=False))
+    member_roots = tuple(packages_by_name[name].package_root for name in workspace_members)
+    for config_file in _cargo_config_files(workspace_root_path, repo, member_roots):
+        try:
+            config_doc = tomllib.loads(config_file.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid Cargo config TOML at {config_file}: {exc}") from exc
+        # Cargo resolves relative paths in `.cargo/config*.toml` against the parent of `.cargo/`.
+        candidate_dirs.extend(_extract_patch_dirs(config_doc, config_file.parent.parent, include_paths=True))
+
+    visiting: set[str] = set()
+    patch_packages: dict[str, CargoPackage] = {}
+    for candidate_dir in candidate_dirs:
+        for pkg in _load_patch_packages(repo, candidate_dir, packages_by_root, packages_by_name, visiting):
+            patch_packages[pkg.package_root] = pkg
+
+    if not patch_packages:
+        return
+    for member_name in workspace_members:
+        current = packages_by_name[member_name]
+        extra = {
+            pkg.name
+            for patch_root, pkg in patch_packages.items()
+            if patch_root != current.package_root
+        }
+        if extra - set(current.normal_deps):
+            updated = current.model_copy(update={"normal_deps": tuple(sorted(set(current.normal_deps) | extra))})
+            packages_by_name[member_name] = updated
+            packages_by_root[current.package_root] = updated
 
 
 def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWorkspace:
@@ -195,6 +360,9 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
         packages_by_root[pkg_root] = pkg
 
     _collect_member_dependencies(resolved_repo, raw_members, packages_by_root, packages_by_name)
+    workspace_members = tuple(sorted(str(pkg["name"]) for pkg in raw_members))
+    ws_root_path = (resolved_repo / ws_root).resolve()
+    _collect_patch_dependencies(resolved_repo, ws_root_path, workspace_members, packages_by_root, packages_by_name)
 
     sorted_targets = tuple(sorted(all_targets, key=lambda t: (t.file, t.binary_id)))
     test_targets = tuple(target for target in sorted_targets if target.test)
@@ -219,7 +387,7 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
         workspace_root=ws_root,
         target_directory=target_dir,
         packages=dict(sorted(packages_by_name.items())),
-        workspace_members=tuple(sorted(str(pkg["name"]) for pkg in raw_members)),
+        workspace_members=workspace_members,
         targets=sorted_targets,
         test_targets=test_targets,
         doctest_targets=doctest_targets,
