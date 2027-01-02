@@ -26,11 +26,12 @@ Rollout phases referenced below:
 
 - **Toolkit refs measured:** The fork workflows pinned CI-esta's `main` branch during the trial, and
   every Wave 2 run below was created before `v1.58.0` (`9b3104f`) was published at `13:09:19Z` on
-  2027-01-02. Most Wave 2 jobs resolved to `42891e0` (some to `552e2f7` or `9b3104f`); only `oxc`
-  run `53301806992` executed commit `9b3104f` in every job. `v1.58.0` is now published on `@v1` for
-  adopters.
+  2027-01-02. In most Wave 2 jobs, CI-esta actions resolved to `42891e0` (some to `552e2f7` or
+  `9b3104f`). Only in `oxc` run `53301806992` did every CI-esta action resolve to `9b3104f`. Action
+  names below have no version because the runs used `main`, not a release. `v1.58.0` is now
+  published on `@v1` for adopters.
 - **Same-workflow Wave 2 comparisons vs. adjusted pre-adoption totals:** We lead with each
-  repository's **same-workflow Wave 2** runs (full `main` push vs. selective PR) and disclose cache
+  repository's **same-workflow Wave 2** runs (full default-branch push vs. selective PR; `master` in `just`, `main` in the others) and disclose cache
   state on every row: full `oxc` and full `git-cliff` test jobs were Rust-cache cold while the
   scoped code PRs restored warm caches, so those code-PR deltas combine selection with caching
   rather than isolating selection alone. Pre-adoption comparisons use **adjusted totals** that
@@ -38,7 +39,7 @@ Rollout phases referenced below:
   in `just`) and note remaining job-content differences explicitly.
 - **Combined-stack attribution:** End-to-end CI savings come from **`cargo-selective` + `ci-esta`
   together** (static Rust graph + `.gv-dependencies.yaml` reader declarations + lane planning +
-  `run-cargo-tests@v1` + receipt reuse). Standalone `cargo-selective plan` without
+  `run-cargo-tests` + receipt reuse). Standalone `cargo-selective plan` without
   `.gv-dependencies.yaml` conservatively selects **`83 / 94` `oxc` test targets** on a `README.md`
   edit because `oxc` contains `242` undeclared dynamic `fs` / `process` / `macro` readers
   (`scope: any`).
@@ -115,14 +116,14 @@ All runs executed on public GitHub-hosted runners. `Gate wall` is workflow creat
 a gate). `Runner-s` is summed executed job duration (not elapsed time). Rounded runner minutes are
 per-job ceiling estimates — **not billing invoices**.
 
-### 1. Same-workflow Wave 2 comparisons (full `main` push vs. selective PR)
+### 1. Same-workflow Wave 2 comparisons (full default-branch push vs. selective PR)
 
 Each row compares runs on the **exact same Wave 2 workflow file** (individual observations; PR runs
 also include `10–13s` of `CI report` that `push` runs omit). Because the full `oxc` run and both
 full `git-cliff` test jobs had cold Rust caches while the scoped code PRs restored warm caches, the
 scoped code deltas **combine selection with warm caches** and do not isolate selection alone.
 
-| Repo | Full `main` checkpoint (cache state) | Selective docs-only PR (Δ runner-s / gate wall) | Selective warm code PR (cache state; Δ runner-s / gate wall) |
+| Repo | Full default-branch checkpoint (Rust cache state) | Selective docs-only PR (Δ runner-s / gate wall) | Selective warm code PR (cache state; Δ runner-s / gate wall) |
 | --- | --- | --- | --- |
 | **`oxc`** (69 crates) | [`53301037843`](https://github.com/aviadr1/oxc/actions/runs/53301037843) · `513s` / `405s` gate (`4` jobs; **cold** Check & Test) | [PR #8](https://github.com/aviadr1/oxc/pull/8) [`53301049158`](https://github.com/aviadr1/oxc/actions/runs/53301049158) · **`54s`** (**-89.5%**) / `66s` gate (**-83.7%**, 0 Rust jobs) | [PR #9](https://github.com/aviadr1/oxc/pull/9) [`53301806992`](https://github.com/aviadr1/oxc/actions/runs/53301806992) · **`273s`** (**-46.8%**) / `219s` gate (**-45.9%**; **warm** 213 MB Check + 981 MB Test caches) |
 | **`git-cliff`** (2 crates) | [`53300605606`](https://github.com/aviadr1/git-cliff/actions/runs/53300605606) · `452s` / `178s` gate (`9` jobs; **cold** both test jobs) | [PR #6](https://github.com/aviadr1/git-cliff/pull/6) [`53300633855`](https://github.com/aviadr1/git-cliff/actions/runs/53300633855) · **`54s`** (**-88.1%**) / `47s` gate (**-73.6%**, 0 Rust jobs) | [PR #7](https://github.com/aviadr1/git-cliff/pull/7) [`53301038543`](https://github.com/aviadr1/git-cliff/actions/runs/53301038543) · **`189s`** (**-58.2%**) / `119s` gate (**-33.1%**; **warm** all Rust caches) |
@@ -203,14 +204,14 @@ whose integration tests read repository documentation (`README.md`) at runtime.
 - **Docs-only skip (`PR #3` & Wave 2 `PR #7`):** Editing `GRAMMAR.md` skipped all 4 Rust/Pages lanes
   (`Test Linux`, `MSRV`, `Lint`, `Pages`), finishing in `51s` runner-s / `32s` gate wall in Wave 1
   and **`52s` runner-s / `49s` gate wall** (including `17s` runner queue) in Wave 2 (**-61.8%** vs.
-  `136s` Wave 2 full `main`; **-60.3%** vs. `131s` adjusted Linux baseline).
+  `136s` Wave 2 full `master`, with warm Rust caches; **-60.3%** vs. `131s` adjusted Linux baseline).
 - **Positive non-Rust reader control (`PR #4`, `53236043645`):** Because `.gv-dependencies.yaml`
   declares `just`'s integration test reader of `//README.md` (enforced by
   `ci-esta cargo-declarations --strict`), editing `README.md` *still ran* `Test Linux` (`49s`: `4s`
   warm 99 MB cache restore + `6.06s` for 2,627 tests) and `Pages` (`18s`), while safely skipping
   `Lint` and `MSRV`. On a repeat push (`53236475852`), `Pages` reused its receipt (`119s` runner-s).
-- **Live failed-first canary (`PR #5`, `53236873149`):** Verified `resolve-previous-failures@v1` +
-  `run-cargo-tests@v1` running previously failed `tests/lib.rs` first under a merged
+- **Live failed-first canary (`PR #5`, `53236873149`):** Verified `resolve-previous-failures` +
+  `run-cargo-tests` running previously failed `tests/lib.rs` first under a merged
   `ci-esta-previous-failures` nextest profile.
 - **Honest profiling surprise:** On Wave 1 `PR #4` and `PR #5`, installing `ripgrep` via
   `sudo apt-get update && sudo apt-get install -y ripgrep` took **`54s`** and **`94s`** inside
@@ -280,7 +281,7 @@ In [`aviadr1/oxc#7`](https://github.com/aviadr1/oxc/pull/7) (merged, `+54 / -347
 | Area | Wave 1 (`aviadr1/oxc#3`) | Wave 2 (`aviadr1/oxc#7`) |
 | --- | --- | --- |
 | `.github/ci-lanes.json` | **322 lines**, 138 per-crate `src`/`tests` roots | **39 lines**, 3 roots (`["crates", "apps", "tasks"]`, `"runners": ["cargo"]`) + `"check"` (`"runners": ["cargo-check"]`) |
-| Tool installation | Custom `.github/actions/install-cargo-selective` (23 lines) + manual `taiki-e/install-action@v2` | Deleted custom action & manual step; `install-cargo-selective: 'true'` on `plan-work@v1` and `run-cargo-tests@v1` |
+| Tool installation | Custom `.github/actions/install-cargo-selective` (23 lines) + manual `taiki-e/install-action@v2` | Deleted custom action & manual step; `install-cargo-selective: 'true'` on `plan-work` and `run-cargo-tests` |
 | `Workspace Check` (`cargo ck`) | Always `--workspace` (**69 / 69** crates) | Scoped via `needs.plan.outputs.cargo-packages`: **14 / 69** crates on `oxc_minifier`, **1 / 69** on `napi/parser` |
 | Rust build cache | `Swatinem/rust-cache@v2` default (`cache-workspace-crates: false`) | `cache-workspace-crates: true`, bumped `shared-key`, `save-if: ${{ github.ref == 'refs/heads/main' }}` |
 | Checkout depth | `fetch-depth: 0` (`14–21s` per job on `oxc`) | `fetch-depth: 2` with conditional `--deepen=50` / `--unshallow` fallback |
@@ -355,7 +356,7 @@ A profiling spike tested whether rewriting CI-esta's planner in Rust was justifi
 | `aviadr1/just` | [#4](https://github.com/aviadr1/just/pull/4) | [`53236043645`](https://github.com/aviadr1/just/actions/runs/53236043645) (1) | `588b7cf1a89646c0a96c7948b7b14110a92e5c7c` | Wave 1 positive reader control (`README.md`) |
 | `aviadr1/just` | [#4](https://github.com/aviadr1/just/pull/4) | [`53236475852`](https://github.com/aviadr1/just/actions/runs/53236475852) (1) | `e614f041415af1895407dc53a25a21af02ebc463` | Wave 1 repeat push (`Pages` lane reused) |
 | `aviadr1/just` | [#5](https://github.com/aviadr1/just/pull/5) | [`53236873149`](https://github.com/aviadr1/just/actions/runs/53236873149) (1) | `4423f3deeba3e3c1f7f37b82e312e1ce8874bcf9` | Wave 1 failed-first canary (`tests/lib.rs`) |
-| `aviadr1/just` | [#6](https://github.com/aviadr1/just/pull/6) (`main`) | [`53299962577`](https://github.com/aviadr1/just/actions/runs/53299962577) (1) | `c51e59c55be1ce210220f39d7974524ad650b2a7` | Wave 2 full `main` checkpoint (`136s`, warm) |
+| `aviadr1/just` | [#6](https://github.com/aviadr1/just/pull/6) (`master`) | [`53299962577`](https://github.com/aviadr1/just/actions/runs/53299962577) (1) | `c51e59c55be1ce210220f39d7974524ad650b2a7` | Wave 2 full `master` checkpoint (`136s`, warm Rust caches) |
 | `aviadr1/just` | [#7](https://github.com/aviadr1/just/pull/7) | [`53300135906`](https://github.com/aviadr1/just/actions/runs/53300135906) (1) | `aceabc96b6c8179ca354cecffa0cc72f4a9ced11` | Wave 2 docs-only (`52s` runner-s, `49s` gate) |
 | `aviadr1/oxc` | [#1](https://github.com/aviadr1/oxc/pull/1) | [`53228625380`](https://github.com/aviadr1/oxc/actions/runs/53228625380) (1) | `0d80009b0cfe5d97803d228644cb3a5660cfdafe` | Pre-adoption cold `ubuntu-24.04` baseline (`345s`) |
 | `aviadr1/oxc` | `main` push | [`53229315307`](https://github.com/aviadr1/oxc/actions/runs/53229315307) (1) | `d996b6ea` | Pre-adoption cold `ubuntu-24.04` baseline (`348s`) |
@@ -366,7 +367,7 @@ A profiling spike tested whether rewriting CI-esta's planner in Rust was justifi
 | `aviadr1/oxc` | [#6](https://github.com/aviadr1/oxc/pull/6) | [`53240208570`](https://github.com/aviadr1/oxc/actions/runs/53240208570) (1) | `aa84f1e674c3b06656fe72873c4b1271a0be92ad` | Wave 1 cross-lang reader (`npm/runtime/package.json`) |
 | `aviadr1/oxc` | [#7](https://github.com/aviadr1/oxc/pull/7) (`main`) | [`53301037843`](https://github.com/aviadr1/oxc/actions/runs/53301037843) (1) | `38da89521aa77dea7e78181f2f2275683aa707a5` | Wave 2 full `main` checkpoint (`513s`, cold Check & Test) |
 | `aviadr1/oxc` | [#8](https://github.com/aviadr1/oxc/pull/8) | [`53301049158`](https://github.com/aviadr1/oxc/actions/runs/53301049158) (1) | `e6a5942047bdadac5c0580565b1315084a9c1b87` | Wave 2 docs-only (`54s` runner-s, `66s` gate) |
-| `aviadr1/oxc` | [#9](https://github.com/aviadr1/oxc/pull/9) | [`53301806992`](https://github.com/aviadr1/oxc/actions/runs/53301806992) (1) | `57863d6ed6b3f5b65f7135a10043ae029ee22f2f` | Wave 2 warm scoped crate (`273s`, `219s` gate; `9b3104f` in all jobs) |
+| `aviadr1/oxc` | [#9](https://github.com/aviadr1/oxc/pull/9) | [`53301806992`](https://github.com/aviadr1/oxc/actions/runs/53301806992) (1) | `57863d6ed6b3f5b65f7135a10043ae029ee22f2f` | Wave 2 warm scoped crate (`273s`, `219s` gate; every CI-esta action resolved to `9b3104f`) |
 
 ### Upstream toolkit PRs behind this rollout
 
