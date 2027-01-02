@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 from collections.abc import Mapping
@@ -15,6 +16,7 @@ from pydantic import Field, ValidationError
 from pytest_selective.ci import Lane
 from selective_deps import DependencyDeclarationError
 
+from ci_esta.ci_observability.work_selection import render_work_selection
 from ci_esta.testing.bun import graph as bun_graph
 from ci_esta.testing.bun import models as bun_models
 from ci_esta.testing.bun import report as bun_report
@@ -280,17 +282,37 @@ def test_bun_runner_resolves_repo_relative_executable_from_another_cwd(tmp_path:
     other = tmp_path / "other"
     other.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    write(repo, "src/a.test.ts", "export const x = 1;\n")
+    write(repo, "src/a.ts", "export const a = 1;\n")
+    write(repo, "src/a.test.ts", "import { a } from './a'; export const x = a;\n")
+    write(repo, "src/b.test.ts", "export const y = 2;\n")
+    real_bun = shutil.which("bun")
     fake_bun = repo / "bin/bun"
     fake_bun.parent.mkdir(parents=True, exist_ok=True)
-    fake_bun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bun.write_text(
+        f'#!/bin/sh\nexec "{real_bun}" "$@"\n' if real_bun else "#!/bin/sh\nexit 0\n",
+        encoding="utf-8",
+    )
     fake_bun.chmod(fake_bun.stat().st_mode | stat.S_IXUSR)
+    base = commit(repo)
+    write(repo, "src/a.ts", "export const a = 2;\n")
     commit(repo)
 
     monkeypatch.chdir(other)
-    resolved = bun_graph._resolve_bun_executable(repo, "./bin/bun")
-    assert Path(resolved).resolve() == fake_bun.resolve()
-    assert os.access(resolved, os.X_OK)
+    resolved_abs = bun_graph._resolve_bun_executable(repo, "./bin/bun")
+    assert Path(resolved_abs) == fake_bun.resolve()
+    assert os.access(resolved_abs, os.X_OK)
+
+    # Also prove relative cwd=Path("repo") resolves to an absolute executable and succeeds end-to-end.
+    monkeypatch.chdir(tmp_path)
+    resolved_rel = bun_graph._resolve_bun_executable(Path("repo"), "./bin/bun")
+    assert Path(resolved_rel).is_absolute() and Path(resolved_rel) == fake_bun.resolve()
+    if real_bun:
+        for checkout in (Path("repo"), repo):
+            plan = bun_selection.plan_affected_tests(
+                bun_models.SelectionRequest(cwd=checkout, base=base, bun="./bin/bun")
+            )
+            assert plan.mode == "scoped", plan.reason
+            assert plan.selected_files == ["src/a.test.ts"]
 
 
 def test_admit_failed_tests_promotes_none_and_preserves_full():
@@ -364,7 +386,7 @@ def test_execution_metadata_and_previous_failures_invariants():
         class _IncompleteExecution(native_models.TestExecution):
             pass
 
-    # Recording previous_failures with outcome='none' on a non-reused execution is rejected.
+    # Recording previous_failures with outcome='none' or on a reused execution is rejected.
     with pytest.raises(ValidationError, match="previous_failures_outcome cannot be 'none'"):
         FakeCargoExecution(
             mode="scoped",
@@ -377,24 +399,34 @@ def test_execution_metadata_and_previous_failures_invariants():
             previous_failures=["crates/b/tests/feature_test.rs"],
         )
 
-    # Previous failure not covered in executed_files cannot report complete or passed.
-    uncovered = FakeCargoExecution(
-        mode="scoped",
-        reason="Scoped",
-        tested_sha="b" * 40,
-        cargo_version="1.85.0",
-        total_files=2,
-        executed_files=["crates/a/tests/unit_test.rs"],
-        exit_code=0,
-        previous_failures=["crates/b/tests/feature_test.rs"],
-        previous_failures_outcome="passed",
-    )
-    assert uncovered.complete is False
-    context = native_models.ReportContext(run_id=42, attempt=3, head_sha="a" * 40)
-    report = native_report.work_selection_report(uncovered, context)
-    assert report.decisions[0].execution is not None
-    assert report.decisions[0].execution.status == "incomplete"
+    with pytest.raises(ValidationError, match="reused executions cannot record previous_failures"):
+        FakeCargoExecution(
+            mode="reused",
+            reason="Reused",
+            tested_sha="b" * 40,
+            cargo_version="1.85.0",
+            total_files=2,
+            executed_files=None,
+            exit_code=0,
+            receipt="receipt-123",
+            previous_failures=["crates/b/tests/feature_test.rs"],
+        )
 
+    # Previous failure not covered in executed_files cannot claim outcome='passed'.
+    with pytest.raises(ValidationError, match="unless every previous failure was executed"):
+        FakeCargoExecution(
+            mode="scoped",
+            reason="Scoped",
+            tested_sha="b" * 40,
+            cargo_version="1.85.0",
+            total_files=2,
+            executed_files=["crates/a/tests/unit_test.rs"],
+            exit_code=0,
+            previous_failures=["crates/b/tests/feature_test.rs"],
+            previous_failures_outcome="passed",
+        )
+
+    context = native_models.ReportContext(run_id=42, attempt=3, head_sha="a" * 40)
     covered = FakeCargoExecution(
         mode="scoped",
         reason="Cargo dependency graph",
@@ -416,6 +448,21 @@ def test_execution_metadata_and_previous_failures_invariants():
     assert ok_report.decisions[0].execution.runtime == "Cargo 1.85.0"
     assert ok_report.decisions[0].execution.status == "passed"
     assert ok_report.decisions[0].execution.duration_seconds == 1.5
+    rendered = render_work_selection(ok_report)
+    assert "now pass" in rendered and "crates/a/tests/unit_test.rs" in rendered
+
+    reused_clean = FakeCargoExecution(
+        mode="reused",
+        reason="Reused",
+        tested_sha="b" * 40,
+        cargo_version="1.85.0",
+        total_files=12,
+        executed_files=None,
+        exit_code=0,
+        receipt="receipt-123",
+    )
+    reused_md = render_work_selection(native_report.work_selection_report(reused_clean, context))
+    assert "Reused" in reused_md
 
 
 def test_bun_aliases_preserve_identity_and_camel_case_wire_contract():

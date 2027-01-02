@@ -269,13 +269,13 @@ def test_preloads(repo: Path, files: set[str]) -> list[str]:
 
 
 def _resolve_bun_executable(repo: Path, bun: str) -> str:
-    """Resolve `bun` on PATH or, for path-like values, relative to `repo` first."""
+    """Resolve `bun` on PATH or, for path-like values, relative to `repo` as an absolute path."""
     if os.sep in bun or "/" in bun or (os.altsep and os.altsep in bun):
         candidate = Path(bun)
         target = candidate if candidate.is_absolute() else repo / candidate
         resolved = shutil.which(str(target))
         if resolved is not None:
-            return resolved
+            return str(Path(resolved).resolve())
     resolved = shutil.which(bun)
     if resolved is None:
         raise FileNotFoundError(f"{bun} is not installed")

@@ -111,9 +111,17 @@ class TestExecution(_SelectionOutcome):
 
     @model_validator(mode="after")
     def _validate_previous_failures(self) -> "TestExecution":
-        # Invariant: admitted previous failures on a non-reused run cannot report outcome "none".
-        if self.previous_failures and self.mode != "reused" and self.previous_failures_outcome == "none":
+        # Invariant: contradictory previous-failure evidence is rejected before it can reach Markdown rendering.
+        if not self.previous_failures:
+            return self
+        if self.mode == "reused":
+            raise ValueError("reused executions cannot record previous_failures")
+        if self.previous_failures_outcome == "none":
             raise ValueError("previous_failures_outcome cannot be 'none' when previous_failures are recorded")
+        if self.previous_failures_outcome == "passed" and (
+            self.executed_files is None or not set(self.previous_failures).issubset(self.executed_files)
+        ):
+            raise ValueError("previous_failures_outcome cannot be 'passed' unless every previous failure was executed")
         return self
 
     @computed_field

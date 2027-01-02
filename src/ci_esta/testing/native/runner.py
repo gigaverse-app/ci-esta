@@ -129,8 +129,8 @@ def finalize_graph(
 ) -> InputGraph:
     """Enforce complete graph coverage for `tests` and apply portable dependency declarations.
 
-    Invariant: a runner that omits a requested test (or omits the test file from its own inputs)
-    cannot silently treat that test as unaffected; raising `ValueError` forces a full fallback.
+    Invariant: a runner that omits a requested test from `graph.inputs` raises `ValueError`
+    (forcing a conservative full fallback); each present entry is closed over itself and `declarations`.
     """
     missing = sorted(set(tests) - set(graph.inputs))
     if missing:
