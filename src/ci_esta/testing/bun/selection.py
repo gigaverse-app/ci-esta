@@ -2,12 +2,13 @@
 
 import json
 import subprocess
+from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from pathlib import Path
 
 from selective_deps import DependencyDeclarationError
 
-from ci_esta.git import git, tracked_files
+from ci_esta.git import Change, committed_changes, git, require_committed_tree, tracked_files
 from ci_esta.testing.baseline_policy import validated_comparison
 from ci_esta.testing.bun.discovery import test_files
 from ci_esta.testing.bun.graph import test_inputs, test_preloads, unmodeled_inputs
@@ -56,14 +57,14 @@ def _policy(request: SelectionRequest) -> BunPolicy:
     return policy
 
 
-def _declared_plan(request: SelectionRequest, plan: SelectionPlan, changes: list[tuple[str, str]]) -> SelectionPlan:
+def _declared_plan(request: SelectionRequest, plan: SelectionPlan, changes: Sequence[Change]) -> SelectionPlan:
     """Bun imports plus the shared portable declarations, without a hash registry."""
     files = set(tracked_files(request.cwd))
     declared_edges(request.cwd, files)  # Invalid declarations must not become a successful full fallback.
-    for status, path in changes:
-        environment = any(fnmatchcase(Path(path).name, pattern) for pattern in BUN_ENVIRONMENT_NAMES)
-        if status not in {'A', 'M'} or environment:
-            plan.reason = f"Full suite for environment or removed input: {path}"
+    for change in changes:
+        environment = any(fnmatchcase(Path(change.path).name, pattern) for pattern in BUN_ENVIRONMENT_NAMES)
+        if change.status not in {'A', 'M'} or environment:
+            plan.reason = f"Full suite for environment or removed input: {change.path}"
             return plan
     tests = request.test_files if request.test_files is not None else test_files(files)
     preloads = sorted(set(test_preloads(request.cwd, files)) | set(request.preloads))
@@ -102,13 +103,9 @@ def plan_affected_tests(request: SelectionRequest) -> SelectionPlan:
         plan.base = validated_comparison(
             request.cwd, request.base, plan.tested_sha, validated_head=request.validated_head
         ).base
-        if git(request.cwd, "status", "--porcelain", "--untracked-files=no").strip():
-            raise ValueError("Tracked worktree differs from the planned commit")
-        if git(request.cwd, "ls-files", "--others", "--exclude-standard").strip():
-            raise ValueError("Untracked inputs are outside the committed selection contract")
-        entries = git(request.cwd, "diff", "--name-status", "--no-renames", "-z", plan.base, plan.tested_sha, "--").split("\0")
-        changes = list(zip(entries[0:-1:2], entries[1:-1:2], strict=True))
-        plan.changed_files = [path for _, path in changes]
+        require_committed_tree(request.cwd)
+        changes = committed_changes(request.cwd, plan.base, plan.tested_sha)
+        plan.changed_files = [change.path for change in changes]
         if not request.policy_file:
             return _declared_plan(request, plan, changes)
         policy = _policy(request)
@@ -120,10 +117,10 @@ def plan_affected_tests(request: SelectionRequest) -> SelectionPlan:
             return path in policy.unaffected_paths or (path.startswith(tuple(policy.unaffected_roots)) and path.endswith(".md"))
 
         reader_inputs = [path for reader in policy.reviewed_readers.values() for path in reader.inputs]
-        for status, path in changes:
-            if (status not in {"A", "M"} or (not source(path) and not unaffected(path))
-                    or any(path.startswith(item) if item.endswith("/") else path == item for item in reader_inputs)):
-                plan.reason = f"Full suite for shared, non-import, deleted or unknown input: {path}"
+        for change in changes:
+            if (change.status not in {"A", "M"} or (not source(change.path) and not unaffected(change.path))
+                    or any(change.path.startswith(item) if item.endswith("/") else change.path == item for item in reader_inputs)):
+                plan.reason = f"Full suite for shared, non-import, deleted or unknown input: {change.path}"
                 return plan
         for entry in git(request.cwd, "ls-files", "--stage", "-z").split("\0"):
             if not entry:
@@ -143,7 +140,7 @@ def plan_affected_tests(request: SelectionRequest) -> SelectionPlan:
                 plan.fallback = True
                 plan.reason = f"Import analysis cannot prove file-based or computed dependencies in {path}"
                 return plan
-        count = sum(source(path) for _, path in changes)
+        count = sum(source(change.path) for change in changes)
         plan.mode = "scoped" if count else "none"
         plan.reason = (f"Bun import analysis against {plan.base}; {count} source/test files changed" if count
                        else "Only declared unaffected inputs changed; always-run tests still execute")

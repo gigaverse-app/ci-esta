@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from ci_esta.git import git
+from ci_esta.git import committed_changes, git
 
 
 class BaselineKind(StrEnum):
@@ -128,7 +128,7 @@ def validated_comparison(repo: Path, base: str, head: str, *, validated_head: st
 def fetched_delta(repo: Path, base: str, head: str) -> tuple[str, ...] | None:
     try:
         git(repo, "fetch", "--no-tags", "--depth=1", "origin", base)
-        return tuple(git(repo, "diff", "--no-renames", "--name-only", base, head).splitlines())
+        return tuple(change.path for change in committed_changes(repo, base, head))
     except subprocess.CalledProcessError:
         return None
 

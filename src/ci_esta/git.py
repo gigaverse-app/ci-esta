@@ -5,12 +5,42 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Change:
+    """One committed path change between two Git revisions."""
+
+    status: str
+    path: str
 
 
 def tracked_files(repo: Path, *pathspec: str) -> list[str]:
     """Git's tracked path inventory, preserving spaces and non-ASCII names."""
     return [path for path in git(repo, "ls-files", "-z", "--", *pathspec).split("\0") if path]
+
+
+def committed_changes(repo: Path, base: str, head: str) -> list[Change]:
+    """Committed path changes between ``base`` and ``head``, preserving spaces and non-ASCII names."""
+    # Enforcement point: `-z` disables Git's core.quotePath escaping so non-ASCII and space-bearing
+    # filenames never come back wrapped in octal quotes.
+    raw = git(repo, "diff", "--name-status", "--no-renames", "-z", base, head, "--")
+    if not raw:
+        return []
+    entries = raw.split("\0")
+    return [Change(status=status, path=path) for status, path in zip(entries[0:-1:2], entries[1:-1:2], strict=True)]
+
+
+def require_committed_tree(repo: Path) -> None:
+    """Reject uncommitted tracked edits and untracked non-ignored files in ``repo``."""
+    # Enforcement point: committed-tree selection must reject any local modification or untracked
+    # file that is absent from the planned commit.
+    if git(repo, "status", "--porcelain", "-z", "--untracked-files=no"):
+        raise ValueError("Tracked worktree differs from the planned commit")
+    if git(repo, "ls-files", "-z", "--others", "--exclude-standard"):
+        raise ValueError("Untracked inputs are outside the committed selection contract")
 
 
 def git(

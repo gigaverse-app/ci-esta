@@ -321,3 +321,21 @@ def test_error(broken): pass
     found = junit.junit_counts(tmp_path / "report.xml")
     assert (found.total, found.passed, found.failed, found.skipped) == (5, 1, 2, 2)
     assert sorted(found.failed_names) == ["test_real::test_error", "test_real::test_fails"]
+
+
+def test_plan_failure_canary_supports_report_dialect_and_rejects_ambiguous_args(tmp_path: Path) -> None:
+    from ci_esta.testing.report_dialects import BUN_SUFFIXES, DIALECTS, get_dialect
+
+    _touch_test_files(tmp_path, "src/app.test.ts")
+    report = _write_junit(
+        tmp_path,
+        "bun.xml",
+        '<testcase file="src/app.test.ts" classname="" name="fails"><failure /></testcase>',
+    )
+    plan = plan_failure_canary([report], working_directory=tmp_path, dialect=DIALECTS["bun"])
+    assert plan.selected_files == ["src/app.test.ts"]
+
+    with pytest.raises(ValueError, match="either dialect or suffixes"):
+        plan_failure_canary([report], working_directory=tmp_path, suffixes=BUN_SUFFIXES, dialect=DIALECTS["bun"])
+    with pytest.raises(ValueError, match="unknown report dialect"):
+        get_dialect("unknown")

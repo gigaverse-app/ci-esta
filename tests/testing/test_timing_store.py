@@ -9,12 +9,15 @@ from itertools import permutations
 import pytest
 
 from ci_esta.testing.cli import main
+from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.timing_history import Observation
 from ci_esta.testing.timing_store import (
     TimingHistory,
     combine_histories,
+    learn_with_history,
     observation_stamp,
     tracked_python_files,
+    tracked_test_files,
 )
 
 
@@ -183,3 +186,42 @@ def test_tracked_python_inventory_does_not_depend_on_literal_pathspecs(tmp_path,
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
     monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
     assert tracked_python_files(tmp_path) == {"tests/test_a.py", "conftest.py"}
+
+
+def test_tracked_test_files_uses_dialect_pathspecs_and_learns_bun_history(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    for name in ("src/a.test.ts", "src/b.test.tsx", "tests/test_py.py", "README.md"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+
+    assert tracked_test_files(tmp_path, DIALECTS["bun"]) == {"src/a.test.ts", "src/b.test.tsx"}
+
+    bun_report = tmp_path / "bun.xml"
+    bun_report.write_text(
+        '<testsuites name="bun test" tests="2" failures="0">'
+        '<testsuite name="src/a.test.ts" file="src/a.test.ts" tests="2" failures="0">'
+        '<testcase name="one" classname="suite" time="0.25" file="src/a.test.ts"/>'
+        '<testcase name="two" classname="suite" time="0.75" file="src/a.test.ts"/>'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    output = tmp_path / "bun-durations.json"
+    history = tmp_path / "bun-history.json"
+    learned = learn_with_history(
+        [bun_report],
+        history=history,
+        key="bun-unit",
+        output=output,
+        complete_files=True,
+        observed_at=datetime(2026, 10, 20, tzinfo=timezone.utc),
+        working_directory=tmp_path,
+        dialect=DIALECTS["bun"],
+    )
+    assert learned.durations == {"src/a.test.ts": pytest.approx(1.0)}
+    assert json.loads(output.read_text()) == {"src/a.test.ts": pytest.approx(1.0)}
+    state = TimingHistory.model_validate_json(history.read_text())
+    assert state.tracked_files == {"src/a.test.ts", "src/b.test.tsx"}

@@ -16,7 +16,9 @@ from ci_esta.github_outputs import append_outputs
 from ci_esta.testing.bun.models import BatchExecution, BunExecution, ReportContext, RunRequest
 from ci_esta.testing.bun.report import work_selection_report
 from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, read_test_selection, safe_path
-from ci_esta.testing.junit import BUN_SUFFIXES, plan_failure_canary
+from ci_esta.testing.junit import plan_failure_canary
+from ci_esta.testing.report_dialects import DIALECTS
+from ci_esta.testing.scheduling import balanced_batches as balanced_batches
 
 ARGUMENT = re.compile(
     r"(?:--isolate|--parallel(?:=[1-9]\d*)?|--timeout=[1-9]\d*|--max-concurrency=[1-9]\d*"
@@ -74,7 +76,7 @@ def _execute_batch(request: RunRequest, index: int, files: list[str], affected: 
     failed = None
     if junit.is_file():
         report = plan_failure_canary([junit], max_files=max(len(files), 1), working_directory=request.cwd,
-                                     suffixes=BUN_SUFFIXES)
+                                     dialect=DIALECTS["bun"])
         failed = report.selected_files if report.valid_report_count else None
         # A failing process whose report names no failed file broke outside a test (a load error): unknown.
         if status and not failed:
@@ -82,20 +84,6 @@ def _execute_batch(request: RunRequest, index: int, files: list[str], affected: 
     return BatchExecution(shard=index + 1, affected=affected, exit_code=status, kind=kind,
                           duration_ms=(time.perf_counter() - before) * 1000, executed_files=executed, error=error,
                           failed_files=failed)
-
-
-def balanced_batches(files: list[str], count: int, costs: dict[str, float]) -> list[list[str]]:
-    """Learned costs schedule complete files; they never establish execution."""
-    batches: list[list[str]] = [[] for _ in range(count)]
-    totals = [0.0] * count
-    if not costs:
-        return [files[index::count] for index in range(count)]
-    default = sum(costs.values()) / len(costs) or 1.0
-    for file in sorted(files, key=lambda path: (-costs.get(path, default), path)):
-        index = min(range(count), key=lambda item: (totals[item], len(batches[item]), item))
-        batches[index].append(file)
-        totals[index] += costs.get(file, default)
-    return batches
 
 
 def run_bun_tests(request: RunRequest) -> BunExecution:
