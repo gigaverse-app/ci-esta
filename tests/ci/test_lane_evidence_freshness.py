@@ -93,7 +93,11 @@ def _run_action(
     check_runs: dict[str, list[dict[str, object]]] | None = None,
     total_count_override: int | None = None,
     fail_pr_runs_status: int | None = None,
+    fail_pr_runs_message: str | None = None,
+    fail_pr_runs_headers: dict[str, str] | None = None,
     fail_push_runs_status: int | None = None,
+    fail_checks_status: int | None = None,
+    fail_checks_message: str | None = None,
     fail_jobs_run_id: int | None = None,
     now_ms: int = NOW_MS,
 ) -> dict[str, object]:
@@ -127,7 +131,12 @@ const github = strictGithub({
         : 'pr-runs';
       reads.push(tag);
       if (tag === 'pr-runs' && input.failPrRunsStatus) {
-        throw Object.assign(new Error(`HTTP ${input.failPrRunsStatus}`), {status: input.failPrRunsStatus});
+        const err = Object.assign(
+          new Error(input.failPrRunsMessage || `HTTP ${input.failPrRunsStatus}`),
+          {status: input.failPrRunsStatus},
+        );
+        if (input.failPrRunsHeaders) err.response = {headers: input.failPrRunsHeaders};
+        throw err;
       }
       if (tag === 'push-runs' && input.failPushRunsStatus) {
         throw Object.assign(new Error(`HTTP ${input.failPushRunsStatus}`), {status: input.failPushRunsStatus});
@@ -159,6 +168,12 @@ const github = strictGithub({
   checks: {
     listForRef: async ({ref}) => {
       reads.push(`checks:${ref}`);
+      if (input.failChecksStatus) {
+        throw Object.assign(
+          new Error(input.failChecksMessage || `HTTP ${input.failChecksStatus}`),
+          {status: input.failChecksStatus},
+        );
+      }
       return {data: {check_runs: (input.checkRuns[ref] || []).map((c, i) => ({id: i + 1, ...c}))}};
     },
   },
@@ -225,7 +240,11 @@ new AsyncFunction('github', 'context', 'core', 'require', 'process', 'getOctokit
                     "checkRuns": check_runs or {},
                     "totalCountOverride": total_count_override,
                     "failPrRunsStatus": fail_pr_runs_status,
+                    "failPrRunsMessage": fail_pr_runs_message,
+                    "failPrRunsHeaders": fail_pr_runs_headers,
                     "failPushRunsStatus": fail_push_runs_status,
+                    "failChecksStatus": fail_checks_status,
+                    "failChecksMessage": fail_checks_message,
                     "failJobsRunId": fail_jobs_run_id,
                 }
             ),
@@ -834,15 +853,42 @@ def test_default_branch_search_prefilters_locally_and_caps_shallow_job_reads(tmp
     ("kwargs", "expected_code"),
     [
         ({"total_count_override": 1001}, "api_limit_exceeded"),
-        ({"fail_pr_runs_status": 403}, "rate_limited"),
+        (
+            {
+                "fail_pr_runs_status": 403,
+                "fail_pr_runs_message": "Resource not accessible by integration",
+            },
+            "permission_denied",
+        ),
+        (
+            {
+                "fail_pr_runs_status": 403,
+                "fail_pr_runs_message": "API rate limit exceeded",
+                "fail_pr_runs_headers": {"x-ratelimit-remaining": "0"},
+            },
+            "rate_limited",
+        ),
+        (
+            {
+                "fail_checks_status": 403,
+                "fail_checks_message": "Resource not accessible by integration",
+            },
+            "permission_denied",
+        ),
         ({"fail_push_runs_status": 429}, "rate_limited"),
     ],
-    ids=["github-1000-limit", "pr-403-rate-limit", "push-429-rate-limit"],
+    ids=[
+        "github-1000-limit",
+        "pr-403-permission-denied",
+        "pr-403-rate-limit",
+        "checks-403-permission-denied",
+        "push-429-rate-limit",
+    ],
 )
 def test_api_limits_and_throttling_fail_conservatively_with_specific_reasons(
     tmp_path: Path, kwargs: dict[str, object], expected_code: str
 ) -> None:
-    """INVARIANT: completeness limits and 403/429 throttling stop optional reads and execute fresh."""
+    """INVARIANT: completeness limits, 403 permission denials, and 403/429 throttling stop optional reads and execute fresh."""
     repo, base_sha, head_sha = _init_repo(tmp_path)
     receipt = _compute_receipt(repo, head_sha, INPUT_PATHS)
     pr_payload = {
@@ -880,7 +926,12 @@ def test_api_limits_and_throttling_fail_conservatively_with_specific_reasons(
         **kwargs,
     )
     assert json.loads(out["outputs"]["reused"]) == {}
-    assert json.loads(out["outputs"]["decisions"])["tests"]["reason_code"] == expected_code
+    decision = json.loads(out["outputs"]["decisions"])["tests"]
+    assert decision["reason_code"] == expected_code
+    if kwargs.get("fail_checks_status") == 403:
+        assert "checks: read" in decision["reason"]
+        assert any("checks: read" in warning for warning in out["warnings"])
+        assert "push-runs" not in out["reads"]
 
 
 @pytest.mark.parametrize(

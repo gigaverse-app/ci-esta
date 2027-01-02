@@ -38,9 +38,38 @@ function ageHours(timestamp, nowMs) {
   return Math.round((diff / 3600000) * 10) / 10;
 }
 
+function headerValue(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  if (name in headers) return headers[name];
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+function isRateLimitError(error) {
+  const status = error?.status ?? error?.response?.status;
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const remaining = headerValue(error?.response?.headers, 'x-ratelimit-remaining')
+    ?? headerValue(error?.headers, 'x-ratelimit-remaining');
+  if (remaining !== undefined && remaining !== null && String(remaining).trim() === '0') {
+    return true;
+  }
+  const retryAfter = headerValue(error?.response?.headers, 'retry-after')
+    ?? headerValue(error?.headers, 'retry-after');
+  if (retryAfter !== undefined && retryAfter !== null && String(retryAfter).trim() !== '') {
+    return true;
+  }
+  return /rate limit|secondary rate|abuse detection/i.test(error?.message || '');
+}
+
 // Single classifier for GitHub discovery API errors across PR and default-branch sources.
 function classifyApiError(error, defaultCode) {
-  if ([403, 429].includes(error?.status)) return 'rate_limited';
+  if (isRateLimitError(error)) return 'rate_limited';
+  const status = error?.status ?? error?.response?.status;
+  if (status === 403) return 'permission_denied';
   if (/1,000-result completeness limit/i.test(error?.message || '')) return 'api_limit_exceeded';
   return defaultCode;
 }
@@ -118,6 +147,7 @@ const NON_REUSE_PRIORITY = [
   'contradicted_default_branch',
   'revoked_by_older_rerun',
   'unverified_pr_ownership',
+  'permission_denied',
   'rate_limited',
   'api_limit_exceeded',
   'incomplete_pr_chronology',
@@ -238,6 +268,7 @@ module.exports = {
   MAX_BOUNDED_AGE_HOURS,
   parseMaxAgeHours,
   ageHours,
+  isRateLimitError,
   classifyApiError,
   classifyEventEligibility,
   buildPreSearchDecisions,

@@ -7,6 +7,7 @@ const MAX_MASKED_RECEIPT_CHARS = 16;
 
 const {evidenceSearch, matchesJobPattern, relevantRunIds, newestFirst} = require('./search.cjs');
 const {parseReusablePytestStatus} = require('../publish-pytest-evidence/status.cjs');
+const {classifyApiError} = require('../resolve-lane-evidence/decisions.cjs');
 const RECEIPT_PREFIX = 'Validated inputs ';
 
 function receiptMatches(name, receipt) {
@@ -131,6 +132,21 @@ async function resolveIncrementalPrBase({
   const emitDecision = (diagnostic) => {
     if (onDecision) onDecision({ checked: true, ...diagnostic });
   };
+  const emitStopped = () => {
+    const code = classifyApiError(search.stopped, 'unavailable_pr_evidence');
+    emitDecision({
+      reason_code: code,
+      detail: code === 'permission_denied'
+        ? `GitHub API permission denied (${search.stopped.message})`
+        : code === 'rate_limited'
+          ? `GitHub API throttled (${search.stopped.message})`
+          : `discovery stopped after API error (${search.stopped.message})`,
+    });
+  };
+  const stopFallback = () => {
+    emitStopped();
+    return fallback;
+  };
   const refuse = (reason, run, reasonCode) => {
     search.refuse(evidenceJobName, evidenceStepName, reason, run);
     const code = reasonCode || (
@@ -249,8 +265,23 @@ async function resolveIncrementalPrBase({
       try {
         checkRuns = await search.checks(headSha);
       } catch (error) {
-        core.warning(`Could not inspect checks on ${headSha} (${error.message}); falling back.`);
-        refuse("unavailable head checks");
+        const code = classifyApiError(error, 'unavailable_pr_evidence');
+        if (code === 'permission_denied') {
+          core.warning(
+            `Could not inspect checks on ${headSha} (${error.message}); grant 'checks: read' in workflow or job permissions. Falling back.`,
+          );
+          refuse(
+            `missing permission to inspect head checks (grant 'checks: read'): ${error.message}`,
+            null,
+            'permission_denied',
+          );
+        } else if (code === 'rate_limited') {
+          core.warning(`Could not inspect checks on ${headSha} (${error.message}); falling back.`);
+          refuse(`GitHub API throttled while inspecting head checks (${error.message})`, null, 'rate_limited');
+        } else {
+          core.warning(`Could not inspect checks on ${headSha} (${error.message}); falling back.`);
+          refuse("unavailable head checks");
+        }
         return null;
       }
       const runs = [];
@@ -263,16 +294,26 @@ async function resolveIncrementalPrBase({
         try {
           ({ data: run } = await search.run(runId));
         } catch (error) {
+          const code = classifyApiError(error, 'unavailable_pr_evidence');
           core.warning(`Could not inspect same-head run ${runId} (${error.message}); retaining validation.`);
-          refuse("unavailable head run");
+          refuse(
+            code === 'permission_denied'
+              ? `missing permission to inspect same-head run ${runId} (grant 'actions: read'): ${error.message}`
+              : code === 'rate_limited'
+                ? `GitHub API throttled while inspecting same-head run ${runId} (${error.message})`
+                : "unavailable head run",
+            null,
+            code,
+          );
           return null;
         }
         runs.push(run);
       }
       // Check-run transport order cannot let an older success hide newer contradictory proof.
       for (const run of runs.sort(newestFirst)) {
-        if (search.stopped) return null;
+        if (search.stopped) { emitStopped(); return null; }
         await recoverOwner(run);
+        if (search.stopped) { emitStopped(); return null; }
         if (unverifiedOwners.has(run.id)) { refuse("unverified newer PR ownership", run); return null; }
         const reasons = [...rejectionReasons(run), ...(run.head_sha === headSha ? [] : ["different head"])];
         if (reasons.length) {
@@ -280,7 +321,7 @@ async function resolveIncrementalPrBase({
           continue;
         }
         const succeeded = await hasSuccessfulEvidence(run);
-        if (search.stopped) return null;
+        if (search.stopped) { emitStopped(); return null; }
         if (sameHeadOnly && (contradictedSameHeadEvidence || jobsLookupError)) {
           return jobsLookupError
             ? refuse(`could not verify jobs for run ${run.id} (${jobsLookupError.message})`, run, 'unavailable_pr_evidence')
@@ -479,7 +520,7 @@ async function resolveIncrementalPrBase({
       if (!sameHeadOnly && pr?.commits === 1 && candidates.length &&
           candidates.every(run => run.head_sha !== headSha)) {
         const tip = await search.commit(headSha).catch(() => null);
-        if (search.stopped) return fallback;
+        if (search.stopped) return stopFallback();
         if (tip?.data.parents?.length === 1 && tip.data.parents[0].sha === fallbackBaseSha) {
           core.info("The only commit above the PR base has no indexed ancestor candidate; running fresh validation.");
           return fallback;
@@ -489,7 +530,7 @@ async function resolveIncrementalPrBase({
         // Hydrate only the candidate being evaluated. Once recent proof suffices,
         // older ownerless runs need no job-detail API calls.
         await recoverOwner(candidate);
-        if (search.stopped) return fallback;
+        if (search.stopped) return stopFallback();
         // An unverified newer owner cannot disappear and expose an older validation success.
         if (unverifiedOwners.has(candidate.id)) {
           if (!(validationEvidence || sameHeadOnly || pytestEvidence)) continue;
@@ -501,7 +542,7 @@ async function resolveIncrementalPrBase({
           return fallback;
         }
         const succeeded = await hasSuccessfulEvidence(candidate);
-        if (search.stopped) return fallback;
+        if (search.stopped) return stopFallback();
         if (sameHeadOnly && (contradictedSameHeadEvidence || jobsLookupError)) {
           return jobsLookupError
             ? refuse(`could not verify jobs for run ${candidate.id} (${jobsLookupError.message})`, candidate, 'unavailable_pr_evidence')
@@ -518,7 +559,7 @@ async function resolveIncrementalPrBase({
         // newly opened PR. A run whose head has since landed in the base is
         // evidence for the previous PR, not for this recycled branch.
         if (!(await isOutsideFallbackBase(candidate.head_sha))) {
-          if (search.stopped) return fallback;
+          if (search.stopped) return stopFallback();
           continue;
         }
         try {
@@ -539,15 +580,25 @@ async function resolveIncrementalPrBase({
         }
       }
     } catch (error) {
-      if ([403, 429].includes(error.status)) {
-        core.warning(`Workflow evidence is throttled; executing fresh validation: ${error.message}`);
-        emitDecision({ reason_code: 'rate_limited', detail: `GitHub API throttled (${error.message})` });
+      const code = classifyApiError(error, null);
+      if (code === 'rate_limited' || code === 'permission_denied') {
+        core.warning(
+          code === 'permission_denied'
+            ? `Workflow evidence permission denied (check 'actions: read' and 'checks: read'); executing fresh validation: ${error.message}`
+            : `Workflow evidence is throttled; executing fresh validation: ${error.message}`,
+        );
+        emitDecision({
+          reason_code: code,
+          detail: code === 'permission_denied'
+            ? `GitHub API permission denied (${error.message})`
+            : `GitHub API throttled (${error.message})`,
+        });
         return fallback;
       }
       // A failed/incomplete chronology must not expose an older success through
       // a second discovery route. Only a complete but lagging index uses checks.
       core.warning(`Could not establish workflow history (${error.message}); executing fresh validation.`);
-      const limitExceeded = /1,000-result completeness limit/i.test(error.message || '');
+      const limitExceeded = code === 'api_limit_exceeded';
       return refuse(
         limitExceeded ? error.message : "incomplete PR chronology",
         null,
@@ -627,7 +678,7 @@ async function resolveIncrementalPrBase({
         let inspected = 0;
         let ownRun = false;
         for (const runId of runIds) {
-          if (search.stopped) return fallback;
+          if (search.stopped) return stopFallback();
           try {
             const { data: run } = await search.run(runId);
             inspected += 1;
@@ -668,8 +719,17 @@ async function resolveIncrementalPrBase({
     core.info("No fresh successful ancestor was proven; using the pull request base.");
     return fallback;
   } catch (error) {
+    const code = classifyApiError(error, 'unavailable_pr_evidence');
     core.warning(`Could not inspect prior workflow runs (${error.message}); falling back to the pull request base.`);
-    return refuse("unavailable PR evidence");
+    return refuse(
+      code === 'permission_denied'
+        ? `missing permission to inspect prior workflow runs (${error.message})`
+        : code === 'rate_limited'
+          ? `GitHub API throttled (${error.message})`
+          : "unavailable PR evidence",
+      null,
+      code,
+    );
   } finally {
     search.audit(core, "pull-request", evidenceJobName);
   }

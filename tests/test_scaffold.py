@@ -164,7 +164,12 @@ jobs:
     assert f'name: "{PR_EVIDENCE_MARKER}"' in result.content
 
     parsed = yaml.safe_load(result.content)
-    assert parsed["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
+    assert parsed["permissions"] == {
+        "actions": "read",
+        "checks": "read",
+        "contents": "read",
+        "pull-requests": "read",
+    }
     plan_steps = parsed["jobs"]["plan"]["steps"]
     marker_steps = [step for step in plan_steps if step.get("name") == PR_EVIDENCE_MARKER]
     assert len(marker_steps) == 1
@@ -181,6 +186,7 @@ jobs:
     assert "reuse-no-lanes" not in suggestion_ids
     assert "reuse-ownership-marker" not in suggestion_ids
     assert "reuse-after-merge-permissions" not in suggestion_ids
+    assert "resolve-lane-evidence-permissions" not in suggestion_ids
 
 
 def test_evidence_reuse_quotes_yaml_special_job_names_and_rejects_invalid_lane_keys(

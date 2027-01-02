@@ -278,6 +278,7 @@ def _write_clean_repo(root: Path, *, with_lanes_config: bool = False) -> None:
         },
         "permissions": {
             "actions": "read",
+            "checks": "read",
             "contents": "read",
             "pull-requests": "read",
         },
@@ -484,7 +485,35 @@ jobs:
     assert rc == 1
     out = capsys.readouterr().out
     assert "reuse-after-merge-permissions" in out
+    assert "checks: read" in out
     assert "sticky-permissions" in out
+
+
+@pytest.mark.parametrize("reuse_after_merge", ["true", "false"])
+def test_check_repo_catches_missing_checks_read_on_resolve_lane_evidence(
+    tmp_path: Path,
+    reuse_after_merge: str,
+) -> None:
+    """INVARIANT: check-repo fails when resolve-lane-evidence runs with explicit permissions omitting checks: read."""
+    _write_clean_repo(tmp_path, with_lanes_config=True)
+    wf_path = tmp_path / ".github/workflows/ci.yml"
+    doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    del doc["permissions"]["checks"]
+    for step in doc["jobs"]["plan"]["steps"]:
+        if "resolve-lane-evidence" in str(step.get("uses", "")):
+            step["with"]["reuse-after-merge"] = reuse_after_merge
+    wf_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    report = check_repo(tmp_path)
+    assert not report.ok
+    expected_id = "reuse-after-merge-permissions" if reuse_after_merge == "true" else "resolve-lane-evidence-permissions"
+    matching = [item for item in report.failures if item.id == expected_id]
+    assert len(matching) == 1
+    assert "checks: read" in matching[0].message
+    assert any(
+        item.id == "workflow-adoption" and "checks: read" in item.message
+        for item in report.failures
+    )
 
 
 @pytest.mark.parametrize(

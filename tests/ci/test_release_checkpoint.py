@@ -3,6 +3,7 @@
 # gv:test-dependency: .github/workflows/ci.yml
 # gv:test-dependency: .github/workflows/release.yml
 # gv:test-dependency: .github/test-lanes.json
+# gv:test-dependency: actions/resolve-lane-evidence/decisions.cjs
 # gv:test-dependency: actions/resolve-lane-evidence/merged.cjs
 # gv:test-dependency: actions/resolve-lane-evidence/release_version.py
 # gv:test-dependency: actions/validation-gate/gate.cjs
@@ -54,6 +55,7 @@ def _seed_release_repo(repo: Path, *, root_source: str = "editable") -> str:
     """Create a real Git repo with the real release-metadata layout and action dependencies."""
     _git(repo, "init", "-q", "-b", "main")
     for rel in (
+        "actions/resolve-lane-evidence/decisions.cjs",
         "actions/resolve-lane-evidence/release_version.py",
         "actions/resolve-lane-evidence/merged.cjs",
         "actions/resolve-incremental-pr-base/search.cjs",

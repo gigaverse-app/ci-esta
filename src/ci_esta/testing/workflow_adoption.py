@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from ci_esta.adoption import find_reuse_after_merge_permission_gaps
+from ci_esta.adoption import find_resolve_lane_evidence_permission_gaps
 from ci_esta.testing.lane_inference import EXTENDS, resolve
 from ci_esta.testing.workflow_policy import (
     find_implicit_success_in_workflow,
@@ -88,15 +88,20 @@ def _check_workflow_wiring_invariants(workflow_name: str, parsed: dict[object, o
     if scope_issues:
         listed = "; ".join(f"{issue.job_id} ({issue.code}: {issue.detail})" for issue in scope_issues)
         raise ValueError(f"actions/release-scope wiring issues will force fail-closed fallback: {listed}")
-    reuse_permission_gaps = find_reuse_after_merge_permission_gaps(parsed)
-    if reuse_permission_gaps:
+    evidence_permission_gaps = find_resolve_lane_evidence_permission_gaps(parsed)
+    if evidence_permission_gaps:
         listed = "; ".join(
-            f"{job_id} (missing: {', '.join(f'{scope}: read' for scope in missing)})"
-            for job_id, missing in reuse_permission_gaps
+            f"{gap.job_id} (missing: {', '.join(f'{scope}: read' for scope in gap.missing)})"
+            for gap in evidence_permission_gaps
+        )
+        required_text = (
+            "actions: read, checks: read, and pull-requests: read"
+            if any(gap.uses_after_merge for gap in evidence_permission_gaps)
+            else "actions: read and checks: read"
         )
         raise ValueError(
-            f"resolve-lane-evidence with reuse-after-merge: 'true' is missing required permissions: {listed}. "
-            "Grant pull-requests: read and actions: read in the job's effective permissions"
+            f"resolve-lane-evidence is missing required permissions: {listed}. "
+            f"Grant {required_text} in the job's effective permissions"
         )
 
 

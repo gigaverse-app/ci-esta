@@ -205,3 +205,370 @@ test('a late workflow update cannot renew a stale job on a PR or default branch'
     assert.deepEqual(result.measuredLanes, []);
   }
 });
+
+test('classifyApiError distinguishes HTTP 403 permission denial from rate limiting and 429', () => {
+  const { classifyApiError } = require('../../actions/resolve-lane-evidence/decisions.cjs');
+
+  // Non-rate-limit 403 -> permission_denied (NOT rate_limited)
+  assert.equal(
+    classifyApiError(Object.assign(new Error('Resource not accessible by integration'), { status: 403 }), 'default_branch_api_error'),
+    'permission_denied',
+  );
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Resource not accessible by integration'), {
+        status: 403,
+        response: { headers: { 'x-ratelimit-remaining': '4999' } },
+      }),
+      'default_branch_api_error',
+    ),
+    'permission_denied',
+  );
+
+  // Actual rate-limit 403 via headers or message -> rate_limited
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Forbidden'), {
+        status: 403,
+        response: { headers: { 'x-ratelimit-remaining': '0' } },
+      }),
+      'default_branch_api_error',
+    ),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Forbidden'), {
+        status: 403,
+        response: { headers: { 'X-RateLimit-Remaining': '0' } },
+      }),
+      'default_branch_api_error',
+    ),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Forbidden'), {
+        status: 403,
+        response: { headers: { 'retry-after': '60' } },
+      }),
+      'default_branch_api_error',
+    ),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(Object.assign(new Error('API rate limit exceeded for installation'), { status: 403 }), 'default_branch_api_error'),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(Object.assign(new Error('You have exceeded a secondary rate limit'), { status: 403 }), 'default_branch_api_error'),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(Object.assign(new Error('Triggered an abuse detection mechanism'), { status: 403 }), 'default_branch_api_error'),
+    'rate_limited',
+  );
+
+  // HTTP 429 -> rate_limited
+  assert.equal(
+    classifyApiError(Object.assign(new Error('Too Many Requests'), { status: 429 }), 'default_branch_api_error'),
+    'rate_limited',
+  );
+
+  // Non-403/429 -> defaultCode or api_limit_exceeded
+  assert.equal(
+    classifyApiError(Object.assign(new Error('Internal Server Error'), { status: 500 }), 'default_branch_api_error'),
+    'default_branch_api_error',
+  );
+  assert.equal(
+    classifyApiError(new Error("Workflow search exceeds GitHub's 1,000-result completeness limit"), 'default_branch_api_error'),
+    'api_limit_exceeded',
+  );
+
+  // Wrapped response.status and top-level headers fallback when response.headers is empty
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Forbidden'), {
+        response: { status: 403, headers: {} },
+        headers: { 'x-ratelimit-remaining': '0' },
+      }),
+      'default_branch_api_error',
+    ),
+    'rate_limited',
+  );
+  assert.equal(
+    classifyApiError(
+      Object.assign(new Error('Resource not accessible by integration'), {
+        response: { status: 403, headers: {} },
+      }),
+      'default_branch_api_error',
+    ),
+    'permission_denied',
+  );
+});
+
+test('trustedPushProof classifies search.stopped 403 integration error as permission_denied rather than rate_limited', async () => {
+  const { evidenceSearch } = require('../../actions/resolve-incremental-pr-base/search.cjs');
+  const { trustedPushProof } = require('../../actions/resolve-lane-evidence/trusted.cjs');
+
+  const baseSha = 'a'.repeat(40);
+  const headSha = 'b'.repeat(40);
+  const receipt = `Validated inputs ${'c'.repeat(64)}`;
+  const context = {
+    runId: 999,
+    repo: { owner: 'o', repo: 'r' },
+    payload: { repository: { default_branch: 'main' } },
+  };
+  let pushReads = 0;
+  const github = strictGithub({
+    actions: {
+      getWorkflowRun: async () => ({ data: { id: 999, workflow_id: 55 } }),
+      listWorkflowRuns: async () => {
+        pushReads += 1;
+        return { data: { total_count: 0, workflow_runs: [] } };
+      },
+    },
+    checks: {
+      listForRef: async () => {
+        throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 });
+      },
+    },
+  });
+
+  const cache = new Map();
+  const search = evidenceSearch(github, context, cache);
+  await assert.rejects(() => search.checks(headSha), /Resource not accessible by integration/);
+  assert.ok(search.stopped, '403 should stop further optional discovery');
+
+  const diagnostics = [];
+  const proof = await trustedPushProof({
+    github,
+    context,
+    core: { info: () => {}, warning: () => {} },
+    jobName: 'Test suite',
+    receipt,
+    cache,
+    onDecision: (diag) => diagnostics.push(diag),
+  });
+  assert.equal(proof, null);
+  assert.equal(pushReads, 0, 'stopped search must not perform further default-branch reads');
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].reason_code, 'permission_denied');
+  assert.match(diagnostics[0].detail, /permission error.*Resource not accessible by integration/);
+
+  // Control: 403 with x-ratelimit-remaining: '0' still reports rate_limited.
+  const rateLimitCache = new Map();
+  const rateLimitGithub = strictGithub({
+    checks: {
+      listForRef: async () => {
+        throw Object.assign(new Error('API rate limit exceeded'), {
+          status: 403,
+          response: { headers: { 'x-ratelimit-remaining': '0' } },
+        });
+      },
+    },
+  });
+  const rlSearch = evidenceSearch(rateLimitGithub, context, rateLimitCache);
+  await assert.rejects(() => rlSearch.checks(baseSha), /API rate limit exceeded/);
+  const rlDiagnostics = [];
+  await trustedPushProof({
+    github: rateLimitGithub,
+    context,
+    core: { info: () => {}, warning: () => {} },
+    jobName: 'Test suite',
+    receipt,
+    cache: rateLimitCache,
+    onDecision: (diag) => rlDiagnostics.push(diag),
+  });
+  assert.equal(rlDiagnostics[0].reason_code, 'rate_limited');
+});
+
+test('checks.listForRef 403 fails closed with permission_denied mentioning checks: read', async () => {
+  const { resolveIncrementalPrBase } = require('../../actions/resolve-incremental-pr-base/resolve.cjs');
+  const { trustedPushProof } = require('../../actions/resolve-lane-evidence/trusted.cjs');
+
+  const baseSha = 'a'.repeat(40);
+  const headSha = 'b'.repeat(40);
+  const receipt = `Validated inputs ${'d'.repeat(64)}`;
+  const nowMs = Date.parse('2026-12-21T14:00:00Z');
+  const cache = new Map();
+  const warnings = [];
+  const context = {
+    runId: 999,
+    repo: { owner: 'o', repo: 'r' },
+    payload: { repository: { default_branch: 'main' } },
+  };
+  let pushReads = 0;
+  const github = strictGithub({
+    actions: {
+      getWorkflowRun: async () => ({ data: { id: 999, workflow_id: 55 } }),
+      listWorkflowRuns: async (args) => {
+        if (args.event === 'push') {
+          pushReads += 1;
+          return {
+            data: {
+              total_count: 1,
+              workflow_runs: [{
+                id: 300,
+                workflow_id: 55,
+                head_sha: headSha,
+                head_branch: 'main',
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                run_attempt: 1,
+                created_at: '2026-12-21T13:00:00Z',
+                updated_at: '2026-12-21T13:00:00Z',
+              }],
+            },
+          };
+        }
+        return { data: { total_count: 0, workflow_runs: [] } };
+      },
+      listJobsForWorkflowRun: async () => ({
+        data: {
+          jobs: [{
+            id: 3001,
+            name: 'Test suite',
+            conclusion: 'success',
+            completed_at: '2026-12-21T13:00:00Z',
+            steps: [{ name: receipt, conclusion: 'success' }],
+          }],
+        },
+      }),
+    },
+    checks: {
+      listForRef: async () => {
+        throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 });
+      },
+    },
+  });
+
+  const core = { info: () => {}, warning: (msg) => warnings.push(msg) };
+  const result = await resolveLanes({
+    lanes: { tests: 'Test suite' },
+    checkPr: true,
+    checkTrusted: true,
+    core,
+    nowMs,
+    prNumber: 42,
+    defaultBranch: 'main',
+    resolvePr: (jobName, onReuse, onDecision) => resolveIncrementalPrBase({
+      github,
+      context,
+      core,
+      evidenceCache: cache,
+      fallbackBaseSha: baseSha,
+      headSha,
+      headRef: 'feat/test',
+      pullRequestNumber: 42,
+      pullRequestCreatedAt: '2026-12-21T10:00:00Z',
+      evidenceJobName: jobName,
+      evidenceStepName: receipt,
+      sameHeadOnly: true,
+      maxAgeHours: 24,
+      nowMs,
+      onReuse,
+      onDecision,
+    }),
+    resolveTrusted: (jobName, onDecision) => trustedPushProof({
+      github,
+      context,
+      core,
+      jobName,
+      receipt,
+      nowMs,
+      cache,
+      onDecision,
+    }),
+  });
+
+  // Fail-closed invariant: never skip contradiction check and never fall through to default-branch reuse.
+  assert.deepEqual(result.reused, {});
+  assert.equal(pushReads, 0);
+  assert.equal(result.decisions.tests.reason_code, 'permission_denied');
+  assert.equal(result.decisions.tests.sources.pull_request.reason_code, 'permission_denied');
+  assert.equal(result.decisions.tests.sources.default_branch.reason_code, 'permission_denied');
+  assert.match(result.decisions.tests.reason, /checks: read/);
+  assert.ok(warnings.some((line) => /checks: read/.test(line)));
+});
+
+test('sameHeadFromCheckRuns recoverOwner 403 reports permission_denied rather than unverified_pr_ownership', async () => {
+  const { resolveIncrementalPrBase } = require('../../actions/resolve-incremental-pr-base/resolve.cjs');
+  const baseSha = 'a'.repeat(40);
+  const headSha = 'b'.repeat(40);
+  const receipt = `Validated inputs ${'e'.repeat(64)}`;
+  const nowMs = Date.parse('2026-12-21T14:00:00Z');
+  const github = strictGithub({
+    actions: {
+      getWorkflowRun: async ({ run_id }) => (run_id === 999
+        ? { data: { id: 999, workflow_id: 55 } }
+        : {
+            data: {
+              id: run_id,
+              workflow_id: 55,
+              status: 'completed',
+              conclusion: 'success',
+              event: 'pull_request',
+              head_branch: 'feat/test',
+              head_sha: headSha,
+              run_attempt: 1,
+              pull_requests: [],
+              updated_at: '2026-12-21T13:00:00Z',
+            },
+          }),
+      listWorkflowRuns: async () => ({ data: { total_count: 0, workflow_runs: [] } }),
+      listJobsForWorkflowRun: async () => {
+        throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 });
+      },
+    },
+    checks: {
+      listForRef: async () => ({
+        data: {
+          check_runs: [{
+            id: 1,
+            name: 'Test suite',
+            details_url: 'https://github.com/o/r/actions/runs/500/job/1',
+          }],
+        },
+      }),
+    },
+  });
+  const decisions = [];
+  const res = await resolveIncrementalPrBase({
+    github,
+    context: { runId: 999, repo: { owner: 'o', repo: 'r' }, payload: {} },
+    core: { info: () => {}, warning: () => {} },
+    fallbackBaseSha: baseSha,
+    headSha,
+    headRef: 'feat/test',
+    pullRequestNumber: 42,
+    pullRequestCreatedAt: '2026-12-21T10:00:00Z',
+    evidenceJobName: 'Test suite',
+    evidenceStepName: receipt,
+    sameHeadOnly: true,
+    maxAgeHours: 24,
+    nowMs,
+    onDecision: (diag) => decisions.push(diag),
+  });
+  assert.equal(res.reused, false);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].reason_code, 'permission_denied');
+});
+
+test('resolveLanes default-branch direct 403 emits permission_denied mentioning actions: read', async () => {
+  const warnings = [];
+  const result = await resolveLanes({
+    lanes: { tests: 'Test suite' },
+    checkPr: false,
+    checkTrusted: true,
+    core: { warning: (msg) => warnings.push(msg) },
+    resolveTrusted: async () => {
+      throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 });
+    },
+  });
+  assert.deepEqual(result.reused, {});
+  assert.equal(result.decisions.tests.reason_code, 'permission_denied');
+  assert.match(result.decisions.tests.reason, /actions: read/);
+  assert.ok(warnings.some((line) => /actions: read/.test(line)));
+});

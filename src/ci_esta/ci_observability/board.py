@@ -67,6 +67,7 @@ REASONS = {
     "revoked_by_older_rerun": "a rerun withdrew its earlier pass",
     "contradicted_pr_evidence": "it failed in a recent run of this pull request",
     "contradicted_default_branch": "it failed in a recent run of the default branch",
+    "permission_denied": "the workflow token lacked permission to search for an earlier pass",
     "rate_limited": "GitHub's rate limit stopped the search for an earlier pass",
     "api_limit_exceeded": "the search for an earlier pass reached its request limit",
     "job_inspection_limit": "the search for an earlier pass reached its job limit",

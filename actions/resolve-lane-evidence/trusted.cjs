@@ -1,6 +1,6 @@
 const {evidenceSearch, newestFirst} = require('../resolve-incremental-pr-base/search.cjs');
 const {receiptEvidence, classifyJobMiss} = require('../resolve-incremental-pr-base/resolve.cjs');
-const {DEFAULT_MAX_AGE_HOURS, MAX_BOUNDED_AGE_HOURS, ageHours} = require('./decisions.cjs');
+const {DEFAULT_MAX_AGE_HOURS, MAX_BOUNDED_AGE_HOURS, ageHours, classifyApiError} = require('./decisions.cjs');
 // Proof from the default branch's own push runs.
 //
 // A pull request's runs prove a lane only for that pull request. The default branch's
@@ -178,11 +178,14 @@ async function trustedPushProof({
   const search = evidenceSearch(github, context, cache, nowMs);
   if (!search.canSearch(jobName, receipt)) {
     const prior = search.refusal(jobName, receipt);
+    const stoppedCode = search.stopped ? classifyApiError(search.stopped, 'default_branch_api_error') : null;
     emit({
       checked: false,
-      reason_code: search.stopped ? 'rate_limited' : 'blocked_by_pr_refusal',
+      reason_code: stoppedCode || 'blocked_by_pr_refusal',
       detail: search.stopped
-        ? `discovery stopped after API error (${search.stopped.message})`
+        ? (stoppedCode === 'permission_denied'
+          ? `discovery stopped after permission error (${search.stopped.message})`
+          : `discovery stopped after API error (${search.stopped.message})`)
         : `blocked by earlier refusal (${prior?.reason || 'unavailable PR chronology'})`,
     });
     return null;

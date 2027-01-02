@@ -226,6 +226,15 @@ def test_an_unknown_reason_code_is_shown_and_not_translated() -> None:
         [*PASSED, job("Types", 60, 70, 80)], lanes=[lane("python", "Types", "brand_new_code")])
 
 
+def test_permission_denied_renders_token_permission_reason_not_rate_limit() -> None:
+    denied = visible(page([*PASSED, job("Types", 60, 70, 80)], lanes=[lane("python", "Types", "permission_denied")]))
+    assert "the workflow token lacked permission to search for an earlier pass" in denied
+    assert "rate limit" not in denied.lower()
+
+    throttled = visible(page([*PASSED, job("Types", 60, 70, 80)], lanes=[lane("python", "Types", "rate_limited")]))
+    assert "GitHub's rate limit stopped the search for an earlier pass" in throttled
+
+
 def test_the_checks_fold_does_not_call_a_rested_lane_not_run() -> None:
     sticky = page([*PASSED, job("Migrations", 60, conclusion="skipped"), job("Docs", 60, conclusion="skipped")],
                   lanes=[lane("migrations", "Migrations")])
