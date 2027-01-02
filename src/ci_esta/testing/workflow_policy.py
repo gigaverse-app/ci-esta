@@ -96,6 +96,7 @@ from ci_esta.workflow_contracts import (
     unwrap_expression,
 )
 from ci_esta.workflow_graph import job_needs
+from ci_esta.yaml_io import safe_load_yaml
 
 
 class _KeyedFinding(Protocol):
@@ -212,7 +213,7 @@ def find_base_branch_filtered_triggers(workflow_dir: Path) -> list[BaseBranchFil
     """Every pull-request trigger in ``workflow_dir`` that filters on the base branch."""
     filtered: list[BaseBranchFilteredTrigger] = []
     for path in require_workflow_files(workflow_dir):
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = safe_load_yaml(path.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
             continue
         for event, filter_key, patterns in _base_branch_filters(_triggers(document)):
@@ -376,7 +377,7 @@ def load_workflows(workflow_dir: Path) -> dict[str, WorkflowDocument]:
     documents: dict[str, WorkflowDocument] = {}
     for path in require_workflow_files(workflow_dir):
         try:
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            document = safe_load_yaml(path.read_text(encoding="utf-8"))
         except yaml.YAMLError as error:
             raise ValueError(f"{path.name}: cannot parse workflow: {error}") from error
         if isinstance(document, dict):

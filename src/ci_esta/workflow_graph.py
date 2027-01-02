@@ -20,6 +20,8 @@ import re
 import shlex
 import subprocess
 import tomllib
+from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cached_property
@@ -27,9 +29,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
-from selective_deps import DependencyDeclarationError, dependency_edges, file_of, is_declaration
+from selective_deps import DependencyDeclarationError, file_of, is_declaration
 
-from ci_esta.git import git, tracked_files
+from ci_esta.git import git, read_files_at_revision, tracked_files
+from ci_esta.testing.dependencies import cached_dependency_edges
+from ci_esta.yaml_io import safe_load_yaml
 
 #: `cd DIR && ...` or `cd DIR; ...` before a command.
 CHANGE_DIRECTORY = re.compile(r"^\s*cd\s+(['\"]?)([^'\"\s;&|]+)\1\s*(?:&&|;)\s*(.*)$")
@@ -424,14 +428,18 @@ def read_file(repo: Path, revision: str | None, path: str) -> str:
     return git(repo, "show", f"{revision}:{path}")
 
 
-def load_workflow(repo: Path, revision: str | None, path: str) -> dict[str, Any]:
+def _parse_workflow(text: str, revision: str | None, path: str) -> dict[str, Any]:
     try:
-        document = yaml.safe_load(read_file(repo, revision, path))
+        document = safe_load_yaml(text)
     except yaml.YAMLError as error:
         raise ValueError(f"{path} at {revision} contains invalid YAML") from error
     if not isinstance(document, dict) or not isinstance(document.get("jobs"), dict):
         raise ValueError(f"{path} at {revision} is not a workflow with a jobs mapping")
     return document
+
+
+def load_workflow(repo: Path, revision: str | None, path: str) -> dict[str, Any]:
+    return _parse_workflow(read_file(repo, revision, path), revision, path)
 
 
 def observes_completion(document: dict[str, Any]) -> bool:
@@ -470,8 +478,48 @@ def downstream_workflow_edit(before: dict[str, Any], after: dict[str, Any]) -> b
     return False
 
 
+_PRELOAD_BASENAMES = frozenset({
+    "action.yml",
+    "action.yaml",
+    "pyproject.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+})
+
+
 class WorkflowGraph:
     """The jobs of every workflow at one revision, or in the checkout (None), with the files each executes."""
+
+    _REVISION_CACHE_MAX = 16
+    _revision_cache: OrderedDict[tuple[Path, str], WorkflowGraph] = OrderedDict()
+
+    @classmethod
+    def clear_revision_cache(cls) -> None:
+        """Clear the bounded in-process cache of immutable revision graphs."""
+        cls._revision_cache.clear()
+
+    @classmethod
+    def for_revision(cls, repo: Path, revision: str | None) -> WorkflowGraph:
+        """Return a cached graph for an immutable Git revision (never caches checkout ``None``)."""
+        if revision is None:
+            return cls(repo, None)
+        try:
+            tree = git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{tree}}").strip()
+        except subprocess.CalledProcessError:
+            return cls(repo, revision)
+        resolved_repo = repo.resolve()
+        key = (resolved_repo, tree)
+        cached = cls._revision_cache.get(key)
+        if cached is not None:
+            cls._revision_cache.move_to_end(key)
+            return cached
+        graph = cls(resolved_repo, tree)
+        cls._revision_cache[key] = graph
+        if len(cls._revision_cache) > cls._REVISION_CACHE_MAX:
+            cls._revision_cache.popitem(last=False)
+        return graph
 
     def __init__(self, repo: Path, revision: str | None) -> None:
         self.repo = repo
@@ -482,33 +530,94 @@ class WorkflowGraph:
             listing = git(repo, "ls-tree", "-r", "-z", "--name-only", revision)
             self.files = {path for path in listing.split("\0") if path}
         self.directories = {str(parent) for path in self.files for parent in PurePosixPath(path).parents}
+        self._texts: dict[str, str | None] = {}
+        self._action_docs: dict[str, Any] = {}
+        self._script_package_kinds: dict[str, set[PackageKind]] = {}
         self.documents: dict[str, dict[str, Any]] = {}
         self.declarations: dict[str, set[str]] = {}
         #: Each local action's metadata and the commands its `runs` holds.
         self.action_texts: dict[str, list[str]] = {}
+        sorted_files = sorted(self.files)
+        workflow_paths = [path for path in sorted_files if is_workflow(path)]
+        self._declaration_paths = [path for path in sorted_files if is_declaration(path)]
+        static_paths = [
+            *workflow_paths,
+            *self._declaration_paths,
+            *(path for path in sorted_files if PurePosixPath(path).name in _PRELOAD_BASENAMES),
+        ]
+        self._preload(static_paths)
         #: The repository's console scripts (`[project.scripts]`), name to module.
         self.scripts = self.console_scripts()
+        self._script_patterns = [
+            (re.compile(rf"(?:^|[\s;&|(`'\"]){re.escape(name)}(?=[\s;&|)`'\"]|$)", re.MULTILINE), module)
+            for name, module in self.scripts.items()
+        ]
+        for path in workflow_paths:
+            self.documents[path] = self._load_workflow(path)
+        # Preload likely referenced repository files across all workflows and local actions in one batch.
+        referenced_candidates: list[str] = []
+        for path in static_paths:
+            if not (is_workflow(path) or PurePosixPath(path).name in {"action.yml", "action.yaml"}):
+                continue
+            text = self._texts.get(path)
+            if not text:
+                continue
+            for token in PATH_TOKEN.findall(text):
+                candidate = token.removeprefix("./").rstrip(".,")
+                if candidate in self.files and candidate not in self._texts:
+                    referenced_candidates.append(candidate)
+        self._preload(referenced_candidates)
         self.jobs: dict[tuple[str, str], Job] = {}
-        for path in sorted(self.files):
-            if is_workflow(path):
-                document = load_workflow(self.repo, self.revision, path)
-                self.documents[path] = document
-                for name, job in document["jobs"].items():
-                    self.jobs[(path, str(name))] = self.describe(document, job)
-                # The planner is the job whose `lanes` output other jobs read, or that declares one; using a
-                # planning action to test it (a smoke job) does not make a job the planner.
-                read = {match for text in strings(document["jobs"]) for match in PLANNER_REFERENCE.findall(text)}
-                for name, job in document["jobs"].items():
-                    outputs = job.get("outputs") if isinstance(job, dict) else None
-                    if str(name) in read or (isinstance(outputs, dict) and "lanes" in outputs):
-                        self.jobs[(path, str(name))].lanes = {ALL}
-                        self.jobs[(path, str(name))].job_lanes = {ALL}
+        for path in workflow_paths:
+            document = self.documents[path]
+            for name, job in document["jobs"].items():
+                self.jobs[(path, str(name))] = self.describe(document, job)
+            # The planner is the job whose `lanes` output other jobs read, or that declares one; using a
+            # planning action to test it (a smoke job) does not make a job the planner.
+            read = {match for text in strings(document["jobs"]) for match in PLANNER_REFERENCE.findall(text)}
+            for name, job in document["jobs"].items():
+                outputs = job.get("outputs") if isinstance(job, dict) else None
+                if str(name) in read or (isinstance(outputs, dict) and "lanes" in outputs):
+                    self.jobs[(path, str(name))].lanes = {ALL}
+                    self.jobs[(path, str(name))].job_lanes = {ALL}
+
+    def _preload(self, paths: Iterable[str]) -> None:
+        missing = [path for path in dict.fromkeys(paths) if path not in self._texts and path in self.files]
+        if not missing:
+            return
+        if self.revision is None:
+            for path in missing:
+                try:
+                    self._texts[path] = (self.repo / path).read_text(encoding="utf-8", errors="surrogateescape")
+                except OSError:
+                    self._texts[path] = None
+            return
+        self._texts.update(read_files_at_revision(self.repo, self.revision, missing))
+
+    def _load_workflow(self, path: str) -> dict[str, Any]:
+        text = self.text(path)
+        if text is None:
+            if self.revision is None:
+                raise FileNotFoundError(self.repo / path)
+            raise subprocess.CalledProcessError(128, ["git", "show", f"{self.revision}:{path}"])
+        return _parse_workflow(text, self.revision, path)
+
+    def _load_action_doc(self, metadata: str) -> Any:
+        if metadata not in self._action_docs:
+            self._action_docs[metadata] = safe_load_yaml(self.text(metadata) or "") or {}
+        return self._action_docs[metadata]
 
     def text(self, path: str) -> str | None:
-        try:
-            return read_file(self.repo, self.revision, path)
-        except (OSError, subprocess.CalledProcessError):
+        if path in self._texts:
+            return self._texts[path]
+        if self.revision is not None and path not in self.files:
             return None
+        try:
+            content: str | None = read_file(self.repo, self.revision, path)
+        except (OSError, subprocess.CalledProcessError):
+            content = None
+        self._texts[path] = content
+        return content
 
     def describe(self, document: dict[str, Any], job: Any, seen: set[str] | None = None) -> Job:
         texts = strings(job)
@@ -585,9 +694,10 @@ class WorkflowGraph:
         for path in sorted(inputs):
             if is_workflow(path) or not (text := self.text(path)) or not _is_script(path, text):
                 continue
-            lines = _script_lines(path, text)
-            package_kinds |= _package_kinds(lines, already_filtered=True)
-            if _is_shell_script(path, text):
+            kinds = self._cached_script_package_kinds(path, text)
+            package_kinds |= kinds
+            if _is_shell_script(path, text) and (PackageKind.NODE in kinds or "pack" in text or "publish" in text):
+                lines = _script_lines(path, text)
                 for line, line_dir, line_dynamic in _shell_lines("\n".join(lines), script_dirs.get(path)):
                     if not line_dynamic and NODE_PACKAGE_COMMANDS.search(line):
                         node_package_dirs |= _node_pack_targets(line, line_dir, self.directories)
@@ -624,6 +734,7 @@ class WorkflowGraph:
                 for path in sorted(self.files)
                 if posixpath.basename(path) == "package.json" and "node_modules/" not in path
             ]
+        self._preload(manifests)
         found_kinds: set[PackageKind] = set()
         found_inputs: set[str] = set()
         for manifest in manifests:
@@ -641,7 +752,7 @@ class WorkflowGraph:
                 found_kinds |= _package_kinds([command])
                 for ref in sorted(self.references([command], set(seen), working_dir=manifest_dir)):
                     if not is_workflow(ref) and (text := self.text(ref)) and _is_script(ref, text):
-                        found_kinds |= _package_kinds(_script_lines(ref, text), already_filtered=True)
+                        found_kinds |= self._cached_script_package_kinds(ref, text)
             pending = [name for name in NODE_LIFECYCLE_SCRIPTS if isinstance(scripts.get(name), str)]
             visited: set[str] = set()
             while pending:
@@ -670,11 +781,21 @@ class WorkflowGraph:
                 found[str(name)] = str(target).split(":", 1)[0].strip()
         return found
 
+    def _cached_script_package_kinds(self, path: str, text: str) -> set[PackageKind]:
+        cached = self._script_package_kinds.get(path)
+        if cached is None:
+            # Skip AST/comment filtering when no packaging command appears anywhere in the raw text.
+            if not any(pattern.search(text) for pattern in PACKAGE_COMMANDS.values()):
+                cached = set()
+            else:
+                cached = _package_kinds(_script_lines(path, text), already_filtered=True)
+            self._script_package_kinds[path] = cached
+        return cached
+
     def modules(self, commands: list[str]) -> set[str]:
         """Python modules `commands` run: `python -m X`, or a console script of this repository."""
         found = {match for text in commands for match in (*PYTHON_MODULE.findall(text), *DOTTED_NAME.findall(text))}
-        for name, module in self.scripts.items():
-            script = re.compile(rf"(?:^|[\s;&|(`'\"]){re.escape(name)}(?=[\s;&|)`'\"]|$)", re.MULTILINE)
+        for script, module in self._script_patterns:
             if any(script.search(text) for text in commands):
                 found.add(module)
         return found
@@ -752,7 +873,7 @@ class WorkflowGraph:
         )
         if metadata is None:
             return []
-        document = yaml.safe_load(self.text(metadata) or "") or {}
+        document = self._load_action_doc(metadata)
         if not isinstance(document, dict):
             return []
         declared = document.get("inputs") if isinstance(document.get("inputs"), dict) else {}
@@ -776,13 +897,15 @@ class WorkflowGraph:
 
     @cached_property
     def manifest_edges(self) -> dict[str, set[str]]:
+        if not self._declaration_paths:
+            return {}
         manifests = {}
-        for path in sorted(path for path in self.files if is_declaration(path)):
+        for path in self._declaration_paths:
             source = self.text(path)
             if source is None:
                 raise DependencyDeclarationError(f"{self.revision}:{path}: cannot read dependency declaration")
             manifests[path] = source.encode("utf-8", errors="surrogateescape")
-        return dependency_edges(manifests, self.files, revision=self.revision)
+        return cached_dependency_edges(manifests, self.files, revision=self.revision)
 
     def direct_declarations(self, path: str) -> set[str]:
         """Read each file's direct edges once, even when several jobs reach it."""
@@ -804,13 +927,18 @@ class WorkflowGraph:
         contents: set[str] = set()
         pending = [path for path in inputs if not is_workflow(path)]
         while pending:
-            node = pending.pop()
-            path = file_of(node)
-            if path != node:
-                contents.add(path)
-            elif path not in imports:
-                imports.add(path)
-                pending.extend(self.direct_declarations(path))
+            wave: list[str] = []
+            for node in pending:
+                path = file_of(node)
+                if path != node:
+                    contents.add(path)
+                elif path not in imports:
+                    imports.add(path)
+                    wave.append(path)
+            if not wave:
+                break
+            self._preload(path for path in wave if path not in self.declarations)
+            pending = [dep for path in wave for dep in self.direct_declarations(path)]
         return imports, contents
 
     def action(self, directory: str, seen: set[str]) -> set[str]:
@@ -818,7 +946,7 @@ class WorkflowGraph:
         for name in ("action.yml", "action.yaml"):
             metadata = inside(directory, name)
             if metadata in self.files:
-                document = yaml.safe_load(self.text(metadata) or "") or {}
+                document = self._load_action_doc(metadata)
                 runs = document.get("runs", {}) if isinstance(document, dict) else {}
                 texts = [*strings(runs), *expanded_runs(runs)]
                 entry_points = [
@@ -837,7 +965,7 @@ class WorkflowGraph:
 
     def reusable(self, path: str, seen: set[str]) -> tuple[set[str], set[str], set[PackageKind], set[str]]:
         """A called workflow's own executed files and package metadata; its jobs run inside the caller's job."""
-        document = self.documents.get(path) or load_workflow(self.repo, self.revision, path)
+        document = self.documents.get(path) or self._load_workflow(path)
         jobs = [self.describe(document, job, seen) for job in document["jobs"].values()]
         return (
             set().union(*(job.inputs for job in jobs)),

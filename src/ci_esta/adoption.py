@@ -37,6 +37,7 @@ from ci_esta.workflow_contracts import (
 )
 from ci_esta.workflow_graph import WorkflowGraph, matrix_combinations, prerequisites
 from ci_esta.workflow_waste import workflow_waste
+from ci_esta.yaml_io import safe_load_yaml
 
 Scalar = str | bool | int | float | None
 GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/tutorials/adoption-checklist/"
@@ -866,7 +867,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
         source = path.relative_to(root).as_posix()
         report.files.append(source)
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = safe_load_yaml(path.read_text(encoding="utf-8"))
             parsed = _Source.model_validate(raw)
         except (OSError, ValueError, yaml.YAMLError, ValidationError):
             report.limitations.append(f"Could not inspect {source}; review it manually")
@@ -1180,7 +1181,7 @@ def _apply_reviews(root: Path, report: AdoptionReport) -> None:
     if not path.is_file():
         return
     try:
-        decisions = ReviewedFile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")) or {}).reviewed
+        decisions = ReviewedFile.model_validate(safe_load_yaml(path.read_text(encoding="utf-8")) or {}).reviewed
     except (yaml.YAMLError, ValidationError) as error:
         raise ValueError(f"{REVIEWED_FILE}: {error}") from error
     open_items = []
