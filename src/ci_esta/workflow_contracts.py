@@ -8,11 +8,16 @@ Single source of truth for:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Literal
 
+from ci_esta.resources import load_per_lane_inputs, validate_input_paths
+
 CI_ESTA_REPO = "gigaverse-app/ci-esta"
+_ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 
 #: Workflow YAML template for the PR ownership marker step emitted by PR runs.
 PR_EVIDENCE_STEP_TEMPLATE = (
@@ -191,3 +196,142 @@ def split_top_level_operator(expr: str, operator: Literal["&&", "||"]) -> list[s
         start = pos + 2
     clauses.extend(split_top_level_operator(text[start:], operator))
     return clauses
+
+
+def job_env_map(workflow: Mapping[object, object], job: Mapping[object, object]) -> dict[str, object]:
+    """Merge workflow-level and job-level ``env`` maps into a string-keyed dictionary."""
+    workflow_env = workflow.get("env") if isinstance(workflow.get("env"), Mapping) else {}
+    job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+    return {
+        **{str(k): v for k, v in workflow_env.items()},
+        **{str(k): v for k, v in job_env.items()},
+    }
+
+
+def resolve_static_input_text(value: object, environment: Mapping[str, object]) -> tuple[str | None, bool]:
+    """Return ``(text, is_dynamic)`` for a workflow input or ``${{ env.NAME }}`` reference."""
+    if value is None:
+        return None, False
+    text = str(value).strip()
+    if not text:
+        return None, False
+    env_match = _ENV_REFERENCE.match(text)
+    if env_match is not None:
+        env_value = environment.get(env_match.group(1))
+        if env_value is None:
+            return None, True
+        text = str(env_value).strip()
+        if not text:
+            return None, False
+    if "${{" in text:
+        return None, True
+    return text, False
+
+
+def parse_static_json_map(
+    value: object, environment: Mapping[str, object], label: str
+) -> tuple[dict[str, object] | None, bool, str | None]:
+    """Return ``(mapping, is_dynamic, error)`` for a literal JSON object or ``${{ env.NAME }}``."""
+    if isinstance(value, Mapping):
+        return {str(k): v for k, v in value.items()}, False, None
+    text, is_dynamic = resolve_static_input_text(value, environment)
+    if text is None:
+        return None, is_dynamic, None
+    try:
+        parsed = json.loads(text)
+    except ValueError as error:
+        return None, False, f"{label}: invalid JSON ({error})"
+    if not isinstance(parsed, dict):
+        return None, False, f"{label}: expected a JSON object"
+    return {str(k): v for k, v in parsed.items()}, False, None
+
+
+def parse_static_input_paths(
+    value: object, environment: Mapping[str, object]
+) -> tuple[tuple[str, ...], bool, str | None]:
+    """Return ``(paths, is_dynamic, error)`` for a literal ``input-paths`` JSON array or ``${{ env.NAME }}``."""
+    if isinstance(value, list):
+        source: object = value
+    else:
+        text, is_dynamic = resolve_static_input_text(value, environment)
+        if text is None:
+            return (), is_dynamic, None
+        source = text
+    try:
+        validated = validate_input_paths(source, label="input-paths")
+    except ValueError as error:
+        return (), False, f"input-paths: {error}"
+    return validated, False, None
+
+
+def load_repo_lanes_config(
+    root: Path, config_text: str
+) -> tuple[str | None, object | None, Literal["invalid_path", "file", "schema"] | None, str | None]:
+    """Validate, resolve inside ``root``, and parse a literal ``lanes-config`` file.
+
+    Returns ``(normalized_path, parsed_config, error_kind, error_message)``.
+    """
+    per_lane = load_per_lane_inputs()
+    try:
+        normalized_path = per_lane.validate_config_path(config_text)
+    except ValueError as error:
+        return None, None, "invalid_path", str(error)
+
+    config_file = root / normalized_path
+    resolved_file = config_file.resolve()
+    if config_file.is_symlink() or not resolved_file.is_relative_to(root) or not config_file.is_file():
+        reason = (
+            "must be a regular file, not a symlink"
+            if config_file.is_symlink()
+            else "does not exist as a file in the repository"
+        )
+        return normalized_path, None, "file", reason
+
+    try:
+        raw_text = config_file.read_text(encoding="utf-8")
+        parsed_config = per_lane.parse_lanes_config(raw_text)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return normalized_path, None, "schema", str(error)
+
+    return normalized_path, parsed_config, None, None
+
+
+def active_resolve_lane_evidence_steps(
+    job: Mapping[object, object],
+    *,
+    include_disabled: bool = False,
+) -> list[dict[object, object]]:
+    """Return ``resolve-lane-evidence`` steps in ``job`` (excluding static ``allow-reuse: 'false'`` by default)."""
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return []
+    matched: list[dict[object, object]] = []
+    for step in steps:
+        if not isinstance(step, dict) or not is_ci_esta_action(step.get("uses"), "resolve-lane-evidence"):
+            continue
+        if not include_disabled:
+            inputs = step.get("with")
+            if isinstance(inputs, Mapping) and str(inputs.get("allow-reuse", "")).strip().lower() == "false":
+                continue
+        matched.append(step)
+    return matched
+
+
+def iter_resolve_lane_evidence_steps(
+    workflow: Mapping[object, object],
+    *,
+    include_disabled: bool = False,
+) -> Iterator[tuple[str, dict[object, object], dict[object, object], dict[str, object]]]:
+    """Yield ``(job_id, job, step, env_map)`` for ``resolve-lane-evidence`` steps in ``workflow``.
+
+    When ``include_disabled`` is ``False`` (default), skips steps with static ``allow-reuse: 'false'``.
+    """
+    raw_jobs = workflow.get("jobs")
+    if not isinstance(raw_jobs, Mapping):
+        return
+    for raw_job_id, job in raw_jobs.items():
+        if not isinstance(job, dict):
+            continue
+        env_map = job_env_map(workflow, job)
+        for step in active_resolve_lane_evidence_steps(job, include_disabled=include_disabled):
+            yield str(raw_job_id), job, step, env_map

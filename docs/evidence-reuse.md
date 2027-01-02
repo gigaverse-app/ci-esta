@@ -4,6 +4,16 @@ See the [selection and evidence policy](test-selection-policy.md) for the scenar
 
 A skipped job is not proof that its work passed. CI-esta reuses a lane only when a prior successful job carries a matching completion receipt. The receipt binds the tested inputs, the execution context and a receipt-format version. It does not bind CI-esta's own code: a CI-esta release does not make an earlier pass of your inputs untrue, so `v1` moving keeps your proof. A change in what a receipt means bumps the format and retires old receipts. An unavailable API or uncertain proof runs more work.
 
+## Lane selection vs. lane reuse
+
+PR sticky reports distinguish three different ways CI avoids redundant work. Confusing them makes Push #1 look broken when it is working as designed:
+
+| Mechanism | Shown as | When it fires | What it proves |
+| --- | --- | --- | --- |
+| **Lane selection** (`plan-work` / `plan-lanes`) | **Skipped** | Push #1+ whenever a lane's inputs are untouched by the PR diff | The diff does not reach that lane; affected lanes still run fresh (`0 reused` on Push #1 is expected!) |
+| **Lane reuse** (`resolve-lane-evidence`) | **Rested / Reused** | Push #2+ after editing an unrelated lane (with per-lane `lanes-config`), rebases/recreated merges with unchanged inputs, or retries after another lane failed | A prior passing run of that lane already proved the exact same declared inputs with a matching completion receipt |
+| **Post-merge default-branch reuse** (`reuse-after-merge: 'true'`) | **Rested / Reused** on `push` to `main` | First-attempt push to the default branch after merging a passing PR | The merged PR's passing lane receipts already proved the exact landed inputs (requires the YAML-quoted `PR evidence #...` marker and `pull-requests: read`) |
+
 ## Use the whole tree, and usually stop there
 
 Bind the whole tree. The job then rests when the same code comes back: a retry on a new
@@ -159,6 +169,98 @@ execute fresh without reuse (with `invalid_lanes_config`, `missing_lanes_config`
 in `decisions`).
 
 CI-esta cannot infer external dependencies, changed services, floating container tags, changed secrets or an incomplete input declaration. Use whole-tree identity unless you can audit the narrower set. Pin external inputs and keep scheduled full runs for state outside Git. An identical Git identity is evidence of identical declared inputs, not proof that the universe is unchanged.
+
+### Guarding lane-input scoping and receipts
+
+`ci-esta adoption`, `ci-esta doctor`, and `ci-esta check-repo` catch three common multi-lane evidence mistakes statically before they silently reduce reuse to 0%:
+
+#### 1. `coarse-lane-inputs` (advisory)
+
+Fires when `resolve-lane-evidence` declares two or more independent lanes with one shared `input-paths` array (and no `lanes-config` or `lane-input-paths`), because editing any file in lane A invalidates lanes B..N.
+
+**Before (cross-lane invalidation):**
+
+```yaml
+- id: evidence
+  uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
+  with:
+    lanes: '{"backend":"Backend","frontend":"Frontend","docker":"Docker"}'
+    input-paths: '["backend","frontend","Dockerfile",".github/workflows/ci.yml"]'
+```
+
+**After (independent per-lane receipts):**
+
+```yaml
+- id: evidence
+  uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
+  with:
+    lanes: '{"backend":"Backend","frontend":"Frontend","docker":"Docker"}'
+    lanes-config: .github/ci-lanes.json
+```
+
+Verify the lane config against real history before merging:
+
+```bash
+ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict
+```
+
+#### 2. `overbroad-global-inputs` (advisory)
+
+Fires when `global_inputs` in `lanes-config` (or inline global `input-paths` in per-lane mode) includes catch-all CI/repo globs (`.github/**`, `.github`, `**`) or pure documentation paths (`README.md`, `CHANGELOG.md`, `docs/**`, `documentation/**`, `*.md`, `**/*.md`). Putting `.github/**` in `global_inputs` makes edits to `observe-ci.yml` or `dependabot.yml` invalidate every build lane; putting `README.md` or `docs/**` there makes docs-only PRs run every OS and Docker lane.
+
+**Before:**
+
+```json
+{
+  "global_inputs": [".github/**", "README.md", "docs/**"],
+  "lanes": {
+    "package": { "inputs": ["pyproject.toml", "src/**"] },
+    "docker": { "inputs": ["Dockerfile", "src/**"] }
+  }
+}
+```
+
+**After (narrow globals; docs only in lanes that actually read them):**
+
+```json
+{
+  "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+  "lanes": {
+    "package": { "inputs": ["pyproject.toml", "README.md", "src/**"] },
+    "docker": { "inputs": ["Dockerfile", "src/**"] }
+  }
+}
+```
+
+Before moving `README.md` or `docs/**` out of `global_inputs`, grep tests, packaging metadata, and linters to confirm which specific lanes read them.
+
+#### 3. `per-lane-receipt-mismatch` (blocking in `check-repo`, high in `doctor`)
+
+In per-lane mode with multiple distinct lanes, `resolve-lane-evidence` populates plural `outputs.receipts` and leaves singular `outputs.receipt` empty (`''`). If the planner still exports `steps.evidence.outputs.receipt` or a lane job still reads `needs.plan.outputs.receipt`, every lane records an empty receipt and reuse is silently 0%.
+
+**Before (silent 0% reuse):**
+
+```yaml
+# Planner job outputs:
+outputs:
+  receipt: ${{ steps.evidence.outputs.receipt || '' }}
+# Lane completion step:
+- name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+  run: 'true'
+```
+
+**After:**
+
+```yaml
+# Planner job outputs:
+outputs:
+  receipts: ${{ steps.evidence.outputs.receipts || '{}' }}
+# Lane completion step (replace `<lane>` with the lane key):
+- name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').docker || 'Uncached validation completed' }}
+  run: 'true'
+```
+
+Run `ci-esta add evidence-reuse --root .` to generate a ready-to-use per-lane snippet with `lanes-config`, plural `receipts`, required read permissions, and a double-quoted `PR evidence #...` ownership marker.
 
 ## Reuse policy
 

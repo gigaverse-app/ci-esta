@@ -6,8 +6,9 @@ Invariants enforced in this module:
   `cancel-in-progress: false` (enforced by `_observer_concurrency()`), so `adoption.py`
   emits zero `sticky-concurrency` warnings.
 - I2 (PR evidence marker YAML safety): Generated `evidence-reuse` YAML double-quotes
-  `name: "PR evidence #${{ ... }}"` (enforced by `_evidence_reuse_snippet()`), so `#`
-  is never parsed as a YAML comment.
+  `name: "PR evidence #${{ ... }}"` (enforced by `_render_evidence_reuse()`), so `#`
+  is never parsed as a YAML comment, and defaults to per-lane `lanes-config` + `receipts`
+  with narrow `global_inputs` guidance so multi-lane reuse works out of the box.
 - I3 (no silent overwrite): `write_scaffold()` uses exclusive creation (`open(..., "x")`)
   unless `force=True`, refusing to clobber existing files.
 - I4 (DRY checkpoint generation): `weekly-checkpoint` delegates directly to
@@ -203,10 +204,20 @@ def _render_observer(
 
 
 def _render_evidence_reuse(lanes: dict[str, str]) -> str:
-    """Build a YAML-safe `resolve-lane-evidence@v1` snippet (Invariant I2)."""
+    """Build a YAML-safe per-lane `resolve-lane-evidence@v1` snippet (Invariant I2)."""
     lanes_json = _yaml_single_quote(json.dumps(lanes, separators=(",", ":")))
-    first_key, first_name = next(iter(lanes.items()))
+    starter_config = {
+        "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+        "lanes": {key: {"inputs": [f"path/to/{key}/**"]} for key in lanes},
+    }
+    config_comment_lines = [
+        "# Create .github/ci-lanes.json with narrow global_inputs (avoid '.github/**' or docs/README.md):",
+        *(f"#   {line}" for line in json.dumps(starter_config, indent=2).splitlines()),
+        "# Before merging, verify zero hidden historical failures with:",
+        "#   ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict",
+    ]
     lines = [
+        *config_comment_lines,
         "permissions:",
         "  actions: read",
         "  checks: read",
@@ -219,7 +230,7 @@ def _render_evidence_reuse(lanes: dict[str, str]) -> str:
         "    runs-on: ubuntu-latest",
         "    timeout-minutes: 5",
         "    outputs:",
-        "      receipt: ${{ steps.evidence.outputs.receipt || '' }}",
+        "      receipts: ${{ steps.evidence.outputs.receipts || '{}' }}",
         "      reused: ${{ steps.evidence.outputs.reused || '{}' }}",
         "    steps:",
         "      - uses: actions/checkout@v7",
@@ -233,23 +244,24 @@ def _render_evidence_reuse(lanes: dict[str, str]) -> str:
         "        with:",
         "          planner-job: Evidence plan",
         f"          lanes: {lanes_json}",
+        "          lanes-config: .github/ci-lanes.json",
         "          reuse-after-merge: 'true'",
-        "          # Replace with the complete repository-relative inputs for your lanes,",
-        "          # or set reuse-after-merge: 'false' for whole-tree PR reuse.",
-        "          input-paths: '[\"src\",\"tests\",\".github/workflows\"]'",
-        "",
-        f"  {first_key}:",
-        f"    name: {_yaml_display_scalar(first_name)}",
-        "    needs: plan",
-        f"    if: ${{{{ !cancelled() && (needs.plan.result != 'success' || !fromJSON(needs.plan.outputs.reused || '{{}}').{first_key}) }}}}",
-        "    runs-on: ubuntu-latest",
-        "    timeout-minutes: 20",
-        "    steps:",
-        "      - uses: actions/checkout@v7",
-        "      # Run your lane's checks here before recording the completion receipt.",
-        "      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}",
-        "        run: 'true'",
     ]
+    for lane_key, lane_name in lanes.items():
+        lines.extend([
+            "",
+            f"  {lane_key}:",
+            f"    name: {_yaml_display_scalar(lane_name)}",
+            "    needs: plan",
+            f"    if: ${{{{ !cancelled() && (needs.plan.result != 'success' || !fromJSON(needs.plan.outputs.reused || '{{}}').{lane_key}) }}}}",
+            "    runs-on: ubuntu-latest",
+            "    timeout-minutes: 20",
+            "    steps:",
+            "      - uses: actions/checkout@v7",
+            "      # Run your lane's checks here before recording the completion receipt.",
+            f"      - name: ${{{{ fromJSON(needs.plan.outputs.receipts || '{{}}').{lane_key} || 'Uncached validation completed' }}}}",
+            "        run: 'true'",
+        ])
     return "\n".join(lines) + "\n"
 
 
@@ -331,6 +343,11 @@ def generate(
             feature=feature,
             content=_render_evidence_reuse(resolved_lanes),
             default_path=None,
+            notes=[
+                "Create .github/ci-lanes.json with narrow global_inputs and per-lane inputs, then verify with "
+                "`ci-esta replay --root . --history runs.jsonl --lanes-config .github/ci-lanes.json --strict` "
+                "and `ci-esta check-repo --root . --strict`."
+            ],
         )
 
     if feature is Feature.LINT_CI_CODE:

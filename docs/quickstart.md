@@ -74,9 +74,13 @@ its alias `ci-esta add <feature>`:
   `--gate`. Defaults to `--sticky` (`post-sticky: 'true'` and
   `pull-requests: write`); pass `--no-sticky` for summary-only reporting
   (`post-sticky: 'false'` and `pull-requests: read`).
-- `ci-esta add evidence-reuse` — prints a copy-paste YAML snippet for
-  `resolve-lane-evidence@v1` with read-only permissions and a properly
-  YAML-quoted `PR evidence #...` ownership marker step.
+- `ci-esta add evidence-reuse` — prints a copy-paste per-lane YAML snippet for
+  `resolve-lane-evidence@v1` using `lanes-config: .github/ci-lanes.json`, plural
+  `outputs.receipts`, narrow `global_inputs` guidance, required read permissions,
+  a properly YAML-quoted `PR evidence #...` ownership marker step, and the
+  `ci-esta replay --strict` verification command. See
+  [Lane selection vs. lane reuse](evidence-reuse.md#lane-selection-vs-lane-reuse)
+  for how skipped lanes, rested lanes, and post-merge reuse differ on PR stickies.
 - `ci-esta add lint-ci-code` — prints a `collect-ci-changes@v1` +
   `lint-ci-code@v1` job snippet.
 - `ci-esta add measure-runner-cpu` — prints the `measure-runner-cpu@v1` step
