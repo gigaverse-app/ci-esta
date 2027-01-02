@@ -278,16 +278,10 @@ def cargo_lane_reasons(
     # own tests do not run in the parent workspace) and revisit every remaining named manifest.
     covered_manifests = _member_manifests(workspace)
     cargo_owner_lanes = set(reasons) | (effective_claimants & set(lanes))
-    for extra_manifest in named_manifests[1:]:
-        if extra_manifest in covered_manifests:
-            continue
-        extra_lanes = {
-            name: lane
-            for name, lane in lanes.items()
-            if _lane_names_manifest(repo, name, lane, extra_manifest, all_set, cmd_map)
-        }
-        if not extra_lanes:
-            continue
+
+    def evaluate_extra(extra_manifest: str, extra_lanes: dict[str, Lane]) -> None:
+        if extra_manifest in covered_manifests or not extra_lanes:
+            return
         extra_ws, extra_reasons = _evaluate_workspace_lanes(
             repo,
             extra_manifest,
@@ -302,16 +296,56 @@ def cargo_lane_reasons(
             claimants=effective_claimants & set(extra_lanes),
         )
         if extra_ws is not None:
-            covered_manifests |= _member_manifests(extra_ws)
-        cargo_owner_lanes |= set(extra_reasons)
+            covered_manifests.update(_member_manifests(extra_ws))
+        cargo_owner_lanes.update(extra_reasons)
         _merge_reasons(reasons, extra_reasons)
+
+    for extra_manifest in named_manifests[1:]:
+        evaluate_extra(
+            extra_manifest,
+            {
+                name: lane
+                for name, lane in lanes.items()
+                if _lane_names_manifest(repo, name, lane, extra_manifest, all_set, cmd_map)
+            },
+        )
+
+    # If a Cargo claimant's root contains nested manifest(s) but no manifest from any already
+    # evaluated workspace (e.g. `roots: ["tools"]` over excluded `tools/fuzz/Cargo.toml`),
+    # evaluate its top-level nested manifest(s) so upstream path-dependency edits are caught.
+    # Roots that already contain a covered workspace member skip unmentioned test fixtures.
+    from pytest_selective.impact_graph import within
+
+    parent_root_manifests: dict[str, dict[str, Lane]] = {}
+    for name, lane in lanes.items():
+        if name not in effective_claimants:
+            continue
+        for root in lane.roots:
+            if any(within(covered, root) for covered in covered_manifests):
+                continue
+            nested_under_root = [
+                manifest
+                for manifest in all_manifests
+                if manifest not in covered_manifests and within(manifest, root)
+            ]
+            top_nested = [
+                manifest
+                for manifest in nested_under_root
+                if not any(
+                    other != manifest and within(manifest, _manifest_dir(other))
+                    for other in nested_under_root
+                )
+            ]
+            for manifest in top_nested:
+                parent_root_manifests.setdefault(manifest, {})[name] = lane
+
+    for extra_manifest in sorted(parent_root_manifests, key=lambda path: (path.count("/"), path)):
+        evaluate_extra(extra_manifest, parent_root_manifests[extra_manifest])
 
     # For any other nested manifest (e.g. a test fixture or unmentioned excluded crate), skip
     # `cargo metadata` and select only Cargo claimants/owners when a changed file lies under it.
     unadmitted_cargo = [name for name in lanes if name in cargo_owner_lanes and name not in admitted_set]
     if unadmitted_cargo:
-        from pytest_selective.impact_graph import within
-
         for other_manifest in all_manifests:
             if other_manifest in covered_manifests:
                 continue

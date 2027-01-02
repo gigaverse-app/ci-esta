@@ -32,7 +32,15 @@ from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 from ci_esta.git import git
 from ci_esta.testing.cargo_targets import CARGO_TEST_COMMAND, workspace_owns_member
 from ci_esta.testing.lane_rules import Rule, effective
-from ci_esta.workflow_graph import ALL, WorkflowGraph, command_context, inside, join_shell_lines, joined
+from ci_esta.workflow_graph import (
+    ALL,
+    WorkflowGraph,
+    command_context,
+    command_lines,
+    inside,
+    join_shell_lines,
+    joined,
+)
 
 #: The words that start a test command, and the arguments after them that are paths.
 TEST_COMMAND = re.compile(
@@ -168,23 +176,71 @@ def _cargo_root_for_command(line: str, directory: str | None, graph: WorkflowGra
     return nearest or "."
 
 
+def _split_shell_segments(line: str) -> list[str]:
+    """Split a shell line on unquoted `&&`, `||`, `;`, `|` outside `${{ ... }}` expressions."""
+    segments: list[str] = []
+    start, i, n = 0, 0, len(line)
+    quote: str | None = None
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if line[i : i + 3] == "${{":
+            end = line.find("}}", i + 3)
+            i = end + 2 if end != -1 else n
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if line[i : i + 2] in {"&&", "||"}:
+            segments.append(line[start:i])
+            i += 2
+            start = i
+            continue
+        if ch in {";", "|"}:
+            segments.append(line[start:i])
+            i += 1
+            start = i
+            continue
+        i += 1
+    segments.append(line[start:])
+    return [segment.strip() for segment in segments if segment.strip()]
+
+
 def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, nested: bool = False) -> list[str]:
-    """Cargo workspace roots claimed by one command line (or a shell script it runs once)."""
+    """Every Cargo workspace root claimed by one command line (or a shell script it runs once)."""
     if line.lstrip().startswith("#"):
         return []
-    line, directory = command_context(line, directory)
-    if CARGO_TEST_COMMAND.search(line):
-        return [_cargo_root_for_command(line, directory, graph)]
-    if not nested and (match := SHELL_SCRIPT.search(line)):
-        script = next(
-            (path for path in (joined(directory, match[1]), joined(None, match[1])) if path in graph.files),
-            None,
-        )
-        if script is not None:
-            for inner in join_shell_lines(graph.text(script) or ""):
-                if found := _cargo_line_roots(inner, directory, graph, nested=True):
-                    return found
-    return []
+    found: list[str] = []
+    current_dir = directory
+    for segment in _split_shell_segments(line):
+        if segment.startswith("cd "):
+            target = segment[3:].strip().strip("\"'")
+            if target and not target.startswith(("$", "~", "/")):
+                current_dir = joined(current_dir, target)
+            continue
+        segment, seg_dir = command_context(segment, current_dir)
+        if CARGO_TEST_COMMAND.search(segment):
+            found.append(_cargo_root_for_command(segment, seg_dir, graph))
+        elif not nested and (match := SHELL_SCRIPT.search(segment)):
+            script = next(
+                (path for path in (joined(seg_dir, match[1]), joined(None, match[1])) if path in graph.files),
+                None,
+            )
+            if script is not None:
+                for inner, inner_dir in command_lines([(graph.text(script) or "", seg_dir)]):
+                    found.extend(_cargo_line_roots(inner, inner_dir, graph, nested=True))
+    return list(dict.fromkeys(found))
 
 
 def _cargo_lane_claims(graph: WorkflowGraph) -> dict[str, tuple[set[str], list[str]]]:
