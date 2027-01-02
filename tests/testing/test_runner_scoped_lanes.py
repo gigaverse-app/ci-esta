@@ -1909,9 +1909,9 @@ jobs:
     payload_core = json.loads(capsys.readouterr().out)
     assert payload_core["lanes"] == {"rust": True, "tools": True}, payload_core["lane_reasons"]
     assert any(
-        "affected Cargo test: tools/fuzz/src/lib.rs (depends on crates/core/src/lib.rs)" in r
+        "crates/core/src/lib.rs" in r and "tools/fuzz" in r
         for r in payload_core["lane_reasons"]["tools"]
-    )
+    ), payload_core["lane_reasons"]
 
     # 2. README.md edit must still select neither lane.
     write(repo, "README.md", "# Updated\n")
@@ -2030,3 +2030,217 @@ jobs:
     )
     payload_readme = json.loads(capsys.readouterr().out)
     assert payload_readme["lanes"] == {"core": False, "other": False}, payload_readme["lane_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# Round 4 review regressions
+# ---------------------------------------------------------------------------
+
+
+@requires_cargo
+@pytest.mark.parametrize("with_runners", [False, True])
+@pytest.mark.parametrize("excluded_fixture", [False, True])
+def test_r4_roots_inside_crate_with_fixture_cargo_toml_skips_readme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, with_runners: bool, excluded_fixture: bool
+) -> None:
+    """Architect R4 #1: single root crate with `roots: ["src", "tests"]` + fixture `tests/fixtures/x/Cargo.toml` skips README."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+        with:
+          config: .github/ci-lanes.json
+  rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+""",
+    )
+    exclude_block = '\n[workspace]\nexclude = ["tests/fixtures/x"]\n' if excluded_fixture else ""
+    write(repo, "Cargo.toml", f'[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n{exclude_block}')
+    write(repo, "src/lib.rs", "#[test] fn ok() {}\n")
+    write(repo, "tests/integ.rs", "#[test] fn integ_ok() {}\n")
+    write(repo, "tests/fixtures/x/Cargo.toml", '[package]\nname = "fx"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "tests/fixtures/x/src/lib.rs", "#[test] fn fx_ok() {}\n")
+    write(repo, "src/app.py", "X = 1\n")
+    write(repo, "README.md", "# Docs\n")
+    write(repo, ".gitignore", ".test-impact/\ntarget/\n")
+    lane_doc: dict[str, object] = {"roots": ["src", "tests"]}
+    if with_runners:
+        lane_doc["runners"] = ["cargo"]
+    write(repo, ".github/ci-lanes.json", json.dumps({"extends": "workflow", "lanes": {"rust": lane_doc}}))
+    base = commit(repo)
+
+    fake = _write_multi_manifest_fake_cargo_selective(tmp_path, repo, ["Cargo.toml"])
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+    for path, content in (("README.md", "# Updated\n"), ("src/app.py", "X = 2\n")):
+        write(repo, path, content)
+        head = commit(repo)
+        assert (
+            work_plan_main(["--repo", str(repo), "--config", str(repo / ".github/ci-lanes.json"), "--base", base, "--head", head])
+            == 0
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["lanes"] == {"rust": False}, payload["lane_reasons"]
+        base = head
+
+
+@requires_cargo
+@pytest.mark.parametrize("with_tools_member", [False, True])
+def test_r4_two_lanes_over_same_excluded_workspace_and_member_sibling_both_catch_upstream_dep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, with_tools_member: bool
+) -> None:
+    """Architect R4 #2: `fuzz` naming `tools/fuzz` + `tools` with parent root `["tools"]` BOTH catch upstream `crates/core`."""
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        """\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+        with:
+          config: .github/ci-lanes.json
+  rust:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).rust }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --workspace
+  fuzz:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).fuzz }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --manifest-path tools/fuzz/Cargo.toml --test smoke
+  tools:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.lanes).tools }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: just test-tools
+""",
+    )
+    members = '["crates/core", "tools/cli"]' if with_tools_member else '["crates/core"]'
+    exclude = '["tools/fuzz"]' if with_tools_member else '["tools"]'
+    write(repo, "Cargo.toml", f'[workspace]\nmembers = {members}\nexclude = {exclude}\nresolver = "2"\n')
+    write(repo, "crates/core/Cargo.toml", '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n#[test] fn core_ok() { assert_eq!(val(), 1); }\n")
+    if with_tools_member:
+        write(repo, "tools/cli/Cargo.toml", '[package]\nname = "cli"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(repo, "tools/cli/src/lib.rs", "#[test] fn cli_ok() {}\n")
+    # Also exercise `[target.'cfg(unix)'.dependencies]` path dependency resolution from TOML!
+    write(
+        repo,
+        "tools/fuzz/Cargo.toml",
+        '[package]\nname = "fuzz"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[target.\'cfg(unix)\'.dependencies]\ncore = { path = "../../crates/core" }\n',
+    )
+    write(repo, "tools/fuzz/src/lib.rs", "#[test] fn fuzz_ok() { assert_eq!(core::val(), 1); }\n")
+    write(repo, "README.md", "# Docs\n")
+    write(repo, ".gitignore", ".test-impact/\ntarget/\n")
+    write(
+        repo,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "extends": "workflow",
+                "lanes": {
+                    "rust": {"roots": ["crates"], "runners": ["cargo"]},
+                    "tools": {"roots": ["tools"], "runners": ["cargo"]},
+                },
+            }
+        ),
+    )
+    base = commit(repo)
+
+    fake = _write_multi_manifest_fake_cargo_selective(tmp_path, repo, ["Cargo.toml", "tools/fuzz/Cargo.toml"])
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+    # 1. Upstream `crates/core/src/lib.rs` edit selects `rust`, `fuzz`, AND `tools`.
+    write(repo, "crates/core/src/lib.rs", "pub fn val() -> i32 { 2 }\n#[test] fn core_ok() { assert_eq!(val(), 2); }\n")
+    head_core = commit(repo)
+    assert (
+        work_plan_main(["--repo", str(repo), "--config", str(repo / ".github/ci-lanes.json"), "--base", base, "--head", head_core])
+        == 0
+    )
+    payload_core = json.loads(capsys.readouterr().out)
+    assert payload_core["lanes"] == {"fuzz": True, "rust": True, "tools": True}, payload_core["lane_reasons"]
+
+    # 2. README.md edit selects none of the three lanes.
+    write(repo, "README.md", "# Updated\n")
+    head_readme = commit(repo)
+    assert (
+        work_plan_main(
+            ["--repo", str(repo), "--config", str(repo / ".github/ci-lanes.json"), "--base", head_core, "--head", head_readme]
+        )
+        == 0
+    )
+    payload_readme = json.loads(capsys.readouterr().out)
+    assert payload_readme["lanes"] == {"fuzz": False, "rust": False, "tools": False}, payload_readme["lane_reasons"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cargo test -p other && (cd fuzz && cargo test)",
+        "cargo test -p other && { cd fuzz; cargo test; }",
+        "pushd fuzz && cargo test && popd && cargo test -p other",
+    ],
+)
+def test_r4_subshell_brace_and_pushd_cd_capture_second_cargo_manifest(tmp_path: Path, command: str) -> None:
+    """Architect R4 #3: `(cd fuzz && cargo test)`, `{ cd fuzz; cargo test; }`, and `pushd` capture both manifests."""
+    from ci_esta.testing.lane_inference import cargo_command_manifests
+
+    repo = tmp_path / "repo"
+    _init_git(repo)
+    write(
+        repo,
+        ".github/workflows/ci.yml",
+        f"""\
+on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{{{ steps.plan.outputs.lanes }}}}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+  other:
+    needs: plan
+    if: ${{{{ fromJSON(needs.plan.outputs.lanes).other }}}}
+    runs-on: ubuntu-latest
+    steps:
+      - run: {command}
+""",
+    )
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["other"]\nexclude = ["fuzz"]\n')
+    write(repo, "other/Cargo.toml", '[package]\nname = "other"\nversion = "0.1.0"\n')
+    write(repo, "other/src/lib.rs", "#[test] fn other_ok() {}\n")
+    write(repo, "fuzz/Cargo.toml", '[package]\nname = "fuzz"\nversion = "0.1.0"\n')
+    write(repo, "fuzz/src/lib.rs", "#[test] fn fuzz_ok() {}\n")
+    base = commit(repo)
+
+    assert cargo_command_manifests(WorkflowGraph(repo, base)) == {"other": {"Cargo.toml", "fuzz/Cargo.toml"}}

@@ -223,23 +223,45 @@ def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, ne
         return []
     found: list[str] = []
     current_dir = directory
-    for segment in _split_shell_segments(line):
-        if segment.startswith("cd "):
-            target = segment[3:].strip().strip("\"'")
-            if target and not target.startswith(("$", "~", "/")):
-                current_dir = joined(current_dir, target)
-            continue
-        segment, seg_dir = command_context(segment, current_dir)
-        if CARGO_TEST_COMMAND.search(segment):
-            found.append(_cargo_root_for_command(segment, seg_dir, graph))
-        elif not nested and (match := SHELL_SCRIPT.search(segment)):
-            script = next(
-                (path for path in (joined(seg_dir, match[1]), joined(None, match[1])) if path in graph.files),
-                None,
-            )
-            if script is not None:
-                for inner, inner_dir in command_lines([(graph.text(script) or "", seg_dir)]):
-                    found.extend(_cargo_line_roots(inner, inner_dir, graph, nested=True))
+    subshell_stack: list[str | None] = []
+    pushd_stack: list[str | None] = []
+    for raw_segment in _split_shell_segments(line):
+        segment = raw_segment.strip()
+        while segment and segment[0] in {"(", "{"}:
+            if segment[0] == "(":
+                subshell_stack.append(current_dir)
+            segment = segment[1:].lstrip()
+        closes = 0
+        while segment and segment[-1] in {")", "}"}:
+            if segment[-1] == ")":
+                closes += 1
+            segment = segment[:-1].rstrip()
+        if segment:
+            if segment.startswith(("cd ", "pushd ")):
+                cmd, _, rest = segment.partition(" ")
+                target = rest.strip().strip("\"'")
+                if cmd == "pushd":
+                    pushd_stack.append(current_dir)
+                if target and not target.startswith(("$", "~", "/")):
+                    current_dir = joined(current_dir, target)
+            elif segment == "popd":
+                if pushd_stack:
+                    current_dir = pushd_stack.pop()
+            else:
+                segment, seg_dir = command_context(segment, current_dir)
+                if CARGO_TEST_COMMAND.search(segment):
+                    found.append(_cargo_root_for_command(segment, seg_dir, graph))
+                elif not nested and (match := SHELL_SCRIPT.search(segment)):
+                    script = next(
+                        (path for path in (joined(seg_dir, match[1]), joined(None, match[1])) if path in graph.files),
+                        None,
+                    )
+                    if script is not None:
+                        for inner, inner_dir in command_lines([(graph.text(script) or "", seg_dir)]):
+                            found.extend(_cargo_line_roots(inner, inner_dir, graph, nested=True))
+        for _ in range(closes):
+            if subshell_stack:
+                current_dir = subshell_stack.pop()
     return list(dict.fromkeys(found))
 
 
