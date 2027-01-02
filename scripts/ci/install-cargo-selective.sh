@@ -106,7 +106,7 @@ fi
 # Preserve a preinstalled cargo-selective on PATH when no explicit version was requested,
 # or when the preinstalled binary already matches the explicitly requested version.
 if existing="$(type -P cargo-selective 2>/dev/null)" && [ -x "$existing" ]; then
-  detected_version="$("$existing" --version 2>/dev/null | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?).*/\1/p' | head -n 1 || true)"
+  detected_version="$("$existing" --version 2>/dev/null | head -n 1 | awk '{for (i=1; i<=NF; i++) { tok=$i; sub(/^v/, "", tok); if (tok ~ /^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$/) { print tok; exit } }}' || true)"
   if [ "$explicit_version" -eq 0 ]; then
     write_output "true" "${detected_version:-preinstalled}"
     exit 0

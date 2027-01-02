@@ -1213,3 +1213,64 @@ def test_nextest_list_streams_stderr_in_real_time_and_handles_broken_stderr(
     listed_broken, rc_broken, err_broken = _nextest_list(req, [], {})
     assert listed_broken is None and rc_broken == 101
     assert err_broken is not None and "could not compile `app`" in err_broken
+
+    # Closed Python stream (ValueError) and missing sys.stderr (None) must drain >pipe-capacity stderr without hanging.
+    import io
+
+    def _fake_popen_large_stderr(cmd, **kwargs):
+        script = (
+            "import sys\n"
+            "chunk = ('x' * 1023) + '\\n'\n"
+            "for _ in range(512):\n"
+            "    sys.stderr.write(chunk)\n"
+            "sys.stderr.write('final-diagnostic-line\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(101)\n"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_large_stderr)
+    closed_stream = io.StringIO()
+    closed_stream.close()
+    for replacement in (closed_stream, None):
+        monkeypatch.setattr(cargo_exec_mod.sys, "stderr", replacement)
+        listed_big, rc_big, err_big = _nextest_list(req, [], {})
+        assert listed_big is None and rc_big == 101
+        assert err_big is not None and err_big.endswith("final-diagnostic-line")
+
+
+@requires_cargo_nextest
+def test_full_checkpoint_doctests_skip_disabled_doctest_crates(tmp_path: Path) -> None:
+    """GV R2 #1: full checkpoints pass explicit `-p` for doctest-enabled crates, never running `[lib] doctest = false`."""
+    repo = tmp_path / "full-doctest-ws"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["alpha", "beta", "gamma"]\nresolver = "2"\n')
+    write(repo, "alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "alpha/src/lib.rs", "/// ```\n/// assert_eq!(alpha::a(), 1);\n/// ```\npub fn a() -> i32 { 1 }\n#[test] fn a_ok() {}\n")
+    write(
+        repo,
+        "beta/Cargo.toml",
+        '[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2021"\n[lib]\ndoctest = false\n',
+    )
+    write(
+        repo,
+        "beta/src/lib.rs",
+        '/// ```\n/// panic!("disabled beta doctest must not run");\n/// ```\npub fn b() -> i32 { 2 }\n#[test] fn b_ok() {}\n',
+    )
+    write(repo, "gamma/Cargo.toml", '[package]\nname = "gamma"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "gamma/src/lib.rs", "/// ```\n/// assert_eq!(gamma::g(), 3);\n/// ```\npub fn g() -> i32 { 3 }\n#[test] fn g_ok() {}\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    commit(repo)
+
+    res = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            full=True,
+            run_doctests=True,
+            output_directory=tmp_path / "out-full-doctest",
+            selector="package",
+        )
+    )
+    assert res.exit_code == 0
+    assert res.doctest_exit_code == 0
+    assert res.doctest_packages == ["alpha", "gamma"]

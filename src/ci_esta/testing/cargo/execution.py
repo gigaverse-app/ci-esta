@@ -179,10 +179,14 @@ def _nextest_list(
             for line in proc.stderr:
                 stderr_lines.append(line)
                 if not broken_stderr:
+                    stream = sys.stderr
+                    if stream is None:
+                        broken_stderr = True
+                        continue
                     try:
-                        sys.stderr.write(line)
-                        sys.stderr.flush()
-                    except OSError:
+                        stream.write(line)
+                        stream.flush()
+                    except (OSError, ValueError):
                         broken_stderr = True
 
         reader = threading.Thread(target=_stream_stderr, daemon=True)
@@ -423,18 +427,18 @@ def _run_doctests(
     request: CargoRunRequest,
     packages: list[str],
     *,
-    full: bool,
     env: dict[str, str],
 ) -> tuple[int, float]:
-    """Run `cargo test --doc` for affected doctest-enabled library packages (Invariant I5)."""
+    """Run `cargo test --doc` for affected doctest-enabled library packages (Invariant I5).
+
+    Always passes explicit `-p <pkg>` flags rather than `--workspace` because `cargo test --doc
+    --workspace` executes doctests even on crates that set `[lib] doctest = false`.
+    """
     cmd = ["cargo", "test", "--doc"]
     if request.manifest_path != "Cargo.toml":
         cmd.extend(["--manifest-path", str((request.cwd / request.manifest_path).resolve())])
-    if full:
-        cmd.append("--workspace")
-    else:
-        for pkg in sorted(set(packages)):
-            cmd.extend(["-p", pkg])
+    for pkg in sorted(set(packages)):
+        cmd.extend(["-p", pkg])
     cmd.extend(request.cargo_args)
     before = time.perf_counter()
     proc = subprocess.run(cmd, cwd=request.cwd, env=env, stdout=sys.stderr, stderr=sys.stderr)
@@ -996,7 +1000,7 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
     nextest_duration_ms = (time.perf_counter() - started) * 1000
     doctest_packages = _select_doctest_packages(request, workspace, plan, cargo_graph, files, declarations)
     doctest_exit, doctest_duration_ms = (
-        _run_doctests(request, doctest_packages, full=plan.mode == "full", env=env)
+        _run_doctests(request, doctest_packages, env=env)
         if doctest_packages and outcome != "stopped"
         else (None, None)
     )

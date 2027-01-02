@@ -35,11 +35,14 @@ dependencies in the Rust repository.
   learning. Configured flaky failures (`flaky-result = "fail"`) and terminal rerun failures emit
   `<failure>`/`<error>` and enter `failed_files` and `resolve-previous-failures`.
 - **Doctests:** `cargo-nextest` does not execute doctests. Pass `doctests: 'true'` to select
-  doctest-enabled library packages independently of `target.test`, run `cargo test --doc`, and emit
-  an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`. On workspaces where
-  different `-p` subsets shift Cargo's unified feature set between `nextest` and `cargo test --doc`,
-  use `sccache` (artifact-level rustc caching) or `compile-scope: workspace` to avoid recompiles
-  without running doctests on `[lib] doctest = false` crates.
+  doctest-enabled library packages independently of `target.test`, run `cargo test --doc` with
+  explicit `-p` flags (so `[lib] doctest = false` crates are skipped even on full checkpoints), and
+  emit an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`. Note that
+  `compile-scope: workspace` only widens `cargo-nextest` compilation (not `cargo test --doc`), and
+  artifact caching such as `sccache` cannot align incompatible feature sets across separate
+  invocations; when a crate's doctests rely on features enabled only by another workspace member,
+  pass the required feature flags via `cargo-args` (for example `["--all-features"]`) so both steps
+  compile with the same feature set, and use `sccache` to speed up repeated per-crate builds.
 
 ## Quickstart workflow
 

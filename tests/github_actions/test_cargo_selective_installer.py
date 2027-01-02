@@ -356,6 +356,25 @@ def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstal
     outputs_match = dict(line.split("=", 1) for line in gh_out_match.read_text(encoding="utf-8").splitlines())
     assert outputs_match == {"available": "true", "version": "0.2.0"}
 
+    # GV R2 #4: leading digits (10.2.0 vs 0.2.0) must never be truncated to match 0.2.0.
+    (stub_bin / "cargo-selective").write_text("#!/bin/sh\necho 'cargo-selective 10.2.0'\n", encoding="utf-8")
+    (stub_bin / "cargo-selective").chmod(0o755)
+    gh_path_10 = tmp_path / "gh_path_10.txt"
+    gh_out_10 = tmp_path / "gh_out_10.txt"
+    env_10 = {
+        **env,
+        "CARGO_SELECTIVE_VERSION": "0.2.0",
+        "CARGO_SELECTIVE_SHA256": digest,
+        "GITHUB_PATH": str(gh_path_10),
+        "GITHUB_OUTPUT": str(gh_out_10),
+    }
+    res_10 = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env_10, capture_output=True, text=True)
+    assert res_10.returncode == 0, res_10.stdout + res_10.stderr
+    assert curl_called.exists(), "10.2.0 must not match explicit 0.2.0"
+    assert "Preinstalled cargo-selective (10.2.0) does not match requested v0.2.0" in res_10.stderr
+    outputs_10 = dict(line.split("=", 1) for line in gh_out_10.read_text(encoding="utf-8").splitlines())
+    assert outputs_10 == {"available": "true", "version": "0.2.0"}
+
 
 def test_install_cargo_selective_unsupported_platform_warns_and_sets_available_false(tmp_path: Path) -> None:
     stub_bin = tmp_path / "stub-bin"
