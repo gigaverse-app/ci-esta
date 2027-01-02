@@ -715,3 +715,48 @@ def test_msrv_keeps_member_roots_on_full_and_fallback(tmp_path: Path, collision:
         assert result.cargo_packages == {"msrv": "-p app-crate -p core-lib"}, result.lane_reasons
     _check(repo, result.cargo_packages["msrv"])
     _check(repo, "--workspace", error="unsupported cli")
+
+
+def test_package_graph_links_conflicting_modules_across_nested_members(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    write(
+        repo, "Cargo.toml",
+        '[workspace]\nmembers = ["examples/bar", "crates/devutil"]\nresolver = "2"\n'
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\nautoexamples = false\n'
+        '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n',
+    )
+    write(repo, "examples/demo.rs", "mod bar; fn main() {}\n")
+    write(repo, "examples/bar.rs")
+    write(repo, "examples/bar/Cargo.toml", '[package]\nname = "bar"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "examples/bar/src/lib.rs")
+    _check(repo, "--workspace")
+    commit(repo)
+    conflict = "examples/bar/mod.rs"
+    write(repo, conflict)
+    commit(repo)
+    ws = load_workspace(repo)
+    result = _plan(ws, package_graph(ws, set(tracked_files(repo))), conflict)
+    assert result.cargo_packages == {"check": "-p app -p bar"}
+    _check(repo, "-p bar")
+    _check(repo, result.cargo_packages["check"], "--target-dir", "target/fresh", error="E0761")
+
+
+def test_msrv_excludes_ancestor_with_example_inside_supported_member(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    with (repo / "Cargo.toml").open("a") as manifest:
+        manifest.write(
+            '[package]\nname = "unsupported"\nversion = "0.1.0"\nedition = "2021"\nrust-version = "1.255.0"\n'
+            '[[example]]\nname = "foreign"\npath = "crates/app/extra/demo.rs"\n'
+        )
+    write(repo, "crates/app/extra/demo.rs", "fn main() {}\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True)
+    base = _workflow(repo, msrv="cargo check")
+    with (repo / "Cargo.lock").open("a") as lock:
+        lock.write("# edit\n")
+    head = commit(repo)
+    config = LaneConfig(graph=ImpactConfig(test_roots=["tests"]), lanes={"msrv": Lane(roots=["crates"])})
+    for full in (False, True):
+        result = work_plan.plan_work(repo, config, base, head, full=full)
+        assert result.cargo_packages == {"msrv": "-p app-crate -p cli-notests -p core-lib -p devutil"}
+    _check(repo, result.cargo_packages["msrv"])
+    _check(repo, "--workspace", error="1.255.0")

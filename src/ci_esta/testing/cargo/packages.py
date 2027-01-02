@@ -9,7 +9,7 @@ from pydantic import Field
 from pytest_selective.ci import Lane, LanePlan
 from pytest_selective.impact_graph import within
 
-from ci_esta.testing.cargo.graph import CHECK_ENVIRONMENT, CargoGraph, CargoRunner
+from ci_esta.testing.cargo.graph import CHECK_ENVIRONMENT, CargoGraph, CargoRunner, _owner_package, _package_roots
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES
 from ci_esta.testing.cargo.workspace import CargoWorkspace
 from ci_esta.testing.native.lanes import native_lane_reasons
@@ -29,11 +29,12 @@ def _members(workspace: CargoWorkspace, lane: Lane) -> set[str]:
         for name in workspace.workspace_members
         if any(within(workspace.packages[name].package_root, root) for root in lane.roots)
     }
-    # A source-only root (such as src/) can claim its parent package. A foreign
-    # example pointing into that root must never expand the lane's MSRV support.
+    # A source-only root can claim the nearest owning package, even at the
+    # workspace root. An ancestor's example inside a nested member cannot.
+    package_roots = _package_roots(workspace)
     return roots | {
         t.package for t in workspace.targets
-        if within(t.file, t.package_root) and any(within(t.file, root) for root in lane.roots)
+        if any(within(t.file, root) for root in lane.roots) and _owner_package(t.file, package_roots) == t.package
     }
 
 

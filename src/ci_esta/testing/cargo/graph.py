@@ -619,17 +619,19 @@ def target_seeds(
     return seeds
 
 
-def _attribute_unmodeled_rust(
-    workspace: CargoWorkspace, files: set[str], seeds: dict[str, set[str]], adj: dict[str, set[str]]
-) -> None:
-    # Either path can break resolution of the other (E0761). Follow actual consumers
-    # across #[path] and package edges before falling back to directory ownership.
+def _link_module_twins(files: set[str], adj: dict[str, set[str]]) -> None:
+    """Either module path can break the other (E0761), even across nested package boundaries."""
     for path in files:
         if path.endswith("/mod.rs"):
             twin = path.removesuffix("/mod.rs") + ".rs"
             if twin in files:
                 adj.setdefault(twin, set()).add(path)
                 adj.setdefault(path, set()).add(twin)
+
+
+def _attribute_unmodeled_rust(
+    workspace: CargoWorkspace, files: set[str], seeds: dict[str, set[str]], adj: dict[str, set[str]]
+) -> None:
     modeled = reachable_nodes((node for inputs in seeds.values() for node in inputs), adj)
     roots = _package_roots(workspace)
     extra: dict[str, set[str]] = {}
@@ -657,8 +659,10 @@ def close_cargo_graph(
     """Expand directory inputs, resolve unresolved scopes/declarations, and compute closure."""
     cargo_graph, adj, undeclared_any = resolve_cargo_readers(cargo_graph, files, declarations, workspace, units)
     seeds = target_seeds(cargo_graph, workspace, units)
-    if units == "all" and workspace is not None and cargo_graph.precision == "module":
-        _attribute_unmodeled_rust(workspace, files, seeds, adj)
+    if units == "all" and workspace is not None:
+        _link_module_twins(files, adj)
+        if cargo_graph.precision == "module":
+            _attribute_unmodeled_rust(workspace, files, seeds, adj)
 
     inputs: dict[str, set[str]] = {}
     reached_undeclared: set[str] = set()
