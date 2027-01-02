@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from selective_deps import crowded_sidecars, file_of, is_declaration
+from selective_deps import crowded_sidecars, file_of
 
 if TYPE_CHECKING:
     from pytest_selective.ci import Lane
@@ -35,7 +35,7 @@ from ci_esta.testing.bun.models import BUN_ENVIRONMENT_FILES, BUN_ENVIRONMENT_NA
 from ci_esta.testing.bun.readers import names_untracked_inputs
 from ci_esta.testing.dependencies import declared_edges
 from ci_esta.testing.native.lanes import native_lane_reasons
-from ci_esta.testing.native.runner import InputGraph
+from ci_esta.testing.native.runner import InputGraph, unexplained_inputs
 from ci_esta.testing.native.runner import failure as failure
 
 BUNFIG = re.compile(r"(?:^|/)bunfig[^/]*\.toml$")
@@ -53,11 +53,7 @@ def _bun_can_ignore(path: str, files: set[str]) -> bool:
 
 def unmodeled_inputs(changed: set[str], graph: dict[str, set[str]], files: set[str]) -> list[str]:
     """The same unknown-input fallback for lane admission and individual test selection."""
-    modeled = set().union(*graph.values()) if graph else set()
-    return sorted(
-        path for path in changed - modeled
-        if not is_declaration(path) and not _bun_can_ignore(path, files)
-    )
+    return unexplained_inputs(changed, InputGraph(inputs=graph, setup={}, source=""), files, _bun_can_ignore)
 
 
 #: Runtime built-ins, never repository files.

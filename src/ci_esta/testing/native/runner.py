@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import functools
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Protocol
 
 from selective_deps import is_declaration
+
+from ci_esta.resources import load_per_lane_inputs
 
 #: A line of runner output that says why the graph failed, rather than a warning before it.
 FAILURE = re.compile(r"\berror\b|could not|cannot|panic", re.IGNORECASE)
@@ -95,25 +95,6 @@ class NativeRunner(Protocol):
         ...
 
 
-@functools.cache
-def _glob_forms(pattern: str) -> tuple[str, ...]:
-    """`pattern` plus each form with a `**/` segment matching zero directories."""
-    forms = {pattern}
-    pending = [pattern]
-    while pending:
-        current = pending.pop()
-        candidates = [current[3:]] if current.startswith("**/") else []
-        start = current.find("/**/")
-        while start != -1:
-            candidates.append(current[:start] + current[start + 3 :])
-            start = current.find("/**/", start + 1)
-        for candidate in candidates:
-            if candidate not in forms:
-                forms.add(candidate)
-                pending.append(candidate)
-    return tuple(sorted(forms))
-
-
 def environment_patterns(names: Sequence[str]) -> list[str]:
     """Expand environment file names/relative paths to root-or-nested glob patterns."""
     return [
@@ -124,8 +105,9 @@ def environment_patterns(names: Sequence[str]) -> list[str]:
 
 
 def matches_environment(path: str, patterns: Sequence[str]) -> bool:
-    """Whether `path` matches any glob pattern (supporting zero-directory `**/` segments)."""
-    return any(fnmatchcase(path, form) for pattern in patterns for form in _glob_forms(pattern))
+    """Whether `path` matches any environment file or glob pattern via the canonical matcher."""
+    matcher = load_per_lane_inputs().pattern_matches
+    return any(matcher(path, pattern) for pattern in patterns)
 
 
 def _close_declarations(deps: set[str], declarations: Mapping[str, set[str]]) -> set[str]:
