@@ -70,7 +70,7 @@ def plan_cargo_checks(
     Pass only the cargo-check lane view. Reuse the test planner's metadata and graph, but
     keep compile roots separate from the selected test files used by reports and receipts.
     """
-    result = WorkPlan.model_validate(plan.model_dump())
+    result = plan.model_copy(deep=True) if isinstance(plan, WorkPlan) else WorkPlan.model_validate(plan.model_dump())
     if not lanes:
         return result
     coverage = {name: _members(workspace, lane) for name, lane in lanes.items()}

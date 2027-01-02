@@ -27,11 +27,11 @@ from ci_esta.git import git
 from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, changed_package_inputs
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
-from ci_esta.testing.cargo.lanes import cargo_lane_reasons
+from ci_esta.testing.cargo.lanes import CargoPlanCache, cargo_check_lanes, cargo_lane_reasons
+from ci_esta.testing.cargo.packages import WorkPlan
 from ci_esta.testing.lane_inference import (
     LaneRunner,
-    cargo_command_lanes,
-    cargo_command_manifests,
+    cargo_commands,
     lanes_for_runner,
     resolve,
 )
@@ -45,31 +45,6 @@ from ci_esta.testing.lane_rules import (
     effective,
 )
 from ci_esta.workflow_graph import ALL, WorkflowGraph, changed_job_lanes, downstream_workflow_edit
-
-
-def plan_work(
-    repo: Path,
-    config: LaneConfig,
-    base: str,
-    head: str,
-    *,
-    full: bool = False,
-    bun: str = "bun",
-    rules: list[Rule] | None = None,
-    previous_failures: list[str] | None = None,
-    runner_roots: Mapping[str, Mapping[LaneRunner, list[str]]] | None = None,
-) -> LanePlan:
-    """pytest-selective's lane plan, with CI changes routed through the workflow graph.
-
-    `rules` are the rules in force (`ci-esta lanes` lists them); None keeps the built-in defaults.
-    `previous_failures` are test files that failed in the previous run: their lanes run even when this
-    change reaches none of them, so a fix elsewhere still has to prove them.
-    `runner_roots` narrows each lane's test roots per runner; None keeps every lane unscoped.
-    """
-    result = _plan_changes(
-        repo, config, base, head, full=full, bun=bun, rules=rules, runner_roots=runner_roots
-    )
-    return admit_previous_failures(result, config, previous_failures or [])
 
 
 def admit_previous_failures(result: LanePlan, config: LaneConfig, failures: list[str]) -> LanePlan:
@@ -88,17 +63,25 @@ def _environment_when(rules: list[Rule], name: str, select_target: str) -> list[
     return rule.when if rule is not None and rule.select == [select_target] else None
 
 
-def _plan_changes(
+def plan_work(
     repo: Path,
     config: LaneConfig,
     base: str,
     head: str,
     *,
-    full: bool,
-    bun: str,
-    rules: list[Rule] | None,
+    full: bool = False,
+    bun: str = "bun",
+    rules: list[Rule] | None = None,
+    previous_failures: list[str] | None = None,
     runner_roots: Mapping[str, Mapping[LaneRunner, list[str]]] | None = None,
-) -> LanePlan:
+) -> WorkPlan:
+    """pytest-selective's lane plan, with CI changes routed through the workflow graph.
+
+    `rules` are the rules in force (`ci-esta lanes` lists them); None keeps the built-in defaults.
+    `previous_failures` are test files that failed in the previous run: their lanes run even when this
+    change reaches none of them, so a fix elsewhere still has to prove them.
+    `runner_roots` narrows each lane's test roots per runner; None keeps every lane unscoped.
+    """
     rules = effective([], []) if rules is None else rules
     python = by_name(rules, PYTHON_ENVIRONMENT)
     if python is None or python.origin != "built-in":
@@ -116,9 +99,19 @@ def _plan_changes(
         config = config.model_copy(update={"global_inputs": list(DEFAULT_GLOBAL_INPUTS)})
     python_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.PYTHON)
     python_config = config.model_copy(update={"lanes": python_lanes}) if runner_roots else config
+    cache = CargoPlanCache(repo)
+    check_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.CARGO_CHECK)
+    check_manifests: dict[str, set[str]] = {}
+    downstream: set[str] = set()
+
+    def finish(result: LanePlan) -> WorkPlan:
+        # Only a lane admitted solely by compile units may narrow its Cargo command.
+        result = admit_previous_failures(result, config, previous_failures or [])
+        return cargo_check_lanes(cache, result, check_lanes, check_manifests, cargo_environment, downstream)
+
     result = plan(repo, python_config, base, head, full=full)
     if full or not result.changed or result.reason.startswith("full-suite fallback"):
-        return result
+        return finish(result)
     try:
         before, after = WorkflowGraph(repo, base), WorkflowGraph(repo, head)
         reasons = changed_job_lanes(before, after, set(result.changed))
@@ -129,10 +122,10 @@ def _plan_changes(
         raise
     except Exception as error:  # noqa: BLE001 - an unreadable workflow must run work, never skip it
         reason = f"full-suite fallback: workflow graph unavailable: {error}"
-        return result.model_copy(
+        return finish(result.model_copy(
             update={"lanes": dict.fromkeys(config.lanes, True), "reason": reason,
                     "lane_reasons": {name: [reason] for name in config.lanes}}
-        )
+        ))
     # Bun and Cargo tests reach lanes through their native dependency graphs, built from the checked-out head.
     selected_files = set(result.selected)
     admitted = {name for name, selected in result.lanes.items() if selected}
@@ -145,12 +138,16 @@ def _plan_changes(
     explicit_cargo_lanes = {
         name for name, by_runner in (runner_roots or {}).items() if LaneRunner.CARGO in by_runner
     }
-    cargo_claimants = (explicit_cargo_lanes | cargo_command_lanes(after)) & set(cargo_lanes)
-    cargo_manifests = {
-        name: manifests
-        for name, manifests in cargo_command_manifests(after).items()
-        if name in cargo_lanes
-    }
+    commands = cargo_commands(after)
+    test_commands = commands[LaneRunner.CARGO]
+    cargo_claimants = (explicit_cargo_lanes | set(test_commands)) & set(cargo_lanes)
+    cargo_manifests = {name: paths for name, paths in test_commands.items() if name in cargo_lanes and paths}
+    check_manifests = commands[LaneRunner.CARGO_CHECK]
+    # Preserve explicitly closed inputs-only lanes. They have no graph roots or package scope.
+    for name in check_manifests:
+        lane = config.lanes.get(name)
+        if lane and lane.roots and name not in (runner_roots or {}):
+            check_lanes[name] = lane
     bun_reasons = bun_lane_reasons(
         repo, bun_lanes, set(result.changed), bun, bun_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
@@ -158,7 +155,7 @@ def _plan_changes(
     cargo_reasons = cargo_lane_reasons(
         repo, cargo_lanes, set(result.changed), cargo_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
-        claimants=cargo_claimants, command_manifests=cargo_manifests,
+        claimants=cargo_claimants, command_manifests=cargo_manifests, cache=cache if check_lanes else None,
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()
@@ -181,7 +178,7 @@ def _plan_changes(
     for rule in generic:
         for path in rule.fired_by(set(result.changed)):
             reasons[f"rule {rule.name}: {path}" + (f" ({rule.reason})" if rule.reason else "")] = targets(
-                rule, after, package_lanes, set(bun_reasons), set(cargo_reasons)
+                rule, after, package_lanes, set(bun_reasons), set(cargo_reasons) | set(check_lanes)
             )
     lanes = dict(result.lanes)
     evidence = {
@@ -202,9 +199,9 @@ def _plan_changes(
     reason = result.reason
     if len(selected_files) != len(result.selected) and reason.startswith("dependency closure:"):
         reason = f"dependency closure: {len(selected_files)} test files"
-    return result.model_copy(
+    return finish(result.model_copy(
         update={"lanes": lanes, "lane_reasons": evidence, "selected": sorted(selected_files), "reason": reason}
-    )
+    ))
 
 
 def python_entry_lanes(
@@ -357,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
                 for name, enabled in result.lanes.items():
                     output.write(f"{name}={str(enabled).lower()}\n")
             output.write(f"lanes={json.dumps(result.lanes)}\n")
+            if args.action_output or result.cargo_packages:
+                output.write(f"cargo-packages={json.dumps(result.cargo_packages)}\n")
     return 0
 
 

@@ -296,7 +296,7 @@ def _collect_patch_dependencies(
     """Attach in-repo `[patch.*]`, `[replace]`, and `.cargo/config*` `paths` crates to every workspace member.
 
     `cargo metadata --no-deps` cannot show which registry crate pulls a patched crate in, so
-    over-approximating each in-repo patched crate as a normal dependency of every workspace member
+    over-approximating each in-repo patched crate as both a normal and build dependency of every member
     (except itself) is the only sound package-level answer.
     """
     candidate_dirs: list[Path] = []
@@ -331,8 +331,11 @@ def _collect_patch_dependencies(
             for patch_root, pkg in patch_packages.items()
             if patch_root != current.package_root
         }
-        if extra - set(current.normal_deps):
-            updated = current.model_copy(update={"normal_deps": tuple(sorted(set(current.normal_deps) | extra))})
+        if extra:
+            updated = current.model_copy(update={
+                "normal_deps": tuple(sorted(set(current.normal_deps) | extra)),
+                "build_deps": tuple(sorted(set(current.build_deps) | extra)),
+            })
             packages_by_name[member_name] = updated
             packages_by_root[current.package_root] = updated
 

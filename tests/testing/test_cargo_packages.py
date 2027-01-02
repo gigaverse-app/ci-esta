@@ -15,6 +15,8 @@ from pytest_selective.impact_models import ImpactConfig
 from ci_esta.cli import main
 from ci_esta.git import tracked_files
 from ci_esta.resources import load_per_lane_inputs
+from ci_esta.testing import work_plan
+from ci_esta.testing.cargo import lanes as cargo_lanes
 from ci_esta.testing.cargo.graph import (
     CargoGraph,
     CargoRunner,
@@ -26,6 +28,7 @@ from ci_esta.testing.cargo.graph import (
 )
 from ci_esta.testing.cargo.packages import WorkPlan, plan_cargo_checks
 from ci_esta.testing.cargo.workspace import CargoWorkspace, load_workspace
+from ci_esta.testing.lane_inference import LaneRunner, infer, resolve
 from tests.testing.git_repo import commit, write
 from tests.testing.test_cargo_declarations import _make_fake_tool
 from tests.testing.test_cargo_selection import _init_rust_workspace
@@ -317,10 +320,15 @@ def test_compile_lanes_cannot_reuse_closed_input_receipts():
     assert parsed.lanes["check"].unsupported_reason
 
 
-def _real_module_graph(ws: CargoWorkspace) -> CargoGraph:
+def _selective_binary() -> str:
     binary = os.environ.get("CI_CARGO_SELECTIVE") or shutil.which("cargo-selective")
     if not binary:
         pytest.skip("requires cargo-selective")
+    return binary
+
+
+def _real_module_graph(ws: CargoWorkspace) -> CargoGraph:
+    binary = _selective_binary()
     subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=ws.repo, check=True)
     graph, _ = load_graph(
         ws.repo, ws, set(tracked_files(ws.repo)), selector="module", cargo_selective=binary, units="all"
@@ -419,4 +427,174 @@ pub fn check(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     result = _plan(ws, _graph(ws, module=False), changed)
     assert result.cargo_packages == {"check": "--workspace"}
     _check(repo, "-p cli-notests")
+    _check(repo, result.cargo_packages["check"], error="compile-time read failed")
+
+
+def _workflow(repo: Path, **commands: str) -> str:
+    workflow = """on: [pull_request]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+      - id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+"""
+    for name, command in commands.items():
+        workflow += f"""  {name}:
+    needs: plan
+    if: ${{{{ fromJSON(needs.plan.outputs.lanes).{name} }}}}
+    runs-on: ubuntu-latest
+    steps:
+      - run: {command}
+"""
+    write(repo, ".github/workflows/ci.yml", workflow)
+    return commit(repo)
+
+
+@pytest.mark.parametrize("command", ["check", "ck", "+stable clippy", "doc", "build", "fmt", "package --locked --no-verify"])
+def test_zero_config_check_commands(tmp_path: Path, command: str):
+    repo, _ = _init_rust_workspace(tmp_path)
+    base = _workflow(repo, check=f"cargo {command}")
+    write(repo, APP, "pub fn changed() {}\n")
+    head = commit(repo)
+    resolved = infer(repo, base, head)
+    assert resolved.runner_roots == {"check": {LaneRunner.CARGO_CHECK: ["."]}}
+    result = work_plan.plan_work(repo, resolved.config, base, head, runner_roots=resolved.runner_roots)
+    assert result.cargo_packages == {"check": "-p app-crate"}, result.lane_reasons
+    assert result.selected == []
+    assert result.lanes == {"check": True}
+
+
+def test_exempt_commands_and_combined_job(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    base = _workflow(
+        repo,
+        setup="cargo install tool && cargo fetch && cargo login && cargo metadata && cargo clean",
+        rust="cargo test && cargo check",
+    )
+    assert infer(repo, base, base).runner_roots == {"rust": {LaneRunner.CARGO: ["."], LaneRunner.CARGO_CHECK: ["."]}}
+
+
+def test_plan_work_outputs_and_lanes_report(tmp_path: Path, capsys):
+    repo, _ = _init_rust_workspace(tmp_path)
+    base = _workflow(repo, check="cargo check --all-targets")
+    write(repo, APP, "pub fn changed() {}\n")
+    head = commit(repo)
+    args = ["--repo", str(repo), "--base", base, "--head", head]
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    assert work_plan.main([*args, "--action-output", str(output), "--summary", str(summary)]) == 0
+    artifact = LanePlan.model_validate_json(capsys.readouterr().out)
+    assert artifact.lanes == {"check": True} and artifact.selected == []
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs["cargo-packages"]) == {"check": "-p app-crate"}
+    assert "`-p app-crate`" in summary.read_text()
+    assert main(["lanes", *args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["plan"]["cargo_packages"] == {"check": "-p app-crate"}
+    _check(repo, json.loads(outputs["cargo-packages"])["check"])
+
+
+def test_non_unit_admission_keeps_all_supported_packages(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PATH", str(Path(_selective_binary()).parent), prepend=os.pathsep)
+    repo, _ = _init_rust_workspace(tmp_path)
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True)
+    base = commit(repo)
+    config = tmp_path / "lanes.json"
+    config.write_text(json.dumps({
+        "graph": {"test_roots": ["tests"]},
+        "lanes": {
+            "check": {"roots": ["."], "runners": ["cargo-check"], "inputs": ["justfile"]},
+            "msrv": {"roots": ["crates/core", "crates/app"], "runners": ["cargo-check"], "inputs": ["justfile"]},
+        },
+    }))
+    write(repo, "docs/guide.md", "# Updated\n")
+    docs = commit(repo)
+    resolved = resolve(repo, base, docs, config)
+
+    def planned(head, **kwargs):
+        return work_plan.plan_work(repo, resolved.config, base, head, runner_roots=resolved.runner_roots, **kwargs)
+
+    full = {"check": "--workspace", "msrv": "-p app-crate -p core-lib"}
+    assert planned(docs).cargo_packages == {}
+    assert planned(docs, full=True).cargo_packages == full
+    assert planned(docs, previous_failures=[APP]).cargo_packages == full
+    write(repo, APP, "pub fn changed() {}\n")
+    leaf = commit(repo)
+    assert planned(leaf).cargo_packages == {"check": "-p app-crate", "msrv": "-p app-crate"}
+
+    def failed_graph(*args, **kwargs):
+        raise ValueError("unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cargo_lanes, "load_graph", failed_graph)
+        assert planned(leaf).cargo_packages == full
+    write(repo, "justfile", "check:\n    cargo check\n")
+    assert planned(commit(repo)).cargo_packages == full
+
+
+def test_check_and_test_share_a_workspace_and_graph(tmp_path: Path, monkeypatch):
+    repo, _ = _init_rust_workspace(tmp_path)
+    base = _workflow(repo, check="cargo check", rust="cargo test")
+    write(repo, APP, "pub fn changed() {}\n")
+    head = commit(repo)
+    resolved = infer(repo, base, head)
+    calls = []
+
+    def count(loader):
+        def counted(*args, **kwargs):
+            calls.append(loader.__name__)
+            return loader(*args, **kwargs)
+
+        return counted
+
+    monkeypatch.setattr(cargo_lanes, "load_workspace", count(load_workspace))
+    monkeypatch.setattr(cargo_lanes, "load_graph", count(load_graph))
+    result = work_plan.plan_work(repo, resolved.config, base, head, runner_roots=resolved.runner_roots)
+    assert calls == ["load_workspace", "load_graph"]
+    assert result.lanes == {"rust": True, "check": True}
+    assert result.selected == [APP]
+    assert result.cargo_packages == {"check": "-p app-crate"}
+
+
+def test_ambiguous_workspace_forces_explicit_full_arguments(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    with (repo / "crates/cli-notests/Cargo.toml").open("a") as manifest:
+        for name in ("foo", "bar"):
+            manifest.write(f'[[bin]]\nname="{name}"\npath="src/main.rs"\n')
+    base = _workflow(repo, check="cargo clippy")
+    write(repo, CLI, "fn main() { panic!() }\n")
+    head = commit(repo)
+    resolved = infer(repo, base, head)
+    result = work_plan.plan_work(repo, resolved.config, base, head, runner_roots=resolved.runner_roots)
+    assert result.lanes == {"check": True}
+    assert result.cargo_packages == {"check": "--workspace"}
+    assert "Multiple Cargo test targets" in result.lane_reasons["check"][0]
+
+
+def test_patch_registry_build_dep_reader_cannot_be_ignored(tmp_path: Path, monkeypatch):
+    repo, _ = _init_rust_workspace(tmp_path)
+    monkeypatch.setenv("CARGO_NET_OFFLINE", "true")
+    with (repo / "Cargo.toml").open("a") as manifest:
+        manifest.write('[patch.crates-io]\next-helper = { path = "vendor/ext" }\n')
+    with (repo / "crates/app/Cargo.toml").open("a") as app:
+        app.write('[build-dependencies]\next-helper = "0.1.0"\n')
+    write(repo, BUILD, "fn main() { ext_helper::validate(); }\n")
+    write(repo, f"{BUILD}.gv-dependency.yaml", "dependencies:\n  - inputs: []\n    reason: Delegates to ext-helper\n")
+    with (repo / "vendor/ext/src/lib.rs").open("a") as source:
+        source.write("""
+pub fn validate() {
+    let name = std::env::var("GEN_INPUT_NAME").unwrap_or_else(|_| "gen.txt".into());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(name);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "valid", "compile-time read failed");
+}
+""")
+    write(repo, "gen.txt", "broken")
+    commit(repo)
+    ws = load_workspace(repo)
+    assert "ext-helper" in ws.packages["app-crate"].build_deps
+    graph = _real_module_graph(ws)
+    assert any(item.file == "vendor/ext/src/lib.rs" and item.kind == "fs_read" for item in graph.unresolved)
+    result = _plan(ws, graph, "gen.txt")
+    assert result.cargo_packages == {"check": "--workspace"}
     _check(repo, result.cargo_packages["check"], error="compile-time read failed")

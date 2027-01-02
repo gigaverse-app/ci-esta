@@ -1,4 +1,4 @@
-"""Whole-lane admission for Cargo test targets."""
+"""Workspace discovery and lane admission for Cargo tests and compile targets."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from ci_esta.git import tracked_files
-from ci_esta.testing.cargo.graph import CargoRunner
+from ci_esta.testing.cargo.graph import CargoGraph, CargoRunner, load_graph
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES
 from ci_esta.testing.cargo.workspace import CargoWorkspace, load_workspace
 from ci_esta.testing.cargo_targets import _SKIP_MANIFEST_DIRS, discover_cargo_manifests, workspace_owns_member
@@ -19,7 +19,9 @@ from ci_esta.testing.native.runner import failure, repository_path
 from ci_esta.testing.repo_paths import in_repository_path
 
 if TYPE_CHECKING:
-    from pytest_selective.ci import Lane
+    from pytest_selective.ci import Lane, LanePlan
+
+    from ci_esta.testing.cargo.packages import WorkPlan
 
 
 def _manifest_dir(manifest: str) -> str:
@@ -163,6 +165,92 @@ def _fallback_rust_lanes(
     return {name: [reason] for name in target_lanes}
 
 
+class CargoPlanCache:
+    """One checkout snapshot shared by test and compile lanes for the duration of plan_work."""
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        self.workspaces: dict[str, CargoWorkspace | Exception] = {}
+        self.graphs: dict[str, CargoGraph | Exception] = {}
+
+    def workspace(self, manifest: str) -> CargoWorkspace:
+        if manifest not in self.workspaces:
+            try:
+                workspace = load_workspace(self.repo, manifest_path=manifest)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.workspaces[manifest] = error
+            else:
+                for path in _member_manifests(workspace):
+                    self.workspaces[path] = workspace
+        loaded = self.workspaces[manifest]
+        if isinstance(loaded, Exception):
+            raise loaded
+        return loaded
+
+    def graph(self, workspace: CargoWorkspace) -> CargoGraph:
+        key = workspace.workspace_root
+        if key not in self.graphs:
+            try:
+                graph, _ = load_graph(self.repo, workspace, set(tracked_files(self.repo)), units="all")
+                self.graphs[key] = graph
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.graphs[key] = error
+        loaded = self.graphs[key]
+        if isinstance(loaded, Exception):
+            raise loaded
+        return loaded
+
+
+def cargo_check_lanes(
+    cache: CargoPlanCache,
+    plan: LanePlan,
+    lanes: dict[str, Lane],
+    command_manifests: Mapping[str, set[str]],
+    environment: list[str] | None,
+    downstream_workflows: set[str],
+) -> WorkPlan:
+    """Finish non-test admission, grouping check lanes by the workspace their commands invoke."""
+    from ci_esta.testing.cargo.packages import WorkPlan, plan_cargo_checks
+
+    result = WorkPlan.model_validate(plan.model_dump())
+    groups: dict[str, dict[str, Lane]] = {}
+    for name, lane in lanes.items():
+        if not plan.changed and not plan.lanes[name]:
+            continue
+        try:
+            manifests = command_manifests.get(name)
+            if manifests is None:
+                named, _ = _resolve_lane_manifests(cache.repo, {name: lane}, "Cargo.toml", {name})
+                manifests = set(named)
+            if not manifests:
+                raise ValueError("no Cargo manifest found")
+            workspace = cache.workspace(min(manifests, key=lambda path: (path.count("/"), path)))
+            if manifests - _member_manifests(workspace):
+                raise ValueError("one lane spans multiple Cargo workspaces")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # No trustworthy inventory means no safe package list, even for a sub-root lane.
+            result.lanes[name] = True
+            result.lane_reasons[name] = [f"full-suite fallback: Cargo workspace unavailable: {failure(error)}"]
+            result.cargo_packages[name] = "--workspace"
+        else:
+            groups.setdefault(workspace.manifest_path, {})[name] = lane
+    for manifest, group in groups.items():
+        workspace = cache.workspace(manifest)
+        graph = None
+        if not all(result.lanes[name] for name in group):
+            try:
+                graph = cache.graph(workspace)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                for name in group:
+                    if not result.lanes[name]:
+                        result.lanes[name] = True
+                        result.lane_reasons[name] = [f"full-suite fallback: Cargo graph unavailable: {failure(error)}"]
+        result = plan_cargo_checks(
+            result, group, workspace, graph, environment=environment, downstream_workflows=downstream_workflows
+        )
+    return result
+
+
 def _evaluate_workspace_lanes(
     repo: Path,
     resolved_manifest: str,
@@ -176,9 +264,11 @@ def _evaluate_workspace_lanes(
     downstream_workflows: set[str] | None,
     selected_files: set[str] | None,
     claimants: set[str],
+    cache: CargoPlanCache | None,
 ) -> tuple[CargoWorkspace | None, dict[str, list[str]]]:
     try:
-        workspace = load_workspace(repo, manifest_path=resolved_manifest)
+        workspace = cache.workspace(resolved_manifest) if cache else load_workspace(repo, manifest_path=resolved_manifest)
+        graph = cache.graph(workspace) if cache else None
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = f"full-suite fallback: Cargo dependency graph unavailable: {failure(error)}"
         return None, _fallback_rust_lanes(repo, lanes, changed, admitted, reason, claimants)
@@ -188,6 +278,7 @@ def _evaluate_workspace_lanes(
             selector=selector,
             cargo_selective=cargo_selective,
             workspace=workspace,
+            cargo_graph=graph,
             include_doctests=True,
         ),
         repo,
@@ -344,8 +435,11 @@ def cargo_lane_reasons(
     selected_files: set[str] | None = None,
     claimants: set[str] | None = None,
     command_manifests: Mapping[str, set[str]] | None = None,
+    cache: CargoPlanCache | None = None,
 ) -> dict[str, list[str]]:
     """Reasons each lane with Cargo tests is selected; lanes without them are absent."""
+    if not lanes:
+        return {}
     admitted_set = admitted or set()
     effective_claimants = set() if claimants is None else set(claimants)
     cmd_map = command_manifests or {}
@@ -391,6 +485,7 @@ def cargo_lane_reasons(
         downstream_workflows=downstream_workflows,
         selected_files=selected_files,
         claimants=effective_claimants & set(primary_lanes),
+        cache=cache,
     )
     if workspace is None or manifest_path != "Cargo.toml":
         return reasons
@@ -422,6 +517,7 @@ def cargo_lane_reasons(
             downstream_workflows=downstream_workflows,
             selected_files=selected_files,
             claimants=effective_claimants & set(extra_lanes),
+            cache=cache,
         )
         if extra_ws is not None:
             members = _member_manifests(extra_ws)

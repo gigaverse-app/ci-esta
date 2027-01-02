@@ -4,8 +4,9 @@ The lanes are the names the workflow's job conditions read from the planner's ou
 roots are the paths its jobs pass to a test command (`pytest X`, `python -m pytest X`, `bun test X`,
 `node --test X`, `vitest X`, `jest X`, `unittest discover -s X`), relative to the step's working
 directory. A pytest command with no path takes pytest's `testpaths`, or the whole repository; a
-JavaScript runner with no path (`node --test`, `npm test`) takes its working directory. A lane whose jobs run no test command (a build, a smoke check) is selected through the
-jobs it gates. A test no lane claims still runs every lane, so a guess that misses errs toward work.
+JavaScript runner with no path (`node --test`, `npm test`) takes its working directory. Cargo commands
+claim workspace roots for tests or compile targets. Jobs with no recognized command select their
+lanes through the workflow graph. A test no lane claims still runs every lane, so a guess that misses errs toward work.
 
 The reviewed pytest policy is taken from the base commit: a pull request that changes how pytest
 collects runs every lane, as a reviewed lane file would until its fingerprints were refreshed.
@@ -30,7 +31,7 @@ from pytest_selective.impact_models import GitTree, ImpactConfig
 from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 
 from ci_esta.git import git
-from ci_esta.testing.cargo_targets import CARGO_TEST_COMMAND, workspace_owns_member
+from ci_esta.testing.cargo_targets import CARGO_NO_SOURCE, CARGO_SUBCOMMAND, CARGO_TEST_COMMAND, workspace_owns_member
 from ci_esta.testing.lane_rules import Rule, effective
 from ci_esta.workflow_graph import (
     ALL,
@@ -66,6 +67,9 @@ class LaneRunner(StrEnum):
     PYTHON = "python"
     BUN = "bun"
     CARGO = "cargo"
+    CARGO_CHECK = "cargo-check"
+
+
 #: Options whose next word is a value, not a test path.
 VALUED_OPTIONS = {
     "-c",
@@ -217,11 +221,13 @@ def _split_shell_segments(line: str) -> list[str]:
     return [segment.strip() for segment in segments if segment.strip()]
 
 
-def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, nested: bool = False) -> list[str]:
+def _cargo_line_roots(
+    line: str, directory: str | None, graph: WorkflowGraph, nested: bool = False
+) -> list[tuple[LaneRunner, str]]:
     """Every Cargo workspace root claimed by one command line (or a shell script it runs once)."""
     if line.lstrip().startswith("#"):
         return []
-    found: list[str] = []
+    found: list[tuple[LaneRunner, str]] = []
     current_dir = directory
     subshell_stack: list[str | None] = []
     pushd_stack: list[str | None] = []
@@ -250,7 +256,9 @@ def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, ne
             else:
                 segment, seg_dir = command_context(segment, current_dir)
                 if CARGO_TEST_COMMAND.search(segment):
-                    found.append(_cargo_root_for_command(segment, seg_dir, graph))
+                    found.append((LaneRunner.CARGO, _cargo_root_for_command(segment, seg_dir, graph)))
+                elif (cmd := CARGO_SUBCOMMAND.search(segment)) and cmd[1] not in CARGO_NO_SOURCE:
+                    found.append((LaneRunner.CARGO_CHECK, _cargo_root_for_command(segment, seg_dir, graph)))
                 elif not nested and (match := SHELL_SCRIPT.search(segment)):
                     script = next(
                         (path for path in (joined(seg_dir, match[1]), joined(None, match[1])) if path in graph.files),
@@ -265,44 +273,46 @@ def _cargo_line_roots(line: str, directory: str | None, graph: WorkflowGraph, ne
     return list(dict.fromkeys(found))
 
 
-def _cargo_lane_claims(graph: WorkflowGraph) -> dict[str, tuple[set[str], list[str]]]:
-    """Lanes whose jobs execute a recognized Cargo test command or action, with roots and evidence."""
-    claims: dict[str, tuple[set[str], list[str]]] = {}
+def _cargo_lane_claims(graph: WorkflowGraph) -> dict[LaneRunner, dict[str, tuple[set[str], list[str]]]]:
+    """Collect test and compile commands in one traversal, including mixed command lines."""
+    claims: dict[LaneRunner, dict[str, tuple[set[str], list[str]]]] = {
+        LaneRunner.CARGO: {}, LaneRunner.CARGO_CHECK: {},
+    }
     for (path, name), job in graph.jobs.items():
         if not job.lanes or ALL in job.lanes:
             continue
-        found: set[str] = set()
-        evidence: list[str] = []
         for command, directory in graph.commands(path, name):
             for line in join_shell_lines(command):
-                if named := _cargo_line_roots(line, directory, graph):
-                    found.update(named)
-                    evidence.append(f"cargo roots {', '.join(named)} from {path}#{name}: `{line.strip()}`")
-        if found:
-            for lane in job.lanes:
-                lane_roots, lane_evidence = claims.setdefault(lane, (set(), []))
-                lane_roots.update(found)
-                lane_evidence.extend(evidence)
+                for runner, root in _cargo_line_roots(line, directory, graph):
+                    for lane in job.lanes:
+                        roots, evidence = claims[runner].setdefault(lane, (set(), []))
+                        roots.add(root)
+                        evidence.append(f"{runner} roots {root} from {path}#{name}: `{line.strip()}`")
     return claims
 
 
 def cargo_command_lanes(graph: WorkflowGraph) -> set[str]:
     """Lanes whose workflow jobs execute a recognized Cargo test command or action."""
-    return set(_cargo_lane_claims(graph))
+    return set(_cargo_lane_claims(graph)[LaneRunner.CARGO])
+
+
+def cargo_commands(graph: WorkflowGraph) -> dict[LaneRunner, dict[str, set[str]]]:
+    """Map each command lane to its manifests, retaining claims with missing manifests."""
+    return {
+        runner: {
+            lane: {
+                manifest for root in roots
+                if (manifest := "Cargo.toml" if root == "." else f"{root}/Cargo.toml") in graph.files
+            }
+            for lane, (roots, _) in claims.items()
+        }
+        for runner, claims in _cargo_lane_claims(graph).items()
+    }
 
 
 def cargo_command_manifests(graph: WorkflowGraph) -> dict[str, set[str]]:
-    """Map each Cargo-command lane to the workspace manifest paths its jobs invoke."""
-    result: dict[str, set[str]] = {}
-    for lane, (roots, _evidence) in _cargo_lane_claims(graph).items():
-        manifests = {
-            manifest
-            for root in roots
-            if (manifest := "Cargo.toml" if root == "." else f"{root}/Cargo.toml") in graph.files
-        }
-        if manifests:
-            result[lane] = manifests
-    return result
+    """Map Cargo test commands to their existing workspace manifests."""
+    return {name: paths for name, paths in cargo_commands(graph)[LaneRunner.CARGO].items() if paths}
 
 
 def lanes_for_runner(
@@ -312,19 +322,21 @@ def lanes_for_runner(
 ) -> dict[str, Lane]:
     """View of `lanes` scoped to `runner`.
 
-    A lane absent from `runner_roots` is unscoped and visible to every runner with all its roots.
+    Unscoped lanes are visible to every test runner. Compile lanes require an explicit runner
+    or an inferred Cargo command.
     For `LaneRunner.PYTHON`, scoped-away lanes stay in the table with `roots=[]` so
     `pytest_selective.plan` still evaluates their explicit `inputs`, `unaffected_by`, and global
     inputs while refusing to let them claim Python tests. For native adapters (`BUN`, `CARGO`),
     lanes scoped exclusively to other runners are filtered out before calling the adapter.
     """
     if not runner_roots:
-        return dict(lanes)
+        return {} if runner is LaneRunner.CARGO_CHECK else dict(lanes)
     scoped: dict[str, Lane] = {}
     for name, lane in lanes.items():
         by_runner = runner_roots.get(name)
         if by_runner is None:
-            scoped[name] = lane
+            if runner is not LaneRunner.CARGO_CHECK:
+                scoped[name] = lane
             continue
         if runner in by_runner:
             roots = list(by_runner[runner])
@@ -397,7 +409,7 @@ class ResolvedLanes(BaseModel):
     jobs: dict[str, list[str]]
     #: Every rule in force: the built-in defaults, replaced or disabled by the lane file, and its own.
     rules: list[Rule] = Field(default_factory=lambda: effective([], []))
-    #: Lane -> runner -> roots. A lane absent here is unscoped: every runner sees all its roots.
+    #: Lane -> runner -> roots. Every test runner sees all roots of a lane absent here.
     runner_roots: dict[str, dict[LaneRunner, list[str]]] = Field(default_factory=dict)
 
     def lanes_for(self, runner: LaneRunner) -> dict[str, Lane]:
@@ -438,23 +450,18 @@ def infer(repo: Path, base: str, head: str, extra: dict[str, Lane] | None = None
     runner_roots: dict[str, dict[LaneRunner, list[str]]] = {}
     for name in sorted(roots):
         generic_roots = sorted(roots[name])
-        cargo_roots, cargo_evidence = cargo_claims.get(name, (set(), []))
-        if cargo_roots:
-            sources.setdefault(name, []).extend(cargo_evidence)
-            union_roots = sorted(roots[name] | cargo_roots)
-            if generic_roots:
-                # D3: inference never narrows generic roots; Cargo only adds its own root claim.
-                if set(generic_roots) != set(union_roots):
-                    runner_roots[name] = {
-                        LaneRunner.PYTHON: generic_roots,
-                        LaneRunner.BUN: generic_roots,
-                        LaneRunner.CARGO: union_roots,
-                    }
-            else:
-                runner_roots[name] = {LaneRunner.CARGO: sorted(cargo_roots)}
-            lanes[name] = Lane(roots=union_roots, inputs=[])
-        else:
+        claims = {runner: table[name] for runner, table in cargo_claims.items() if name in table}
+        if not claims:
             lanes[name] = Lane(roots=generic_roots, inputs=[] if generic_roots else sorted(jobs[name]))
+            continue
+        # Keep existing generic claims. Only the new compile runner needs an explicit command.
+        scoped = {runner: generic_roots for runner in (LaneRunner.PYTHON, LaneRunner.BUN, LaneRunner.CARGO)
+                  if generic_roots}
+        for runner, (cargo_roots, cargo_evidence) in claims.items():
+            sources.setdefault(name, []).extend(cargo_evidence)
+            scoped[runner] = sorted(set(scoped.get(runner, ())) | cargo_roots)
+        runner_roots[name] = scoped
+        lanes[name] = Lane(roots=sorted(set().union(*scoped.values())))
     for name, lane in lanes.items():
         if not lane.roots:
             sources[name] = [f"no test command; selected through {', '.join(lane.inputs)}"]

@@ -733,6 +733,7 @@ def test_s2_in_repo_patch_and_config_paths_select_member_in_package_precision(
     ws = load_workspace(repo)
     assert "foo" in ws.packages
     assert "foo" in ws.packages["bar"].normal_deps
+    assert "foo" in ws.packages["bar"].build_deps
     assert "foo" not in ws.packages["foo"].normal_deps
 
     # Edit `foo/src/lib.rs` and verify package precision selects `bar`!
@@ -771,6 +772,7 @@ def test_s2_patch_of_workspace_member_adds_to_other_members_only(tmp_path: Path)
 
     ws = load_workspace(repo)
     assert "foo" in ws.packages["bar"].normal_deps
+    assert "foo" in ws.packages["bar"].build_deps
     assert "foo" not in ws.packages["foo"].normal_deps
 
 
