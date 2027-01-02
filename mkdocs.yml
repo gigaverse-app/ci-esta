@@ -86,6 +86,7 @@ extra:
     as: docs/test-recovery.md
   - docs/agents.md
   - docs/alternatives.md
+  - docs/case-studies.md
   - docs/benchmarks/2026-10-22.md
   - docs/benchmarks/2026-10-23-critical-execution.md
   - docs/benchmarks/2026-10-23-toolkit.md
@@ -173,6 +174,7 @@ nav:
   - Related tools: ecosystem.md
   - Compare alternatives: docs/alternatives.md
 - Benchmarks and evidence:
+  - Case studies: docs/case-studies.md
   - When CI can be 10× faster and cheaper: adoption-case-studies.md
   - "From the trenches: faster, cheaper CI": case-study.md
   - A 2× faster CI replay for the Riemann Hypothesis proof: riemann-lean-ci.md
