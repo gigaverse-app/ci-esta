@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.58.0](https://github.com/gigaverse-app/ci-esta/compare/v1.57.0...v1.58.0) (2027-01-02)
+
+
+### Features
+
+* **actions:** add cargo-selective installer, init cargo scaffold, and nextest log streaming ([#437](https://github.com/gigaverse-app/ci-esta/issues/437)) ([42891e0](https://github.com/gigaverse-app/ci-esta/commit/42891e008748203d7aa404a48dc3d7bea2c7ebe3))
+* **adoption:** add lane-input poka-yoke guards and lift skill/docs ([#444](https://github.com/gigaverse-app/ci-esta/issues/444)) ([ad4c0f3](https://github.com/gigaverse-app/ci-esta/commit/ad4c0f3f00f8c23f8ff915298ce802abb14ccd9f))
+* **cargo:** plan affected packages for check, clippy, doc and MSRV lanes ([#436](https://github.com/gigaverse-app/ci-esta/issues/436)) ([dda8676](https://github.com/gigaverse-app/ci-esta/commit/dda8676cec90673c266547be4613aa932be793ba))
+* **observability:** distinguish skipped and reused lanes on PR board ([#442](https://github.com/gigaverse-app/ci-esta/issues/442)) ([3b7457a](https://github.com/gigaverse-app/ci-esta/commit/3b7457ab492f488a0c3a136ec15a77322ee0dfab))
+* **planning:** scope lanes to their test runner and run Cargo lanes for unmapped targets ([#438](https://github.com/gigaverse-app/ci-esta/issues/438)) ([22f1b4d](https://github.com/gigaverse-app/ci-esta/commit/22f1b4d3227de613ada63b470965881321a73120))
+
+
+### Bug fixes
+
+* **adoption,ci:** add workflow concurrency rules and eliminate gate-indirect false positives ([#435](https://github.com/gigaverse-app/ci-esta/issues/435)) ([678dca6](https://github.com/gigaverse-app/ci-esta/commit/678dca60068dbd154a9e1fb405a0d200a2311ecb))
+* **reuse:** bound execution_context measurement and disambiguate lane-decision artifacts ([#446](https://github.com/gigaverse-app/ci-esta/issues/446)) ([552e2f7](https://github.com/gigaverse-app/ci-esta/commit/552e2f7eda6bc7c84647e0e6c0485172f754508a))
+
+
+### Performance
+
+* **planning:** batch git file reads, use CSafeLoader, and reuse workflow graphs ([#445](https://github.com/gigaverse-app/ci-esta/issues/445)) ([e593fef](https://github.com/gigaverse-app/ci-esta/commit/e593fef3295154afc8d205d87f962198eb5b518e))
+
+
+### Documentation
+
+* add case studies and frontpage measured impact highlights ([#440](https://github.com/gigaverse-app/ci-esta/issues/440)) ([02fffa2](https://github.com/gigaverse-app/ci-esta/commit/02fffa2ea5d9cea8edf74379990cfd405a2d1ec1))
+
 ## [1.57.0](https://github.com/gigaverse-app/ci-esta/compare/v1.56.0...v1.57.0) (2027-01-02)
 
 
