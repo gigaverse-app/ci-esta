@@ -715,3 +715,65 @@ def test_check_repo_dogfoods_ci_esta_repository_cleanly() -> None:
     # Also verify our `matrix-setup` fix eliminated the real false positive on public-actions.yml!
     adoption = inspect_adoption(REPO_ROOT)
     assert "matrix-setup" not in {item.id for item in adoption.suggestions}
+
+
+def test_check_repo_blocks_gha_cache_in_shell_by_default(tmp_path: Path) -> None:
+    """`gha-cache-in-shell` is a blocking violation in `check-repo` even without `--strict`."""
+    _write_clean_repo(tmp_path)
+    wf_path = tmp_path / ".github/workflows/ci.yml"
+    doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    doc["jobs"]["tests"]["steps"].append(
+        {"run": "docker buildx build --cache-from type=gha --cache-to type=gha,mode=max ."}
+    )
+    wf_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    report = check_repo(tmp_path, strict=False)
+    assert not report.ok
+    matching = [item for item in report.failures if item.id == "gha-cache-in-shell"]
+    assert len(matching) == 1
+    assert matching[0].source is CheckSource.ADOPTION
+    assert "'tests'" in matching[0].message
+
+    # Adding crazy-max/ghaction-github-runtime earlier in the same job clears the failure.
+    doc["jobs"]["tests"]["steps"].insert(0, {"uses": "crazy-max/ghaction-github-runtime@v3"})
+    wf_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    assert check_repo(tmp_path, strict=False).ok
+
+
+def test_check_repo_strict_enforces_reuse_after_merge_starves_cache(tmp_path: Path) -> None:
+    """`reuse-after-merge-starves-cache` is strict-only in `check-repo` and suppressible with `--ignore`."""
+    _write_clean_repo(tmp_path, with_lanes_config=True)
+    wf_path = tmp_path / ".github/workflows/ci.yml"
+    doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    doc["jobs"]["plan"]["outputs"]["reused"] = "${{ steps.evidence.outputs.reused || '{}' }}"
+    doc["jobs"]["tests"]["if"] = (
+        "${{ !cancelled() && (needs.plan.result != 'success' || !fromJSON(needs.plan.outputs.reused || '{}').tests) }}"
+    )
+    doc["jobs"]["gate"]["steps"][0]["with"]["required"] = '{"plan":true,"tests":true}'
+    doc["jobs"]["tests"]["steps"].insert(
+        1,
+        {
+            "uses": "docker/build-push-action@v6",
+            "with": {
+                "context": ".",
+                "cache-from": "type=gha",
+                "cache-to": "${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}",
+            },
+        },
+    )
+    wf_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    # Non-strict check-repo passes (finding is strict-only).
+    non_strict = check_repo(tmp_path, strict=False)
+    assert non_strict.ok, non_strict.failures
+
+    # Strict check-repo fails with `reuse-after-merge-starves-cache`.
+    strict_report = check_repo(tmp_path, strict=True)
+    assert not strict_report.ok
+    matching = [item for item in strict_report.failures if item.id == "reuse-after-merge-starves-cache"]
+    assert len(matching) == 1
+    assert matching[0].source is CheckSource.ADOPTION
+    assert "'tests'" in matching[0].message
+
+    # `--ignore reuse-after-merge-starves-cache` suppresses cleanly.
+    assert check_repo(tmp_path, strict=True, ignore={"reuse-after-merge-starves-cache"}).ok

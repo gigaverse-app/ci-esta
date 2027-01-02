@@ -9,7 +9,8 @@ Single source of truth for:
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from typing import Literal
 
 CI_ESTA_REPO = "gigaverse-app/ci-esta"
 
@@ -116,3 +117,77 @@ def missing_job_permissions(
         return missing
 
     return list(required_scopes.items())
+
+
+def unwrap_expression(expr: str) -> str:
+    """Remove an optional GitHub expression wrapper and surrounding whitespace."""
+    stripped = expr.strip()
+    if stripped.startswith("${{") and stripped.endswith("}}"):
+        return stripped[3:-2].strip()
+    return stripped
+
+
+def strip_quoted_literals(text: str) -> str:
+    """Mask single-quoted GitHub Actions string literals without shifting offsets."""
+    return re.sub(r"'(?:[^']|'')*'", lambda match: " " * len(match[0]), text)
+
+
+def _iter_unquoted(text: str) -> Iterator[tuple[int, str, int]]:
+    """Yield ``(index, char, paren_depth)`` for non-whitespace characters outside single-quoted GHA strings."""
+    depth = 0
+    for index, ch in enumerate(strip_quoted_literals(text)):
+        if ch.isspace():
+            continue
+        if ch == "(":
+            depth += 1
+            yield index, ch, depth
+        elif ch == ")":
+            yield index, ch, depth
+            if depth > 0:
+                depth -= 1
+        else:
+            yield index, ch, depth
+
+
+def strip_outer_parens(expr: str) -> str:
+    """Strip balanced outer parentheses from a GitHub Actions expression."""
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        closes_at_end = False
+        for index, ch, depth in _iter_unquoted(text):
+            if ch == ")" and depth == 1:
+                closes_at_end = index == len(text) - 1
+                break
+        if not closes_at_end:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def split_top_level_operator(expr: str, operator: Literal["&&", "||"]) -> list[str]:
+    """Split ``expr`` on top-level ``operator`` occurrences outside quotes and parentheses.
+
+    When splitting on ``"&&"``, refuses to split across a lower-precedence top-level ``"||"``
+    and returns ``[text]`` unchanged.
+    """
+    text = strip_outer_parens(unwrap_expression(expr))
+    positions: list[int] = []
+    skip_until = -1
+    for index, _ch, depth in _iter_unquoted(text):
+        if index < skip_until or depth != 0:
+            continue
+        two = text[index : index + 2]
+        if operator == "&&" and two == "||":
+            return [text]
+        if two == operator:
+            positions.append(index)
+            skip_until = index + 2
+    if not positions:
+        return [text]
+    clauses: list[str] = []
+    start = 0
+    for pos in positions:
+        clauses.extend(split_top_level_operator(text[start:pos], operator))
+        start = pos + 2
+    clauses.extend(split_top_level_operator(text[start:], operator))
+    return clauses

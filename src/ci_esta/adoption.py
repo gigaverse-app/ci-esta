@@ -29,6 +29,10 @@ from ci_esta.workflow_contracts import (
     is_ci_esta_workflow,
     is_ci_observability_call,
     missing_job_permissions,
+    normalize_uses_target,
+    split_top_level_operator,
+    strip_outer_parens,
+    unwrap_expression,
 )
 from ci_esta.workflow_graph import WorkflowGraph, matrix_combinations, prerequisites
 from ci_esta.workflow_waste import workflow_waste
@@ -70,6 +74,49 @@ _ADMISSION_GUARD_TOKENS = (".outputs.reused", ".outputs.lanes", ".outputs.admitt
 # A matrix expression in runs-on (e.g. `${{ matrix.os }}`) targets distinct runners and cannot be packed onto one.
 _MATRIX_RUNS_ON = re.compile(r"\$\{\{[^}]*\bmatrix(?:\.|\[)", re.IGNORECASE)
 _PYTHON_SELECTION_TRIGGERS = frozenset({"pull_request", "push"})
+_DOCKER_BUILD_PUSH_ACTION = "docker/build-push-action"
+_CACHE_SAVE_ACTION = "actions/cache/save"
+_PLANNER_LANE_OUTPUT_GUARD = re.compile(
+    r"\bneeds\.([A-Za-z0-9_-]+)\.outputs(?:\.(?:admitted-lanes|lanes|reused)\b|\[['\"](?:admitted-lanes|lanes|reused)['\"]\])",
+    re.IGNORECASE,
+)
+_WHOLE_EXPRESSION = re.compile(r"^\$\{\{(?:(?!\}\}).)*\}\}$", re.DOTALL)
+_FALSY_LITERAL = re.compile(r"^(?:''|\"\"|false|null)$", re.IGNORECASE)
+_EVENT_EQ_PUSH = re.compile(
+    r"^(?:github\.event_name\s*==\s*'push'|'push'\s*==\s*github\.event_name)$",
+    re.IGNORECASE,
+)
+_EVENT_NE_PR = re.compile(
+    r"^(?:github\.event_name\s*!=\s*'pull_request'"
+    r"|'pull_request'\s*!=\s*github\.event_name"
+    r"|!\s*\(\s*(?:github\.event_name\s*==\s*'pull_request'|'pull_request'\s*==\s*github\.event_name)\s*\))$",
+    re.IGNORECASE,
+)
+_REF_EQ_BRANCH = re.compile(
+    r"^(?:github\.ref\s*==\s*'refs/heads/[^']+'|'refs/heads/[^']+'\s*==\s*github\.ref)$",
+    re.IGNORECASE,
+)
+
+
+def _has_true_input(step: dict[object, object], name: str) -> bool:
+    inputs = step.get("with")
+    return isinstance(inputs, dict) and str(inputs.get(name, "")).strip().lower() == "true"
+
+
+def _active_resolve_lane_evidence_steps(job: dict[object, object]) -> list[dict[object, object]]:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return []
+    return [
+        step
+        for step in steps
+        if isinstance(step, dict)
+        and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
+        and not (
+            isinstance(step.get("with"), dict)
+            and str(step["with"].get("allow-reuse", "")).strip().lower() == "false"
+        )
+    ]
 
 
 @dataclass(frozen=True)
@@ -96,29 +143,14 @@ def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -
     for job_id, job in raw_jobs.items():
         if not isinstance(job, dict):
             continue
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
-        active_steps = [
-            step
-            for step in steps
-            if isinstance(step, dict)
-            and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
-            and not (
-                isinstance(step.get("with"), dict)
-                and str(step["with"].get("allow-reuse", "")).strip().lower() == "false"
-            )
-        ]
+        active_steps = _active_resolve_lane_evidence_steps(job)
         if not active_steps:
             continue
-        merged_pr_flags: list[str] = []
-        for flag in ("reuse-after-merge", "reuse-version-only-release"):
-            if any(
-                isinstance(step.get("with"), dict)
-                and str(step["with"].get(flag, "")).strip().lower() == "true"
-                for step in active_steps
-            ):
-                merged_pr_flags.append(flag)
+        merged_pr_flags: list[str] = [
+            flag
+            for flag in ("reuse-after-merge", "reuse-version-only-release")
+            if any(_has_true_input(step, flag) for step in active_steps)
+        ]
         uses_after_merge = bool(merged_pr_flags)
         required = (
             _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS
@@ -156,6 +188,121 @@ def find_reuse_after_merge_permission_gaps(workflow: dict[object, object]) -> li
         for gap in find_resolve_lane_evidence_permission_gaps(workflow)
         if gap.uses_after_merge
     ]
+
+
+def _is_starved_condition(expr: str, *, has_schedule_trigger: bool) -> bool:
+    """True when a boolean GHA condition restricts execution exclusively to default-branch / non-PR runs."""
+    text = strip_outer_parens(unwrap_expression(expr))
+    if not text:
+        return False
+    or_parts = split_top_level_operator(text, "||")
+    if len(or_parts) > 1:
+        return all(_is_starved_condition(part, has_schedule_trigger=has_schedule_trigger) for part in or_parts)
+    and_parts = split_top_level_operator(text, "&&")
+    if len(and_parts) > 1:
+        return any(_is_starved_condition(part, has_schedule_trigger=has_schedule_trigger) for part in and_parts)
+    if _EVENT_EQ_PUSH.fullmatch(text):
+        return True
+    if not has_schedule_trigger and (_EVENT_NE_PR.fullmatch(text) or _REF_EQ_BRANCH.fullmatch(text)):
+        return True
+    return False
+
+
+def _is_starved_cache_to_expression(expr: str, *, has_schedule_trigger: bool) -> bool:
+    """True when a single ``${{ ... }}`` ``cache-to`` expression only writes on default-branch / non-PR runs."""
+    text = strip_outer_parens(unwrap_expression(expr))
+    if not text:
+        return False
+    active_branches = [
+        strip_outer_parens(branch)
+        for branch in split_top_level_operator(text, "||")
+        if not _FALSY_LITERAL.fullmatch(strip_outer_parens(branch))
+    ]
+    if not active_branches:
+        return False
+    return all(
+        _is_starved_condition(branch, has_schedule_trigger=has_schedule_trigger)
+        for branch in active_branches
+    )
+
+
+def _is_starved_cache_to_value(raw_value: object, *, has_schedule_trigger: bool) -> bool:
+    """True when every non-empty ``cache-to`` entry is gated exclusively to default-branch / non-PR runs."""
+    if not isinstance(raw_value, str):
+        return False
+    stripped = raw_value.strip()
+    if not stripped:
+        return False
+    if _WHOLE_EXPRESSION.fullmatch(stripped):
+        return _is_starved_cache_to_expression(stripped, has_schedule_trigger=has_schedule_trigger)
+    entries = [line.strip() for line in stripped.splitlines() if line.strip()]
+    return bool(entries) and all(
+        bool(_WHOLE_EXPRESSION.fullmatch(entry))
+        and _is_starved_cache_to_expression(entry, has_schedule_trigger=has_schedule_trigger)
+        for entry in entries
+    )
+
+
+def _step_starves_cache(step: dict[object, object], *, has_schedule_trigger: bool) -> bool:
+    """True when a step writes a Docker or Actions cache exclusively on default-branch / non-PR runs."""
+    target = normalize_uses_target(step.get("uses"))
+    if target is None:
+        return False
+    raw_if = step.get("if")
+    step_if = str(raw_if).strip() if raw_if is not None else ""
+    if step_if.lower() == "false":
+        return False
+    if target == _DOCKER_BUILD_PUSH_ACTION:
+        inputs = step.get("with")
+        if not isinstance(inputs, dict):
+            return False
+        cache_to = inputs.get("cache-to")
+        if cache_to is None or str(cache_to).strip() == "":
+            return False
+        if _is_starved_cache_to_value(cache_to, has_schedule_trigger=has_schedule_trigger):
+            return True
+        return bool(step_if) and _is_starved_condition(step_if, has_schedule_trigger=has_schedule_trigger)
+    if target == _CACHE_SAVE_ACTION:
+        return bool(step_if) and _is_starved_condition(step_if, has_schedule_trigger=has_schedule_trigger)
+    return False
+
+
+def find_reuse_after_merge_cache_starvation(workflow: dict[object, object]) -> list[str]:
+    """Return job IDs gated by a ``reuse-after-merge: 'true'`` planner whose cache-writing steps only run
+    on default-branch / non-PR events (so skipping post-merge runs starves the cache to 0% hits).
+    """
+    triggers = set(_triggers(workflow))
+    if triggers and triggers.issubset({"schedule", "workflow_dispatch"}):
+        return []
+    raw_jobs = workflow.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return []
+    reuse_planners = {
+        str(job_id)
+        for job_id, job in raw_jobs.items()
+        if isinstance(job, dict)
+        and any(_has_true_input(step, "reuse-after-merge") for step in _active_resolve_lane_evidence_steps(job))
+    }
+    if not reuse_planners:
+        return []
+
+    has_schedule = "schedule" in triggers
+    starved_jobs: list[str] = []
+    for raw_job_id, job in raw_jobs.items():
+        if not isinstance(job, dict):
+            continue
+        job_if = str(job.get("if") or "")
+        if not any(match.group(1) in reuse_planners for match in _PLANNER_LANE_OUTPUT_GUARD.finditer(job_if)):
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        if any(
+            isinstance(step, dict) and _step_starves_cache(step, has_schedule_trigger=has_schedule)
+            for step in steps
+        ):
+            starved_jobs.append(str(raw_job_id))
+    return starved_jobs
 
 
 def _service_descriptions(services: object) -> list[str]:
@@ -270,6 +417,12 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     "push-and-pull-request": SuggestionMeta("high", "Workflow runs twice on pull request branches"),
     "no-time-limit": SuggestionMeta("medium", "Jobs have no timeout-minutes limit"),
     "install-without-cache": SuggestionMeta("medium", "Dependency installation runs without a cache"),
+    "gha-cache-in-shell": SuggestionMeta(
+        "high", "Docker BuildKit `type=gha` cache used in shell `run:` step without runtime env"
+    ),
+    "reuse-after-merge-starves-cache": SuggestionMeta(
+        "high", "Post-merge evidence reuse starves default-branch-only cache writers"
+    ),
     "gate-indirect": SuggestionMeta(
         "high", "Aggregate gate reaches jobs through a failure-tolerant prerequisite"
     ),
@@ -577,6 +730,23 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
                     "`checks.listForRef` discovery fails with 403 (`permission_denied`) and reruns every lane."
                 ),
             ))
+    starved_jobs = find_reuse_after_merge_cache_starvation(raw)
+    if starved_jobs:
+        quoted_jobs = ", ".join(f"'{job_id}'" for job_id in starved_jobs)
+        verb = "gates" if len(starved_jobs) == 1 else "gate"
+        provider_findings.append(Suggestion(
+            id="reuse-after-merge-starves-cache",
+            evidence=[source],
+            guide=REUSE_GUIDE,
+            advice=(
+                f"{source}: {quoted_jobs} {verb} cache writes exclusively to default-branch/non-PR runs while "
+                "`resolve-lane-evidence` enables `reuse-after-merge: 'true'`, so skipping the job on post-merge "
+                "pushes starves the cache to 0% hits. Warm base layers conditionally on PR misses via "
+                "`gigaverse-app/ci-esta/actions/docker-stage-key@v1`, use "
+                "`gigaverse-app/ci-esta/actions/promote-merged-pr-timings@v1` for timing history, or add a "
+                "scheduled cache warmer."
+            ),
+        ))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=triggers, jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])

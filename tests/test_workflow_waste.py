@@ -215,3 +215,99 @@ def test_scripts_that_do_other_work_or_do_not_install(script):
 @pytest.mark.parametrize("text", ["", "[]", "on: push", "on: {push: 3}\njobs: {a: 1, b: {steps: 4, runs-on: {group: x}}}"])
 def test_unusual_files_do_not_fail(text):
     list(workflow_waste({CI: yaml.safe_load(text)}))
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "docker build --cache-from type=gha .",
+        "docker build --cache-from=type=gha .",
+        "docker buildx build --cache-to type=gha,mode=max .",
+        "docker buildx build --cache-from=type=gha,scope=app --cache-to=type=gha,mode=max,scope=app .",
+        'docker buildx build --cache-from "scope=app,type=gha" .',
+        "docker buildx build \\\n  --cache-from type=gha \\\n  --cache-to type=gha,mode=max \\\n  .",
+        "docker buildx bake --set '*.cache-from=type=gha'",
+        "set -euo pipefail\ndocker buildx build --cache-from=type=gha . | tee build.log",
+    ],
+)
+def test_gha_cache_in_shell_is_reported(script):
+    text = changed("      - run: npm test\n", f"      - run: |\n          {script.replace(chr(10), chr(10) + '          ')}\n")
+    advice = found(text)
+    assert set(advice) == {"gha-cache-in-shell"}
+    assert "'test'" in advice["gha-cache-in-shell"]
+    assert "docker/build-push-action" in advice["gha-cache-in-shell"]
+    assert "crazy-max/ghaction-github-runtime" in advice["gha-cache-in-shell"]
+
+
+@pytest.mark.parametrize(
+    "step_block",
+    [
+        # Comments (full-line, inside multiline continuation, and inline) must never false-positive.
+        "      - run: |\n          # docker buildx build --cache-from type=gha .\n          docker build .\n",
+        "      - run: |\n          docker buildx build \\\n            # --cache-from type=gha \\\n            --tag app:test .\n",
+        "      - run: docker build . # --cache-from type=gha\n",
+        # Echo / printf examples are not docker build invocations.
+        "      - run: echo 'docker buildx build --cache-from type=gha .'\n",
+        "      - run: printf '%s\\n' 'docker build --cache-to type=gha,mode=max .'\n",
+        # Other BuildKit cache backends are fine in run: steps.
+        "      - run: docker buildx build --cache-from type=local,src=/tmp/cache --cache-to type=local,dest=/tmp/cache .\n",
+        "      - run: docker buildx build --cache-from type=registry,ref=ghcr.io/org/app:cache .\n",
+        # JS build-push-action receives runtime cache env automatically.
+        "      - uses: docker/build-push-action@v6\n        with:\n          cache-from: type=gha\n          cache-to: type=gha,mode=max\n",
+        # Earlier crazy-max/ghaction-github-runtime in the same job exposes the runtime env.
+        "      - uses: crazy-max/ghaction-github-runtime@v3\n      - run: docker buildx build --cache-from type=gha .\n",
+        # SHA-pinned ghaction-github-runtime also counts.
+        "      - uses: crazy-max/ghaction-github-runtime@1234567890abcdef1234567890abcdef12345678\n      - run: docker build --cache-from=type=gha .\n",
+        # Earlier step exporting ACTIONS_RESULTS_URL or ACTIONS_CACHE_URL via GITHUB_ENV.
+        "      - run: echo \"ACTIONS_RESULTS_URL=https://cache.example\" >> \"$GITHUB_ENV\"\n      - run: docker buildx build --cache-from type=gha .\n",
+        "      - run: echo \"ACTIONS_CACHE_URL=https://cache.example\" >> \"$GITHUB_ENV\"\n      - run: docker build --cache-to type=gha,mode=max .\n",
+        # Earlier actions/github-script exporting ACTIONS_RESULTS_URL.
+        "      - uses: actions/github-script@v7\n        with:\n          script: core.exportVariable('ACTIONS_RESULTS_URL', 'https://cache.example')\n      - run: docker buildx build --cache-from type=gha .\n",
+        # Same run: script exporting ACTIONS_RESULTS_URL / ACTIONS_CACHE_URL before docker build.
+        "      - run: |\n          export ACTIONS_RESULTS_URL=https://cache.example\n          docker buildx build --cache-from type=gha .\n",
+        "      - run: ACTIONS_CACHE_URL=https://cache.example docker build --cache-from=type=gha .\n",
+        # Step-level env: providing ACTIONS_RESULTS_URL.
+        "      - env:\n          ACTIONS_RESULTS_URL: https://cache.example\n        run: docker buildx build --cache-from type=gha .\n",
+        # Disabled step (if: false).
+        "      - if: false\n        run: docker buildx build --cache-from type=gha .\n",
+    ],
+)
+def test_gha_cache_in_shell_ignores_comments_non_gha_and_exposed_runtime_env(step_block):
+    assert found(changed("      - run: npm test\n", step_block)) == {}
+
+
+def test_gha_cache_in_shell_requires_runtime_env_before_build_in_same_job():
+    # Runtime action placed AFTER the docker build does not help.
+    after = changed(
+        "      - run: npm test\n",
+        "      - run: docker buildx build --cache-from type=gha .\n      - uses: crazy-max/ghaction-github-runtime@v3\n",
+    )
+    assert set(found(after)) == {"gha-cache-in-shell"}
+
+    # Commented-out GITHUB_ENV export in an earlier step does not count.
+    commented_export = changed(
+        "      - run: npm test\n",
+        "      - run: '# echo ACTIONS_RESULTS_URL=x >> $GITHUB_ENV'\n      - run: docker buildx build --cache-from type=gha .\n",
+    )
+    assert set(found(commented_export)) == {"gha-cache-in-shell"}
+
+    # Runtime action in another job does not exempt this job.
+    two_jobs = """
+on: pull_request
+concurrency: {group: 'ci-${{ github.ref }}', cancel-in-progress: true}
+jobs:
+  other:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: crazy-max/ghaction-github-runtime@v3
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: docker buildx build --cache-from type=gha .
+"""
+    advice = found(two_jobs)
+    assert set(advice) == {"gha-cache-in-shell"}
+    assert "'build'" in advice["gha-cache-in-shell"]
+    assert "'other'" not in advice["gha-cache-in-shell"]
