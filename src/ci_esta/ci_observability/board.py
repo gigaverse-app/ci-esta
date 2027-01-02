@@ -26,6 +26,7 @@ from pydantic import BaseModel, ValidationError
 
 from ci_esta.ci_observability import brand
 from ci_esta.ci_observability.efficiency import pool_shard_ceiling_seconds, reused_lanes, unchecked_reuses
+from ci_esta.ci_observability.job_names import job_family
 from ci_esta.ci_observability.lane_decisions import LANES_EXTENSION, LaneDecision, LaneRecord, lane_jobs
 from ci_esta.ci_observability.markdown import literal
 from ci_esta.ci_observability.models import (
@@ -182,6 +183,7 @@ class LaneRow:
 
     decision: LaneDecision
     job: ObservedJobV1 | None
+    unselected: bool = False
 
     @property
     def outcome(self) -> str:
@@ -323,7 +325,53 @@ class Board:
                 "job_url": f"https://github.com/{self.report.provenance.repository}/actions/runs/{lane.source_run_id}"
                            f"/job/{lane.source_job_id}"}}) for lane in proven.values())]
         found = [lane_jobs(decision.job_name, self.report.latest_attempt_jobs) for decision in decisions]
-        return [LaneRow(decision, jobs[0] if len(jobs) == 1 else None) for decision, jobs in zip(decisions, found, strict=True)]
+        return [
+            LaneRow(decision, jobs[0] if len(jobs) == 1 else None, unselected=self._is_unselected(decision))
+            for decision, jobs in zip(decisions, found, strict=True)
+        ]
+
+    def _lane_selection_map(self) -> dict[str, bool]:
+        section = self.report.lane_selection
+        if section is None:
+            return {}
+        plan = section.get("plan") if isinstance(section, dict) else getattr(section, "plan", None)
+        lanes = plan.get("lanes") if isinstance(plan, dict) else getattr(plan, "lanes", None)
+        if not isinstance(lanes, dict):
+            return {}
+        return {name: selected for name, selected in lanes.items() if isinstance(name, str) and isinstance(selected, bool)}
+
+    def _is_unselected(self, decision: LaneDecision) -> bool:
+        """Whether a lane or work selection artifact explicitly marks this lane unaffected."""
+        candidates = (decision.key, decision.job_name, job_family(decision.job_name))
+        planned = self._lane_selection_map()
+        for key in candidates:
+            if key in planned:
+                return planned[key] is False
+        if self.report.work_selection is not None:
+            work = {item.name: item.decision for item in self.report.work_selection.decisions}
+            for key in candidates:
+                if key in work:
+                    return work[key] == "unaffected"
+        return False
+
+    @cached_property
+    def lane_counts(self) -> tuple[int, int]:
+        return (
+            sum(lane.outcome == "rested" for lane in self.lanes),
+            sum(lane.outcome == "skipped" for lane in self.lanes),
+        )
+
+    def lane_summary(self, *, running: bool = False, with_noun: bool = False) -> str:
+        """How many lanes rested and how many were skipped, for board headers and folds."""
+        rested, skipped = self.lane_counts
+        total = count(len(self.lanes), "lane") if with_noun else str(len(self.lanes))
+        verb = "can rest" if running else "rested"
+        if self.record is None:
+            return f"{count(rested, 'lane') if with_noun else rested} {verb}"
+        if skipped:
+            return f"{rested} {verb}, {skipped} skipped of {total}"
+        lead = (rested or "none") if running else rested
+        return f"{lead} of {total} {verb}"
 
     @property
     def unchecked(self) -> str:
@@ -341,10 +389,7 @@ class Board:
                 "none rested. This run did not record why.")
             return [table_row(f"<b>Lanes:</b> {says} {LANE}")]
         running = self.state is State.RUNNING
-        rested = sum(lane.outcome == "rested" for lane in lanes)
-        known = f"{rested or 'none'} of {len(lanes)} can rest" if running else f"{rested} of {len(lanes)} rested"
-        if self.record is None:
-            known = f"{rested} {'can rest' if running else 'rested'}"
+        known = self.lane_summary(running=running)
         known += f", {unchecked}" if unchecked else ""
         order = ("rested", "ran", "undecided", "skipped")
         shown = sorted(lanes, key=lambda lane: order.index(lane.outcome))[:self.rows]
@@ -353,11 +398,18 @@ class Board:
         return [table_row(f"<b>Lanes: {known}.</b> {LANE}{more}"),
                 *(self._planned_lane(lane) if running else self._finished_lane(lane) for lane in shown)]
 
+    @staticmethod
+    def _skipped_words(lane: LaneRow, *, bold: bool) -> str:
+        if lane.unselected:
+            return "<b>skipped</b> (not affected by this change)" if bold else "skipped (not affected by this change)"
+        # GitHub records that a job was skipped, never which condition did it.
+        return "<b>not run</b> (skipped)" if bold else "not run (skipped)"
+
     def _planned_lane(self, lane: LaneRow) -> str:
         kind, words = {
             "rested": ("rested", f"rests: {lane.proof}"),
             "ran": ("next", f"not reused: {lane.why}"),
-            "skipped": ("skipped", f"not run. It could not rest either: {lane.why}"),
+            "skipped": ("skipped", self._skipped_words(lane, bold=False)),
             "undecided": ("undecided", f"cannot rest: {lane.why}"),
         }[lane.outcome]
         return table_row(f"{icon(kind)} <b>{literal(short(lane.decision.job_name))}</b> · {words}")
@@ -376,8 +428,7 @@ class Board:
             return table_row(f"{self.job_icon(job)} {name} · {self._took(job)}, {because}", self._track(job))
         if lane.outcome == "rested":
             return table_row(f"{icon('rested')} {name} · <b>rested</b>: {lane.proof}")
-        # GitHub records that a job was skipped, never which condition did it.
-        return table_row(f"{icon('skipped')} {name} · <b>not run</b>. It could not rest either: {lane.why}")
+        return table_row(f"{icon('skipped')} {name} · {self._skipped_words(lane, bold=True)}")
 
     # ---- tests
 
@@ -409,10 +460,7 @@ class Board:
 
     @property
     def unselected_test_lanes(self) -> list[str]:
-        section = self.report.lane_selection
-        if section is None or isinstance(section, dict):
-            return []
-        return sorted(name for name, selected in section.plan.lanes.items() if not selected)
+        return sorted(name for name, selected in self._lane_selection_map().items() if not selected)
 
     def _work_rows(self) -> list[str]:
         """A native selector's decisions, such as Bun's: it names its work and says why itself."""
@@ -684,8 +732,11 @@ class Board:
             return badges
         partial = " so far" if self.report.unfinished_jobs else ""
         badges.append(brand.badge("executed" + partial, count(len(self.ran), "job"), brand.BLUE))
-        rested = sum(lane.outcome == "rested" for lane in self.lanes)
-        badges.append(brand.badge("reused" + partial, f"{rested} / {count(len(self.lanes), 'lane')}" if self.record is not None else count(rested, "lane"), brand.BLUE))
+        rested, skipped = self.lane_counts
+        lane_total = count(len(self.lanes), "lane")
+        badges.append(brand.badge("reused" + partial, f"{rested} / {lane_total}" if self.record is not None else count(rested, "lane"), brand.BLUE))
+        if skipped:
+            badges.append(brand.badge("skipped" + partial, f"{skipped} / {lane_total}" if self.record is not None else count(skipped, "lane"), brand.BLUE))
         badges.append(brand.badge("runner" + partial, duration(cost.raw_runner_seconds), brand.GREY))
         if (usd := cost.estimated_cost_usd) is not None:
             badges.append(brand.badge("est. cost" + partial, "under $0.01" if 0 < usd < Decimal("0.01") else f"${usd:,.2f}", brand.GREY))
