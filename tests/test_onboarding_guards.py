@@ -270,6 +270,24 @@ def test_reuse_after_merge_flags_only_offending_job_when_multiple_jobs_call_acti
         check(workflow, None, tmp_path)
 
 
+def test_reuse_version_only_release_names_actual_flag_when_permissions_missing(tmp_path: Path) -> None:
+    doc = _reuse_after_merge_workflow(
+        workflow_permissions={"actions": "read", "checks": "read", "contents": "read"},
+        reuse_after_merge="false",
+    )
+    doc["jobs"]["plan"]["steps"][1]["with"]["reuse-version-only-release"] = "true"
+    workflow = _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "reuse-after-merge-permissions"]
+    assert len(matches) == 1
+    assert "`reuse-version-only-release: 'true'`" in matches[0].advice
+    assert "`reuse-after-merge: 'true'`" not in matches[0].advice
+    assert "pull-requests: read" in matches[0].advice
+
+    with pytest.raises(ValueError, match=r"plan \(missing: pull-requests: read\)"):
+        check(workflow, None, tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # 2. check-workflow exempts reporting-only ci-observability jobs
 # ---------------------------------------------------------------------------

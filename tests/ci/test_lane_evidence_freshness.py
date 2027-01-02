@@ -926,7 +926,12 @@ def test_api_limits_and_throttling_fail_conservatively_with_specific_reasons(
         **kwargs,
     )
     assert json.loads(out["outputs"]["reused"]) == {}
-    assert json.loads(out["outputs"]["decisions"])["tests"]["reason_code"] == expected_code
+    decision = json.loads(out["outputs"]["decisions"])["tests"]
+    assert decision["reason_code"] == expected_code
+    if kwargs.get("fail_checks_status") == 403:
+        assert "checks: read" in decision["reason"]
+        assert any("checks: read" in warning for warning in out["warnings"])
+        assert "push-runs" not in out["reads"]
 
 
 @pytest.mark.parametrize(

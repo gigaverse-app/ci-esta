@@ -79,6 +79,7 @@ class EvidencePermissionGap:
     job_id: str
     missing: list[str]
     uses_after_merge: bool
+    merged_pr_flags: tuple[str, ...] = ()
 
 
 def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -> list[EvidencePermissionGap]:
@@ -110,14 +111,15 @@ def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -
         ]
         if not active_steps:
             continue
-        uses_after_merge = any(
-            isinstance(step.get("with"), dict)
-            and (
-                str(step["with"].get("reuse-after-merge", "")).strip().lower() == "true"
-                or str(step["with"].get("reuse-version-only-release", "")).strip().lower() == "true"
-            )
-            for step in active_steps
-        )
+        merged_pr_flags: list[str] = []
+        for flag in ("reuse-after-merge", "reuse-version-only-release"):
+            if any(
+                isinstance(step.get("with"), dict)
+                and str(step["with"].get(flag, "")).strip().lower() == "true"
+                for step in active_steps
+            ):
+                merged_pr_flags.append(flag)
+        uses_after_merge = bool(merged_pr_flags)
         required = (
             _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS
             if uses_after_merge
@@ -133,7 +135,14 @@ def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -
             )
         ]
         if missing:
-            gaps.append(EvidencePermissionGap(job_id=str(job_id), missing=missing, uses_after_merge=uses_after_merge))
+            gaps.append(
+                EvidencePermissionGap(
+                    job_id=str(job_id),
+                    missing=missing,
+                    uses_after_merge=uses_after_merge,
+                    merged_pr_flags=tuple(merged_pr_flags),
+                )
+            )
     return gaps
 
 
@@ -543,12 +552,13 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
     for gap in find_resolve_lane_evidence_permission_gaps(raw):
         scopes = ", ".join(f"`{scope}: read`" for scope in gap.missing)
         if gap.uses_after_merge:
+            flags_label = " and ".join(f"`{flag}: 'true'`" for flag in (gap.merged_pr_flags or ("reuse-after-merge",)))
             provider_findings.append(Suggestion(
                 id="reuse-after-merge-permissions",
                 evidence=[source],
                 guide=REUSE_GUIDE,
                 advice=(
-                    f"{source}: job '{gap.job_id}' calls resolve-lane-evidence with `reuse-after-merge: 'true'` "
+                    f"{source}: job '{gap.job_id}' calls resolve-lane-evidence with {flags_label} "
                     f"without {scopes} in its effective `permissions:` (job-level `permissions:` replaces "
                     "workflow-level `permissions:`). Grant `actions: read`, `checks: read`, and "
                     "`pull-requests: read` — without them, workflow-run, `checks.listForRef`, or "

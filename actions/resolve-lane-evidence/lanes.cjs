@@ -74,11 +74,18 @@ async function resolveLanes({
             proof = { source: 'default_branch', ...trusted };
           }
         } catch (error) {
-          core.warning(`Default-branch evidence unavailable for '${jobName}' (${error.message}); executing fresh.`);
+          const code = classifyApiError(error, 'default_branch_api_error');
+          core.warning(
+            code === 'permission_denied'
+              ? `Default-branch evidence permission denied for '${jobName}' (${error.message}); grant 'actions: read'. Executing fresh.`
+              : `Default-branch evidence unavailable for '${jobName}' (${error.message}); executing fresh.`,
+          );
           trustedDiagnostic = {
             checked: true,
-            reason_code: classifyApiError(error, 'default_branch_api_error'),
-            detail: `default-branch lookup failed (${error.message})`,
+            reason_code: code,
+            detail: code === 'permission_denied'
+              ? `default-branch lookup permission denied (grant 'actions: read'): ${error.message}`
+              : `default-branch lookup failed (${error.message})`,
           };
         }
       }

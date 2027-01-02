@@ -49,14 +49,16 @@ function headerValue(headers, name) {
 }
 
 function isRateLimitError(error) {
-  if (error?.status === 429) return true;
-  if (error?.status !== 403) return false;
-  const headers = error?.response?.headers || error?.headers;
-  const remaining = headerValue(headers, 'x-ratelimit-remaining');
+  const status = error?.status ?? error?.response?.status;
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const remaining = headerValue(error?.response?.headers, 'x-ratelimit-remaining')
+    ?? headerValue(error?.headers, 'x-ratelimit-remaining');
   if (remaining !== undefined && remaining !== null && String(remaining).trim() === '0') {
     return true;
   }
-  const retryAfter = headerValue(headers, 'retry-after');
+  const retryAfter = headerValue(error?.response?.headers, 'retry-after')
+    ?? headerValue(error?.headers, 'retry-after');
   if (retryAfter !== undefined && retryAfter !== null && String(retryAfter).trim() !== '') {
     return true;
   }
@@ -66,7 +68,8 @@ function isRateLimitError(error) {
 // Single classifier for GitHub discovery API errors across PR and default-branch sources.
 function classifyApiError(error, defaultCode) {
   if (isRateLimitError(error)) return 'rate_limited';
-  if (error?.status === 403) return 'permission_denied';
+  const status = error?.status ?? error?.response?.status;
+  if (status === 403) return 'permission_denied';
   if (/1,000-result completeness limit/i.test(error?.message || '')) return 'api_limit_exceeded';
   return defaultCode;
 }

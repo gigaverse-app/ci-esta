@@ -313,6 +313,7 @@ async function resolveIncrementalPrBase({
       for (const run of runs.sort(newestFirst)) {
         if (search.stopped) { emitStopped(); return null; }
         await recoverOwner(run);
+        if (search.stopped) { emitStopped(); return null; }
         if (unverifiedOwners.has(run.id)) { refuse("unverified newer PR ownership", run); return null; }
         const reasons = [...rejectionReasons(run), ...(run.head_sha === headSha ? [] : ["different head"])];
         if (reasons.length) {
