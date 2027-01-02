@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -9,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from pydantic import Field
+from pydantic import Field, ValidationError
 from pytest_selective.ci import Lane
 from selective_deps import DependencyDeclarationError
 
@@ -32,24 +34,38 @@ class FakeCargoRunner:
     edges: Mapping[str, set[str]]
     setup_edges: Mapping[str, set[str]] = None  # type: ignore[assignment]
     graph_error: Exception | None = None
+    omit_tests: tuple[str, ...] = ()
     name: str = "cargo"
+    display_name: str = "Cargo"
     environment: tuple[str, ...] = ("Cargo.toml", "Cargo.lock", ".cargo/config.toml")
+    graph_kind: str = "dependency graph"
+    setup_label: str = "setup"
+    dependency_verb: str = "depends on"
 
     def tests(self, repo: Path, files: set[str]) -> list[str]:
         return sorted(path for path in files if path.endswith("_test.rs"))
 
-    def graph(self, repo: Path, tests: list[str], files: set[str]) -> native_runner.InputGraph:
+    def graph(
+        self,
+        repo: Path,
+        tests: list[str],
+        files: set[str],
+        declarations: Mapping[str, set[str]],
+    ) -> native_runner.InputGraph:
         if self.graph_error is not None:
             raise self.graph_error
         return native_runner.InputGraph(
-            inputs={test: set(self.edges.get(test, {test})) for test in tests},
+            inputs={
+                test: set(self.edges.get(test, {test}))
+                for test in tests
+                if test not in self.omit_tests
+            },
             setup={unit: set(deps) for unit, deps in (self.setup_edges or {}).items()},
             source="Cargo dependency graph and shared dependency declarations",
         )
 
-    def unexplained(self, changed: set[str], graph: native_runner.InputGraph, files: set[str]) -> list[str]:
-        modeled = set().union(*graph.inputs.values(), *graph.setup.values()) if (graph.inputs or graph.setup) else set()
-        return sorted(path for path in changed - modeled if not path.endswith((".rs", ".md")))
+    def can_ignore(self, path: str, files: set[str]) -> bool:
+        return path.endswith((".rs", ".md"))
 
 
 class FakeCargoExecution(native_models.TestExecution):
@@ -146,18 +162,25 @@ def test_select_affected_handles_downstream_workflow_and_setup_and_errors(cargo_
     plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), runner)
     assert plan.mode == "none" and not plan.fallback
 
-    # Setup/preload dependency change forces the full suite.
+    # Setup dependency change forces the full suite using runner's setup_label.
     setup_runner = FakeCargoRunner(edges=runner.edges, setup_edges={"setup.rs": {workflow}})
     setup_plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), setup_runner)
-    assert setup_plan.mode == "full" and "preload" in setup_plan.reason
+    assert setup_plan.mode == "full" and "setup" in setup_plan.reason
 
-    # Graph construction error falls back conservatively while retaining tested_sha.
-    failing_runner = FakeCargoRunner(
+    # Graph construction error with bytes stderr and empty ValueError both fall back cleanly without crashing.
+    bytes_error_runner = FakeCargoRunner(
         edges=runner.edges,
-        graph_error=subprocess.CalledProcessError(1, "cargo-selective", stderr="warning: old\nerror: metadata failed\n"),
+        graph_error=subprocess.CalledProcessError(
+            1, "cargo-selective", stderr=b"warning: old\nerror: metadata failed\n"
+        ),
     )
-    fallback_plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), failing_runner)
-    assert fallback_plan.mode == "full" and fallback_plan.fallback and len(fallback_plan.tested_sha) == 40
+    fallback_plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), bytes_error_runner)
+    assert fallback_plan.mode == "full" and fallback_plan.fallback and "error: metadata failed" in fallback_plan.reason
+    assert fallback_plan.selected_files is None and len(fallback_plan.tested_sha) == 40
+
+    empty_error_runner = FakeCargoRunner(edges=runner.edges, graph_error=ValueError())
+    empty_plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), empty_error_runner)
+    assert empty_plan.mode == "full" and empty_plan.fallback and "ValueError" in empty_plan.reason
 
     # Invalid selective-deps declaration raises instead of silently falling back.
     write(repo, "crates/a/src/lib.rs.gv-dependency.yaml", 'dependencies:\n  - inputs: ["//missing.txt"]\n')
@@ -166,9 +189,113 @@ def test_select_affected_handles_downstream_workflow_and_setup_and_errors(cargo_
         native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), runner)
 
 
-def test_admit_previous_failures_promotes_none_and_preserves_full():
+def test_missing_graph_entry_forces_fallback_in_selection_and_lanes(cargo_repo):
+    repo, base, runner = cargo_repo
+    write(repo, "crates/a/src/lib.rs", "pub fn a() -> i32 { 42 }\n")
+    commit(repo)
+
+    incomplete = FakeCargoRunner(edges=runner.edges, omit_tests=("crates/a/tests/unit_test.rs",))
+    plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), incomplete)
+    assert plan.mode == "full"
+    assert plan.fallback is True
+    assert plan.selected_files is None
+    assert "crates/a/tests/unit_test.rs" in plan.reason
+
+    lanes = {
+        "unit": Lane(roots=["crates/a/tests"]),
+        "feature": Lane(roots=["crates/b/tests"]),
+    }
+    reasons = native_lanes.native_lane_reasons(incomplete, repo, lanes, {"crates/a/src/lib.rs"})
+    assert all("full-suite fallback: Cargo dependency graph unavailable" in r[0] for r in reasons.values())
+
+
+def test_shared_declarations_apply_to_non_bun_runners_in_selection_and_lanes(cargo_repo):
+    repo, _, runner = cargo_repo
+    write(repo, "fixtures/input.md", "v1\n")
+    write(repo, "crates/a/src/lib.rs.gv-dependency.yaml", 'dependencies:\n  - inputs: ["//fixtures/input.md"]\n')
+    base = commit(repo)
+    write(repo, "fixtures/input.md", "v2\n")
+    commit(repo)
+
+    plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), runner)
+    assert plan.mode == "scoped"
+    assert plan.selected_files == ["crates/a/tests/unit_test.rs"]
+
+    lanes = {
+        "unit": Lane(roots=["crates/a/tests"]),
+        "feature": Lane(roots=["crates/b/tests"]),
+    }
+    reasons = native_lanes.native_lane_reasons(runner, repo, lanes, {"fixtures/input.md"})
+    assert reasons["unit"] == ["affected Cargo test: crates/a/tests/unit_test.rs (depends on fixtures/input.md)"]
+    assert reasons["feature"] == []
+
+
+def test_evaluate_selection_resets_scoped_mutations_on_error(cargo_repo):
+    repo, base, _ = cargo_repo
+    write(repo, "crates/a/src/lib.rs", "pub fn a() -> i32 { 3 }\n")
+    commit(repo)
+
+    def mutating_fail(scope, plan, changes):
+        plan.mode = "scoped"
+        plan.selected_files = ["crates/a/tests/unit_test.rs"]
+        raise ValueError("late error")
+
+    plan = native_selection.evaluate_selection(native_models.SelectionScope(cwd=repo, base=base), mutating_fail)
+    assert plan.mode == "full"
+    assert plan.selected_files is None
+    assert plan.fallback is True
+    assert "late error" in plan.reason
+
+
+@pytest.mark.parametrize(
+    ("pattern", "changed_path"),
+    [
+        ("a/**/Cargo.toml", "a/Cargo.toml"),
+        ("fixtures/**/*.md", "fixtures/input.md"),
+        ("crates/*/Cargo.toml", "x/crates/a/Cargo.toml"),
+    ],
+)
+def test_environment_matcher_agrees_between_selection_and_lanes(cargo_repo, pattern, changed_path):
+    repo, _, runner = cargo_repo
+    write(repo, changed_path, "v1\n")
+    base = commit(repo)
+    write(repo, changed_path, "v2\n")
+    commit(repo)
+
+    env_runner = FakeCargoRunner(edges=runner.edges, environment=(pattern,))
+    plan = native_selection.select_affected(native_models.SelectionScope(cwd=repo, base=base), env_runner)
+    assert plan.mode == "full"
+    assert f"environment or removed input: {changed_path}" in plan.reason
+
+    lanes = {"unit": Lane(roots=["crates/a/tests"]), "feature": Lane(roots=["crates/b/tests"])}
+    reasons = native_lanes.native_lane_reasons(env_runner, repo, lanes, {changed_path})
+    assert reasons == {
+        "unit": [f"rule cargo-environment: {changed_path}"],
+        "feature": [f"rule cargo-environment: {changed_path}"],
+    }
+
+
+def test_bun_runner_resolves_repo_relative_executable_from_another_cwd(tmp_path: Path, monkeypatch):
+    repo = tmp_path / "repo"
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, "src/a.test.ts", "export const x = 1;\n")
+    fake_bun = repo / "bin/bun"
+    fake_bun.parent.mkdir(parents=True, exist_ok=True)
+    fake_bun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bun.chmod(fake_bun.stat().st_mode | stat.S_IXUSR)
+    commit(repo)
+
+    monkeypatch.chdir(other)
+    resolved = bun_graph._resolve_bun_executable(repo, "./bin/bun")
+    assert Path(resolved).resolve() == fake_bun.resolve()
+    assert os.access(resolved, os.X_OK)
+
+
+def test_admit_failed_tests_promotes_none_and_preserves_full():
     none_plan = native_models.SelectionPlan(mode="none", reason="No test reaches a changed file", selected_files=[])
-    updated, admitted = native_selection.admit_previous_failures(
+    updated, admitted = native_selection.admit_failed_tests(
         none_plan,
         ["crates/a/tests/unit_test.rs", "crates/b/tests/feature_test.rs"],
         ["crates/a/tests/unit_test.rs", "crates/deleted_test.rs", "crates/a/tests/unit_test.rs"],
@@ -177,11 +304,10 @@ def test_admit_previous_failures_promotes_none_and_preserves_full():
     assert updated.mode == "scoped"
     assert updated.selected_files == ["crates/a/tests/unit_test.rs"]
     assert "1 previously failing files run first" in updated.reason
-    # Original plan is not mutated.
     assert none_plan.mode == "none"
 
     full_plan = native_models.SelectionPlan(mode="full", reason="Full checkpoint requested")
-    kept, full_admitted = native_selection.admit_previous_failures(
+    kept, full_admitted = native_selection.admit_failed_tests(
         full_plan, ["crates/a/tests/unit_test.rs"], ["crates/a/tests/unit_test.rs"]
     )
     assert kept == full_plan
@@ -198,7 +324,7 @@ def test_native_lane_reasons_works_for_non_bun_runner(cargo_repo):
     selected: set[str] = set()
     reasons = native_lanes.native_lane_reasons(runner, repo, lanes, {"crates/a/src/lib.rs"}, selected_files=selected)
     assert reasons == {
-        "unit": ["affected Cargo test: crates/a/tests/unit_test.rs (bundles crates/a/src/lib.rs)"],
+        "unit": ["affected Cargo test: crates/a/tests/unit_test.rs (depends on crates/a/src/lib.rs)"],
         "feature": [],
     }
     assert selected == {"crates/a/tests/unit_test.rs"}
@@ -212,15 +338,15 @@ def test_native_lane_reasons_works_for_non_bun_runner(cargo_repo):
     disabled = native_lanes.native_lane_reasons(runner, repo, lanes, {"Cargo.toml"}, environment=None)
     assert all("undeclared non-import input: Cargo.toml" in values[0] for values in disabled.values())
 
-    # Graph error uses stderr error line, skipping earlier warnings.
+    # Graph error uses bytes stderr error line, skipping earlier warnings.
     broken = FakeCargoRunner(
         edges=runner.edges,
-        graph_error=subprocess.CalledProcessError(1, "cargo", stderr="warning: note\nerror: missing crate\n"),
+        graph_error=subprocess.CalledProcessError(1, "cargo", stderr=b"warning: note\nerror: missing crate\n"),
     )
     err_reasons = native_lanes.native_lane_reasons(broken, repo, lanes, {"crates/a/src/lib.rs"})
     assert err_reasons == {
-        "unit": ["full-suite fallback: Cargo module graph unavailable: error: missing crate"],
-        "feature": ["full-suite fallback: Cargo module graph unavailable: error: missing crate"],
+        "unit": ["full-suite fallback: Cargo dependency graph unavailable: error: missing crate"],
+        "feature": ["full-suite fallback: Cargo dependency graph unavailable: error: missing crate"],
     }
 
     # Unclaimed test in a lane root triggers full-suite fallback instead of silent drop.
@@ -232,9 +358,44 @@ def test_native_lane_reasons_works_for_non_bun_runner(cargo_repo):
     assert all("unmapped affected Cargo test: crates/a/tests/unit_test.rs" in v[0] for v in unmapped.values())
 
 
-def test_work_selection_report_supports_subclasses_and_explicit_overrides():
+def test_execution_metadata_and_previous_failures_invariants():
+    # Subclasses omitting report metadata fail immediately at class definition time.
+    with pytest.raises(TypeError, match="must define report metadata properties"):
+        class _IncompleteExecution(native_models.TestExecution):
+            pass
+
+    # Recording previous_failures with outcome='none' on a non-reused execution is rejected.
+    with pytest.raises(ValidationError, match="previous_failures_outcome cannot be 'none'"):
+        FakeCargoExecution(
+            mode="scoped",
+            reason="Scoped",
+            tested_sha="b" * 40,
+            cargo_version="1.85.0",
+            total_files=2,
+            executed_files=["crates/a/tests/unit_test.rs"],
+            exit_code=0,
+            previous_failures=["crates/b/tests/feature_test.rs"],
+        )
+
+    # Previous failure not covered in executed_files cannot report complete or passed.
+    uncovered = FakeCargoExecution(
+        mode="scoped",
+        reason="Scoped",
+        tested_sha="b" * 40,
+        cargo_version="1.85.0",
+        total_files=2,
+        executed_files=["crates/a/tests/unit_test.rs"],
+        exit_code=0,
+        previous_failures=["crates/b/tests/feature_test.rs"],
+        previous_failures_outcome="passed",
+    )
+    assert uncovered.complete is False
     context = native_models.ReportContext(run_id=42, attempt=3, head_sha="a" * 40)
-    cargo = FakeCargoExecution(
+    report = native_report.work_selection_report(uncovered, context)
+    assert report.decisions[0].execution is not None
+    assert report.decisions[0].execution.status == "incomplete"
+
+    covered = FakeCargoExecution(
         mode="scoped",
         reason="Cargo dependency graph",
         tested_sha="b" * 40,
@@ -244,32 +405,17 @@ def test_work_selection_report_supports_subclasses_and_explicit_overrides():
         executed_files=["crates/a/tests/unit_test.rs"],
         duration_ms=1500.0,
         exit_code=0,
+        previous_failures=["crates/a/tests/unit_test.rs"],
+        previous_failures_outcome="passed",
     )
-    report = native_report.work_selection_report(cargo, context)
-    assert report.provider == "Cargo"
-    assert report.decisions[0].name == "Cargo tests"
-    assert report.decisions[0].execution is not None
-    assert report.decisions[0].execution.runtime == "Cargo 1.85.0"
-    assert report.decisions[0].execution.status == "passed"
-    assert report.decisions[0].execution.duration_seconds == 1.5
-
-    # Base TestExecution works when metadata is passed via keyword arguments.
-    base_exec = native_models.TestExecution(
-        mode="none",
-        reason="No affected tests",
-        tested_sha="b" * 40,
-        total_files=5,
-        executed_files=[],
-        exit_code=0,
-    )
-    explicit = native_report.work_selection_report(
-        base_exec, context, provider="Custom", work_name="Custom tests", runtime="Custom 2.0"
-    )
-    assert explicit.provider == "Custom"
-    assert explicit.decisions[0].name == "Custom tests"
-    assert explicit.decisions[0].decision == "unaffected"
-    assert explicit.decisions[0].execution is not None
-    assert explicit.decisions[0].execution.runtime == "Custom 2.0"
+    assert covered.complete is True
+    ok_report = native_report.work_selection_report(covered, context)
+    assert ok_report.provider == "Cargo"
+    assert ok_report.decisions[0].name == "Cargo tests"
+    assert ok_report.decisions[0].execution is not None
+    assert ok_report.decisions[0].execution.runtime == "Cargo 1.85.0"
+    assert ok_report.decisions[0].execution.status == "passed"
+    assert ok_report.decisions[0].execution.duration_seconds == 1.5
 
 
 def test_bun_aliases_preserve_identity_and_camel_case_wire_contract():

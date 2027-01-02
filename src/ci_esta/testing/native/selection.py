@@ -15,7 +15,14 @@ from ci_esta.git import Change, committed_changes, git, require_committed_tree, 
 from ci_esta.testing.baseline_policy import validated_comparison
 from ci_esta.testing.dependencies import declared_edges
 from ci_esta.testing.native.models import SelectionPlan, SelectionScope
-from ci_esta.testing.native.runner import NativeRunner, matches_environment
+from ci_esta.testing.native.runner import (
+    NativeRunner,
+    environment_patterns,
+    failure,
+    finalize_graph,
+    matches_environment,
+    unexplained_inputs,
+)
 from ci_esta.workflow_graph import downstream_workflow_edit, is_workflow, load_workflow
 
 TScope = TypeVar("TScope", bound=SelectionScope)
@@ -23,7 +30,7 @@ TScope = TypeVar("TScope", bound=SelectionScope)
 
 @dataclass(frozen=True)
 class ProvenChanges:
-    """Committed changes between a validated base commit and a clean checked-out HEAD."""
+    """Committed changes between a validated base commit and the clean checked-out HEAD."""
 
     base: str
     tested_sha: str
@@ -48,10 +55,9 @@ def proven_changes(
     base: str,
     *,
     validated_head: str = "",
-    tested_sha: str | None = None,
 ) -> ProvenChanges:
-    """Prove a validated comparison from `base` to `tested_sha` (default HEAD) on a clean tree."""
-    head = tested_sha or git(repo, "rev-parse", "HEAD").strip()
+    """Prove a validated comparison from `base` to the clean checked-out `HEAD`."""
+    head = git(repo, "rev-parse", "HEAD").strip()
     resolved_base = validated_comparison(repo, base, head, validated_head=validated_head).base
     require_committed_tree(repo)
     changes = tuple(committed_changes(repo, resolved_base, head))
@@ -65,37 +71,44 @@ def _declared_plan(
     runner: NativeRunner,
 ) -> SelectionPlan:
     files = set(tracked_files(scope.cwd))
-    declared_edges(scope.cwd, files)  # Invalid declarations must not become a successful full fallback.
+    declarations = declared_edges(scope.cwd, files)
+    env_patterns = environment_patterns(runner.environment)
     for change in changes:
-        if change.status not in {"A", "M"} or matches_environment(change.path, runner.environment):
-            plan.reason = f"Full suite for environment or removed input: {change.path}"
-            return plan
+        if change.status not in {"A", "M"} or matches_environment(change.path, env_patterns):
+            return plan.model_copy(
+                update={"reason": f"Full suite for environment or removed input: {change.path}"}
+            )
     tests = scope.test_files if scope.test_files is not None else runner.tests(scope.cwd, files)
     if not set(tests).issubset(files):
         raise ValueError("Test inventory is outside the tracked inputs")
-    graph = runner.graph(scope.cwd, tests, files)
+    graph = finalize_graph(tests, runner.graph(scope.cwd, tests, files, declarations), declarations)
     changed = set(plan.changed_files)
     if any(deps & changed for deps in graph.setup.values()):
-        plan.reason = "Full suite for a changed preload dependency"
-        return plan
-    for path in runner.unexplained(changed, graph, files):
+        return plan.model_copy(
+            update={"reason": f"Full suite for a changed {runner.setup_label} dependency"}
+        )
+    for path in unexplained_inputs(changed, graph, files, runner.can_ignore):
         # Only otherwise-unexplained inputs need their workflow changes checked. Direct test
         # and setup reads still see the complete change set.
         if is_workflow(path) and downstream_workflow_edit(
             load_workflow(scope.cwd, plan.base, path), load_workflow(scope.cwd, plan.tested_sha, path)
         ):
             continue
-        plan.reason = f"Full suite for an undeclared non-import input: {path}"
-        return plan
-    affected = {test for test in tests if graph.inputs.get(test, set()) & changed} - set(scope.always_run_files)
-    plan.selected_files = sorted(affected | set(scope.always_run_files))
-    plan.mode = "scoped" if affected else "none"
-    plan.reason = (
-        f"{graph.source} against {plan.base}; {len(affected)} affected files"
-        if affected
-        else "No test reaches a changed file; always-run tests still execute"
+        return plan.model_copy(
+            update={"reason": f"Full suite for an undeclared non-import input: {path}"}
+        )
+    affected = {test for test in tests if graph.inputs[test] & changed} - set(scope.always_run_files)
+    return plan.model_copy(
+        update={
+            "mode": "scoped" if affected else "none",
+            "selected_files": sorted(affected | set(scope.always_run_files)),
+            "reason": (
+                f"{graph.source} against {plan.base}; {len(affected)} affected files"
+                if affected
+                else "No test reaches a changed file; always-run tests still execute"
+            ),
+        }
     )
-    return plan
 
 
 def evaluate_selection(
@@ -109,21 +122,28 @@ def evaluate_selection(
         validated_head=scope.validated_head or None,
     )
     try:
-        plan.tested_sha = git(scope.cwd, "rev-parse", "HEAD").strip()
+        plan = plan.model_copy(update={"tested_sha": git(scope.cwd, "rev-parse", "HEAD").strip()})
         if scope.full:
             return plan
-        proven = proven_changes(
-            scope.cwd, scope.base, validated_head=scope.validated_head, tested_sha=plan.tested_sha
+        proven = proven_changes(scope.cwd, scope.base, validated_head=scope.validated_head)
+        plan = plan.model_copy(
+            update={"base": proven.base, "tested_sha": proven.tested_sha, "changed_files": proven.paths}
         )
-        plan.base = proven.base
-        plan.changed_files = proven.paths
         return evaluate(scope, plan, proven.changes)
     except DependencyDeclarationError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        plan.fallback = True
-        plan.reason = f"Selection unavailable; run the full suite: {str(error).splitlines()[0]}"
-    return plan
+        # Invariant: any fallback always resets to full mode with no narrowed selection.
+        return SelectionPlan(
+            mode="full",
+            base=plan.base,
+            tested_sha=plan.tested_sha,
+            changed_files=list(plan.changed_files),
+            validated_head=plan.validated_head,
+            selected_files=None,
+            fallback=True,
+            reason=f"Selection unavailable; run the full suite: {failure(error)}",
+        )
 
 
 def select_affected(scope: SelectionScope, runner: NativeRunner) -> SelectionPlan:
@@ -155,12 +175,12 @@ def read_selection_plan(
         return planner(scope.model_copy(update={"full": True})).model_copy(
             update={
                 "fallback": True,
-                "reason": f"Missing or invalid execution plan; run the full suite: {str(error).splitlines()[0]}",
+                "reason": f"Missing or invalid execution plan; run the full suite: {failure(error)}",
             }
         )
 
 
-def admit_previous_failures(
+def admit_failed_tests(
     plan: SelectionPlan,
     inventory: Collection[str],
     previous_failures: Sequence[str],

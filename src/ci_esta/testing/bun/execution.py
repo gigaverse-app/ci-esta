@@ -18,7 +18,7 @@ from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, r
 from ci_esta.testing.junit import plan_failure_canary
 from ci_esta.testing.native.report import report_context as report_context
 from ci_esta.testing.native.report import write_json as write_json
-from ci_esta.testing.native.selection import admit_previous_failures
+from ci_esta.testing.native.selection import admit_failed_tests
 from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.scheduling import balanced_batches
 
@@ -108,7 +108,7 @@ def run_bun_tests(request: RunRequest) -> BunExecution:
         plan.reason = "Full suite for changed explicit preload"
     # Files that failed last time run first, even when this change does not reach them: a fix elsewhere must
     # still prove them, and a still-red PR gets its answer from one small batch.
-    plan, previous = admit_previous_failures(plan, inventory.files, request.previous_failures)
+    plan, previous = admit_failed_tests(plan, inventory.files, request.previous_failures)
     request.output_directory.mkdir(parents=True, exist_ok=True)
     write_json(request.output_directory / "test-selection.json", plan)
     executions = []
