@@ -20,19 +20,23 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from selective_deps import DependencyDeclarationError, crowded_sidecars, file_of, is_declaration
+from selective_deps import crowded_sidecars, file_of
 
 if TYPE_CHECKING:
     from pytest_selective.ci import Lane
 
-from ci_esta.git import tracked_files
 from ci_esta.testing.bun.discovery import test_files
-from ci_esta.testing.bun.models import BUN_ENVIRONMENT_FILES, DeclarationAudit
+from ci_esta.testing.bun.models import BUN_ENVIRONMENT_FILES, BUN_ENVIRONMENT_NAMES, DeclarationAudit
 from ci_esta.testing.bun.readers import names_untracked_inputs
 from ci_esta.testing.dependencies import declared_edges
+from ci_esta.testing.native.lanes import native_lane_reasons
+from ci_esta.testing.native.runner import InputGraph, unexplained_inputs
+from ci_esta.testing.native.runner import failure as failure
 
 BUNFIG = re.compile(r"(?:^|/)bunfig[^/]*\.toml$")
 #: Files Bun parses for further imports; other inputs (styles, images, text) are leaves.
@@ -40,23 +44,20 @@ MODULE = re.compile(r"\.(?:[cm]?[jt]sx?|json)$")
 # Python CI test modules have their own runner. Keep helpers, fixtures and
 # arbitrary Python scripts subject to the unknown-input fallback.
 CI_TEST = re.compile(r"\.github/tests/test_[a-zA-Z0-9_]+\.py")
+BUN_GRAPH_SOURCE = "Bun import graph and shared dependency declarations"
+
+
+def _bun_can_ignore(path: str, files: set[str]) -> bool:
+    return bool(MODULE.search(path) or path.endswith(".md") or (path in files and CI_TEST.fullmatch(path)))
 
 
 def unmodeled_inputs(changed: set[str], graph: dict[str, set[str]], files: set[str]) -> list[str]:
     """The same unknown-input fallback for lane admission and individual test selection."""
-    modeled = set().union(*graph.values()) if graph else set()
-    return sorted(
-        path for path in changed - modeled
-        if not MODULE.search(path) and not path.endswith(".md") and not is_declaration(path)
-        and not (path in files and CI_TEST.fullmatch(path))
-    )
+    return unexplained_inputs(changed, InputGraph(inputs=graph, setup={}, source=""), files, _bun_can_ignore)
 
 
 #: Runtime built-ins, never repository files.
 BUILTIN = re.compile(r"^(?:bun|node):")
-#: A line of Bun's output that says why the graph failed, rather than a warning before it.
-FAILURE = re.compile(r"\berror\b|could not|cannot|panic", re.IGNORECASE)
-
 
 
 def normalized(path: str) -> str:
@@ -139,13 +140,20 @@ def build_imports(repo: Path, entries: list[str], bun: str, files: set[str]) -> 
     return imports
 
 
-def test_inputs(repo: Path, entries: list[str], bun: str, files: set[str]) -> dict[str, set[str]]:
+def test_inputs(
+    repo: Path,
+    entries: list[str],
+    bun: str,
+    files: set[str],
+    declarations: Mapping[str, set[str]] | None = None,
+) -> dict[str, set[str]]:
     """Each entry file's transitive repository inputs, from Bun's import edges.
 
     Every reachable module whose source names untracked inputs needs a declaration; all of them are
     reported together, so one run lists the complete set to declare.
     """
-    edges, undeclared = module_edges(repo, entries, bun, files, declared_edges(repo, files))
+    resolved = dict(declarations) if declarations is not None else declared_edges(repo, files)
+    edges, undeclared = module_edges(repo, entries, bun, files, resolved)
     if undeclared:
         # Imports alone cannot prove the dependencies of runtime file reads.
         raise ValueError(
@@ -240,17 +248,6 @@ def module_edges(
     return edges, sorted(undeclared)
 
 
-def failure(error: Exception) -> str:
-    """Why the graph failed: the first line of Bun's output that reads as an error, else its last lines.
-
-    Bun prints warnings, such as its own about tsconfig `moduleSuffixes`, before the error that
-    failed the build, so the first line alone can hide it.
-    """
-    lines = [line.strip() for line in (getattr(error, "stderr", "") or str(error)).splitlines() if line.strip()]
-    found = next((line for line in lines if FAILURE.search(line)), None)
-    return found or " | ".join(lines[-3:]) or repr(error)
-
-
 def test_preloads(repo: Path, files: set[str]) -> list[str]:
     """Repository files any `bunfig*.toml` preloads before tests, top-level or under `[test]`.
 
@@ -271,6 +268,60 @@ def test_preloads(repo: Path, files: set[str]) -> list[str]:
     return sorted(preloads)
 
 
+def _resolve_bun_executable(repo: Path, bun: str) -> str:
+    """Resolve `bun` on PATH or, for path-like values, relative to `repo` as an absolute path."""
+    if os.sep in bun or "/" in bun or (os.altsep and os.altsep in bun):
+        candidate = Path(bun)
+        target = candidate if candidate.is_absolute() else repo / candidate
+        resolved = shutil.which(str(target))
+        if resolved is not None:
+            return str(Path(resolved).absolute())
+    resolved = shutil.which(bun)
+    if resolved is None:
+        raise FileNotFoundError(f"{bun} is not installed")
+    return resolved
+
+
+@dataclass(frozen=True)
+class BunRunner:
+    """Native selection runner backed by Bun's bundler metafile and shared declarations."""
+
+    bun: str = "bun"
+    preloads: tuple[str, ...] = ()
+    name: str = "bun"
+    display_name: str = "Bun"
+    environment: tuple[str, ...] = BUN_ENVIRONMENT_NAMES
+    graph_kind: str = "module graph"
+    setup_label: str = "preload"
+    dependency_verb: str = "bundles"
+
+    def tests(self, repo: Path, files: set[str]) -> list[str]:
+        return test_files(files)
+
+    def graph(
+        self,
+        repo: Path,
+        tests: list[str],
+        files: set[str],
+        declarations: Mapping[str, set[str]],
+    ) -> InputGraph:
+        executable = _resolve_bun_executable(repo, self.bun)
+        preloads = sorted(set(test_preloads(repo, files)) | set(self.preloads))
+        if not set(preloads).issubset(files):
+            raise ValueError("Test inventory or preloads are outside the tracked inputs")
+        if not tests:
+            return InputGraph(inputs={}, setup={}, source=BUN_GRAPH_SOURCE)
+        raw = test_inputs(repo, sorted(set(tests) | set(preloads)), executable, files, declarations)
+        return InputGraph(
+            inputs={test: raw[test] for test in tests},
+            setup={preload: raw[preload] for preload in preloads},
+            source=BUN_GRAPH_SOURCE,
+        )
+
+    def can_ignore(self, path: str, files: set[str]) -> bool:
+        return _bun_can_ignore(path, files)
+
+
 def bun_lane_reasons(
     repo: Path,
     lanes: dict[str, Lane],
@@ -282,80 +333,14 @@ def bun_lane_reasons(
     downstream_workflows: set[str] | None = None,
     selected_files: set[str] | None = None,
 ) -> dict[str, list[str]]:
-    """Reasons each lane with Bun tests is selected; lanes without Bun tests are absent.
-
-    `environment` is the bun-environment rule's patterns; a change to one runs every Bun lane.
-    If supplied, `selected_files` collects the tracked tests reached by observed graph edges.
-    """
-    from pytest_selective.impact_graph import matches, within
-
-    def unmapped_reasons(paths: set[str]) -> dict[str, list[str]]:
-        reason = "full-suite fallback: unmapped affected Bun test: " + ", ".join(sorted(paths))
-        return {name: [reason] for name in lanes}
-
-    files = tracked_files(repo)
-    deleted = changed - set(files)
-    tests = test_files(files)
-    candidates = {
-        test
-        for test in [*tests, *test_files(deleted)]
-        if any(within(test, root) for lane in lanes.values() for root in lane.roots)
-    }
-    unclaimed = {test for test in candidates if not any(lane.contains_test(test) for lane in lanes.values())}
-    if removed := unclaimed & deleted:
-        return unmapped_reasons(removed)
-    # Keep every lane in membership checks, but only build graphs needed to decide
-    # pending work. An admitted full-contract lane cannot justify skipping anything.
-    admitted = admitted or set()
-    selected_files = set() if selected_files is None else selected_files
-    lane_tests = {name: [test for test in tests if lane.contains_test(test)]
-                  for name, lane in lanes.items() if name not in admitted}
-    lane_deleted = {
-        name: [path for path in test_files(deleted) if lane.contains_test(path)]
-        for name, lane in lanes.items() if name not in admitted
-    }
-    bun_lanes = [name for name in lane_tests if lane_tests[name] or lane_deleted[name]]
-    if not bun_lanes and not unclaimed:
-        return {}
-    reasons: dict[str, list[str]] = {
-        name: [f"deleted test: {path}" for path in lane_deleted[name]] for name in bun_lanes
-    }
-    fired = sorted(path for path in changed if environment is not None and matches(path, environment))
-    if fired:
-        if unclaimed:
-            return unmapped_reasons(unclaimed)
-        for name in bun_lanes:
-            reasons[name].extend(f"rule bun-environment: {path}" for path in fired)
-        return reasons
-    executable = shutil.which(bun)
-    present = sorted({test for name in bun_lanes for test in lane_tests[name]} | unclaimed)
-    try:
-        if executable is None:
-            raise FileNotFoundError(f"{bun} is not installed")
-        preloads = test_preloads(repo, set(files))
-        entries = sorted(set(present) | set(preloads))
-        graph = test_inputs(repo, entries, executable, set(files)) if present else {}
-    except DependencyDeclarationError:
-        raise
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        reason = f"full-suite fallback: Bun module graph unavailable: {failure(error)}"
-        return {name: [reason] for name in (lanes if unclaimed else bun_lanes)}
-    # WorkflowGraph already evaluated these downstream workflows. A test or preload
-    # can still read their YAML, so keep the complete change set for dependency edges.
-    if unknown := unmodeled_inputs(changed - (downstream_workflows or set()), graph, set(files)):
-        reason = f"full-suite fallback: undeclared non-import input: {unknown[0]}"
-        return {name: [reason] for name in (lanes if unclaimed else bun_lanes)}
-    preload_changed = any(graph[path] & changed for path in preloads if present)
-    if unmapped := {test for test in unclaimed if preload_changed or graph[test] & changed}:
-        return unmapped_reasons(unmapped)
-    for preload in preloads if present else ():
-        if hit := sorted(graph[preload] & changed):
-            for name in bun_lanes:
-                reasons[name].append(f"Bun test preload: {preload} (bundles {', '.join(hit)})")
-                selected_files.update(lane_tests[name])
-    for name in bun_lanes:
-        for test in lane_tests[name]:
-            if hit := sorted(graph[test] & changed):
-                reasons[name].append(f"affected Bun test: {test} (bundles {', '.join(hit)})")
-                selected_files.add(test)
-    return reasons
+    """Reasons each lane with Bun tests is selected; lanes without Bun tests are absent."""
+    return native_lane_reasons(
+        BunRunner(bun=bun),
+        repo,
+        lanes,
+        changed,
+        environment,
+        admitted=admitted,
+        downstream_workflows=downstream_workflows,
+        selected_files=selected_files,
+    )

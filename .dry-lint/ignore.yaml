@@ -27,3 +27,10 @@ distinct:
       _Proof is a private replay-simulation record storing a passing job's completion timestamp (run_id, head_sha,
       completed_at) for freshness checks, whereas MeasurementIdentity is the public GitHub Actions environment run
       identity schema (run_id, run_attempt, head_sha).
+  - symbol: "src/ci_esta/testing/native/runner.py::InputGraph"
+    from:
+      - "src/ci_esta/adoption.py::ActionUse"
+    reason: >-
+      InputGraph is an in-memory dependency graph produced by native test runners (mapping test units and setup
+      files to transitive repository inputs), whereas adoption.py::ActionUse is a Pydantic inventory row describing
+      a GitHub Actions `uses:` reference in a workflow; they belong to unrelated domains and evolve independently.

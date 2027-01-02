@@ -13,3 +13,9 @@ name = "Shard assignments remain independent of process execution"
 type = "forbidden"
 source_modules = ["ci_esta.testing.runner_pools"]
 forbidden_modules = ["ci_esta.testing.local_shards", "ci_esta.testing.cli", "pytest"]
+
+[[tool.importlinter.contracts]]
+name = "Native selection core remains independent of language adapters and pytest"
+type = "forbidden"
+source_modules = ["ci_esta.testing.native"]
+forbidden_modules = ["ci_esta.testing.bun", "ci_esta.testing.cargo", "pytest"]

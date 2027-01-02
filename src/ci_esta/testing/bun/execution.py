@@ -7,16 +7,18 @@ import re
 import subprocess
 import sys
 import time
-from functools import partial
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
 from ci_esta.github_outputs import append_outputs
-from ci_esta.testing.bun.models import BatchExecution, BunExecution, ReportContext, RunRequest
+from ci_esta.testing.bun.models import BatchExecution, BunExecution, RunRequest
 from ci_esta.testing.bun.report import work_selection_report
 from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, read_test_selection, safe_path
 from ci_esta.testing.junit import plan_failure_canary
+from ci_esta.testing.native.report import report_context as report_context
+from ci_esta.testing.native.report import write_json as write_json
+from ci_esta.testing.native.selection import admit_failed_tests
 from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.scheduling import balanced_batches
 
@@ -29,16 +31,6 @@ ARGUMENT = re.compile(
 class Timings(BaseModel):
     model_config = ConfigDict(strict=True)
     files: dict[str, float]
-
-
-def write_json(path: Path, value: BaseModel) -> None:
-    path.write_text(value.model_dump_json(by_alias=True, exclude_none=False, indent=2) + "\n", encoding="utf-8")
-
-
-
-
-
-report_context = partial(ReportContext.from_environment, required=True)
 
 
 def _execute_batch(request: RunRequest, index: int, files: list[str], affected: bool, base: str,
@@ -116,13 +108,7 @@ def run_bun_tests(request: RunRequest) -> BunExecution:
         plan.reason = "Full suite for changed explicit preload"
     # Files that failed last time run first, even when this change does not reach them: a fix elsewhere must
     # still prove them, and a still-red PR gets its answer from one small batch.
-    previous = [file for file in dict.fromkeys(request.previous_failures) if file in inventory.files]
-    if previous and plan.mode != "full":
-        if plan.selected_files is not None:
-            plan.selected_files = sorted(set(plan.selected_files) | set(previous))
-        if plan.mode == "none":
-            plan.mode = "scoped"
-        plan.reason = f"{plan.reason}; {len(previous)} previously failing files run first"
+    plan, previous = admit_failed_tests(plan, inventory.files, request.previous_failures)
     request.output_directory.mkdir(parents=True, exist_ok=True)
     write_json(request.output_directory / "test-selection.json", plan)
     executions = []
@@ -131,7 +117,8 @@ def run_bun_tests(request: RunRequest) -> BunExecution:
     if previous:
         first = _execute_batch(request, 0, previous, False, plan.base, kind="previous-failures")
         executions.append(first)
-        outcome = "failed" if first.exit_code else "passed"
+        covered = first.executed_files is not None and set(previous).issubset(first.executed_files)
+        outcome = "failed" if (first.exit_code or not covered) else "passed"
         if first.exit_code and request.stop_on_previous_failure:
             outcome = "stopped"
             print(f"Previously failing files still fail; skipping the remaining batches "
