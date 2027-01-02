@@ -525,7 +525,7 @@ def test_a_pull_request_merge_is_planned_against_the_base_it_was_built_on(reposi
     tested = json.loads(capsys.readouterr().out)["lanes"]
     assert tested == {"live": True, "smoke": False, "unit": False, "wrapped": True}
     assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
-        "selection-base": tip, "lanes": json.dumps(tested),
+        "selection-base": tip, "lanes": json.dumps(tested), "cargo-packages": "{}",
     }
     for flags, expected in [(["--pr-head", base], base), (["--pr-head", pr_head, "--full"], "")]:
         output.unlink()

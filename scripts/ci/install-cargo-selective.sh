@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/fetch-release.sh"
 
 # Single home of the default pinned cargo-selective release version and per-target SHA-256 checksums.
-DEFAULT_VERSION="0.1.0"
+DEFAULT_VERSION="0.2.0"
 DEFAULT_REPO="aviadr1/cargo-selective"
 
 pinned_sha256_for_target() {
@@ -20,7 +20,16 @@ pinned_sha256_for_target() {
   fi
   case "$target" in
     x86_64-unknown-linux-gnu)
-      echo "eefdef929125012b4691a02b83156a65a7029ec39e5a32b5319bfab380c049fd"
+      echo "18cd889de36cf12fcf9cd5f65cc5b9d08d73c1b3af70eab792f0bea4e84dbb68"
+      ;;
+    aarch64-unknown-linux-gnu)
+      echo "e72fe19025f503c5e4159bccd06a0880c52e33b1ad3e2e26c9b1fd27dc434bc6"
+      ;;
+    aarch64-apple-darwin)
+      echo "70d534b0de67f08a2f194fbf625d9c665f9900911b3d1e3479075f9eb9ee607b"
+      ;;
+    x86_64-apple-darwin)
+      echo "56f06098e91b4f5fcea2f32787439855f8be97982c00db7bbf95b211a25231ff"
       ;;
     *)
       return 1

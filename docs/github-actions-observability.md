@@ -126,8 +126,10 @@ page replaces them. Any other page may be the last one, so it states only what s
 
 A **lane** is a check that can rest: when matching inputs passed it earlier, that result counts.
 A rested lane has no bar, because its time was not spent in this run; its row links the earlier
-pass and says how long that took. A job GitHub skipped without such a pass is "not run". The
-reason a lane ran comes from the plan's recorded decision, and an unrecorded reason is not guessed.
+pass and says how long that took. A lane unselected by the lane or work plan is shown as "skipped
+(not affected by this change)"; a job GitHub skipped without that plan or an earlier pass is "not
+run (skipped)". The reason a lane ran comes from the plan's recorded decision, and an unrecorded
+reason is not guessed.
 
 Waiting is time from a job being ready to a runner starting it. Every bar and dot is drawn on
 one scale, and each picture has a sentence saying the same thing for readers without images.
@@ -158,7 +160,7 @@ Rules the page keeps:
 - While CI runs it never shows time passed, time left or counts of finished jobs: they would be wrong before the next edit.
 - It turns green only when every required check passed, no other job failed, was cancelled or is unfinished, and
   GitHub does not say that the run ended badly. The one exception is the job that posts the comment. The action finds it and records it in the report as `ci-esta.publisher-job-id`.
-- A lane is **rested** only with proof of the earlier pass. A lane GitHub skipped without that proof is **not run**, with no cause given.
+- A lane is **rested** only with proof of the earlier pass, and **skipped** as unaffected only when the lane or work plan explicitly leaves it out. A lane GitHub skipped without either is **not run (skipped)**, with no cause invented.
 - A failed job leads the page even when no required check was named.
 - Failed, cancelled and passed are said only of a job, a required check or a run that GitHub says ended that way, and
   a time only beside the one it belongs to. [`test_every_state.py`](../tests/ci_observability/test_every_state.py) checks this for every combination of a small run.

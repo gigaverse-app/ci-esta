@@ -79,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
                               help="Only tests under this path; repeat for several. Default: every tracked test")
     declarations.add_argument("--bun", default="bun", help="Bun executable")
     cargo_declarations = _add_declaration_parser(commands, "cargo-declarations", "Cargo")
+    cargo_declarations.add_argument("--units", choices=("tests", "all"), default="tests",
+                                    help="Audit test readers (default) or compilation of all Cargo targets")
     cargo_declarations.add_argument("--manifest-path", default="Cargo.toml",
                                     help="Workspace Cargo.toml path relative to --repo")
     cargo_declarations.add_argument("--cargo-selective", default="cargo-selective",
@@ -245,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.cargo_selective,
                 args.json,
                 args.strict,
+                units=args.units,
                 scaffold=args.scaffold,
             ),
         )

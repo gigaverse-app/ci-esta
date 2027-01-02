@@ -18,6 +18,7 @@ import yaml
 
 from ci_esta.git import git
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
+from ci_esta.yaml_io import safe_load_yaml
 
 
 def workflow_inputs(document: dict[str, Any], lane: str) -> dict[str, Any]:
@@ -63,8 +64,8 @@ def changed_lanes(
     if baseline.full:
         raise ValueError(baseline.reason)
     merge_base = baseline.base
-    before = yaml.safe_load(git(Path("."), "show", f"{merge_base}:{workflow}"))
-    after = yaml.safe_load(git(Path("."), "show", f"{head}:{workflow}"))
+    before = safe_load_yaml(git(Path("."), "show", f"{merge_base}:{workflow}"))
+    after = safe_load_yaml(git(Path("."), "show", f"{head}:{workflow}"))
     return {key: workflow_inputs(before, lane) != workflow_inputs(after, lane) for key, lane in lanes.items()}
 
 

@@ -6,16 +6,19 @@ import json
 import re
 from pathlib import Path
 
-import yaml
-
 from ci_esta.adoption import find_resolve_lane_evidence_permission_gaps
 from ci_esta.testing.lane_inference import EXTENDS, resolve
 from ci_esta.testing.workflow_policy import (
     find_implicit_success_in_workflow,
     find_release_scope_issues_in_workflow,
 )
-from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
+from ci_esta.workflow_contracts import (
+    is_ci_esta_action,
+    normalize_uses_target,
+    parse_static_json_map,
+)
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
+from ci_esta.yaml_io import safe_load_yaml
 
 DEFAULT_GATE = "Validation gate"
 
@@ -27,7 +30,7 @@ def check(workflow: Path, lanes: Path | None, repo: Path = Path("."), gate_name:
     A workflow with no lane conditions and no lane file has a plain gate: every job must reach it, and no lanes apply.
     Returns what was checked.
     """
-    parsed = yaml.safe_load(workflow.read_text())
+    parsed = safe_load_yaml(workflow.read_text())
     jobs = parsed["jobs"]
     gate_ids = [name for name, job in jobs.items() if job.get("name", name) == gate_name]
     if len(gate_ids) != 1:
@@ -172,7 +175,6 @@ def _check_no_unmapped_skips(jobs: dict, gate_id: str, reached: set[str] | None 
         )
 
 
-ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 
 
@@ -210,16 +212,11 @@ def _check_reuse_coverage(workflow_env: dict, jobs: dict, planner: str) -> None:
 
 
 def _json_input(value: object, environment: dict, job_id: str, name: str) -> dict:
-    text = str(value).strip()
-    reference = ENV_REFERENCE.match(text)
-    if reference:
-        text = str(environment.get(reference.group(1), ""))
-    try:
-        parsed = json.loads(text)
-    except ValueError as error:
-        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks") from error
-    if not isinstance(parsed, dict):
+    parsed, _, error = parse_static_json_map(value, environment, name)
+    if error and "expected a JSON object" in error:
         raise ValueError(f"{job_id}: {name} must be a JSON object")
+    if parsed is None:
+        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks")
     return parsed
 
 

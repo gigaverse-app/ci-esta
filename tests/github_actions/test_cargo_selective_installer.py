@@ -11,6 +11,7 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,11 +19,18 @@ FETCH_SCRIPT = ROOT / "scripts/ci/fetch-release.sh"
 INSTALL_SCRIPT = ROOT / "scripts/ci/install-cargo-selective.sh"
 VALIDATE_ACTIONS = ROOT / "actions/lint-ci-code/validate_actions.py"
 
+PINNED_V020_CHECKSUMS = [
+    ("Linux", "x86_64", "x86_64-unknown-linux-gnu", "18cd889de36cf12fcf9cd5f65cc5b9d08d73c1b3af70eab792f0bea4e84dbb68"),
+    ("Linux", "aarch64", "aarch64-unknown-linux-gnu", "e72fe19025f503c5e4159bccd06a0880c52e33b1ad3e2e26c9b1fd27dc434bc6"),
+    ("Darwin", "arm64", "aarch64-apple-darwin", "70d534b0de67f08a2f194fbf625d9c665f9900911b3d1e3479075f9eb9ee607b"),
+    ("Darwin", "x86_64", "x86_64-apple-darwin", "56f06098e91b4f5fcea2f32787439855f8be97982c00db7bbf95b211a25231ff"),
+]
 
-def _make_tarball(archive: Path, binary_body: str = "#!/bin/sh\necho 'cargo-selective 0.2.0'\n") -> str:
+
+def _make_tarball(archive: Path, binary_body: str = "#!/bin/sh\necho 'cargo-selective 0.3.0'\n") -> str:
     with tarfile.open(archive, "w:gz") as tar:
         data = binary_body.encode("utf-8")
-        info = tarfile.TarInfo(name="cargo-selective-0.2.0/cargo-selective")
+        info = tarfile.TarInfo(name="cargo-selective-0.3.0/cargo-selective")
         info.size = len(data)
         info.mode = 0o755
         tar.addfile(info, io.BytesIO(data))
@@ -89,7 +97,7 @@ def test_action_manifests_wire_shared_installer_without_duplication() -> None:
         step for step in plan["runs"]["steps"] if "install-cargo-selective.sh" in str(step.get("run", ""))
     )
     assert plan_install["continue-on-error"] is True
-    assert "inputs.install-cargo-selective == 'true'" in plan_install["if"]
+    assert "steps.tools.outputs.install-cargo-selective == 'true'" in plan_install["if"]
 
     run_cargo = yaml.safe_load((ROOT / "actions/run-cargo-tests/action.yml").read_text(encoding="utf-8"))
     assert run_cargo["inputs"]["install-cargo-selective"]["default"] == "false"
@@ -102,6 +110,45 @@ def test_action_manifests_wire_shared_installer_without_duplication() -> None:
         step for step in run_cargo["runs"]["steps"] if "install-cargo-selective.sh" in str(step.get("run", ""))
     )
     assert "inputs.install-cargo-selective == 'true'" in cargo_install["if"]
+
+
+@pytest.mark.parametrize(("os_name", "arch", "triple", "expected_sha"), PINNED_V020_CHECKSUMS)
+def test_pinned_v020_all_four_platforms_resolve_exact_url_and_checksum(
+    tmp_path: Path, os_name: str, arch: str, triple: str, expected_sha: str
+) -> None:
+    archive = tmp_path / "tampered.tar.gz"
+    _make_tarball(archive)
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    url_log = tmp_path / "url.log"
+    (stub_bin / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        'out=""; url=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "${prev:-}" = "--output" ]; then out="$arg"; fi\n'
+        '  prev="$arg"; url="$arg"\n'
+        "done\n"
+        f'printf "%s\\n" "$url" > {str(url_log)!r}\n'
+        f'cp {str(archive)!r} "$out"\n',
+        encoding="utf-8",
+    )
+    (stub_bin / "curl").chmod(0o755)
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    env = {
+        **os.environ,
+        "PATH": _clean_path_without_cargo_selective(stub_bin),
+        "RUNNER_TEMP": str(runner_temp),
+        "CARGO_SELECTIVE_OS": os_name,
+        "CARGO_SELECTIVE_ARCH": arch,
+    }
+    res = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True)
+    assert res.returncode != 0
+    assert f"expected {expected_sha}" in res.stderr
+    assert url_log.read_text(encoding="utf-8").strip() == (
+        f"https://github.com/aviadr1/cargo-selective/releases/download/v0.2.0/cargo-selective-0.2.0-{triple}.tar.gz"
+    )
 
 
 def test_install_cargo_selective_downloads_verifies_and_rest_api_falls_back(tmp_path: Path) -> None:
@@ -126,8 +173,8 @@ def test_install_cargo_selective_downloads_verifies_and_rest_api_falls_back(tmp_
         'if [[ "$url" == *"/releases/download/"* ]]; then\n'
         "  exit 22\n"
         "fi\n"
-        'if [[ "$url" == *"/releases/tags/v0.2.0" ]]; then\n'
-        '  printf \'{"assets":[{"id":4242,"name":"cargo-selective-0.2.0-x86_64-unknown-linux-gnu.tar.gz"}]}\'\n'
+        'if [[ "$url" == *"/releases/tags/v0.3.0" ]]; then\n'
+        '  printf \'{"assets":[{"id":4242,"name":"cargo-selective-0.3.0-x86_64-unknown-linux-gnu.tar.gz"}]}\'\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$url" == *"/releases/assets/4242" ]]; then\n'
@@ -149,7 +196,7 @@ def test_install_cargo_selective_downloads_verifies_and_rest_api_falls_back(tmp_
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_PATH": str(gh_path),
         "GITHUB_OUTPUT": str(gh_out),
-        "CARGO_SELECTIVE_VERSION": "0.2.0",
+        "CARGO_SELECTIVE_VERSION": "0.3.0",
         "CARGO_SELECTIVE_SHA256": digest,
         "CARGO_SELECTIVE_OS": "Linux",
         "CARGO_SELECTIVE_ARCH": "x86_64",
@@ -163,13 +210,13 @@ def test_install_cargo_selective_downloads_verifies_and_rest_api_falls_back(tmp_
     binary = installed_dir / "cargo-selective"
     assert binary.is_file()
     ver_out = subprocess.check_output([str(binary)], text=True).strip()
-    assert ver_out == "cargo-selective 0.2.0"
+    assert ver_out == "cargo-selective 0.3.0"
 
     outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
-    assert outputs == {"available": "true", "version": "0.2.0"}
+    assert outputs == {"available": "true", "version": "0.3.0"}
     logged = curl_log.read_text(encoding="utf-8").splitlines()
-    assert any("/releases/download/v0.2.0/" in line for line in logged)
-    assert any("/releases/tags/v0.2.0" in line for line in logged)
+    assert any("/releases/download/v0.3.0/" in line for line in logged)
+    assert any("/releases/tags/v0.3.0" in line for line in logged)
     assert any("/releases/assets/4242" in line for line in logged)
 
 
@@ -207,13 +254,13 @@ def test_install_cargo_selective_checksum_mismatch_hard_fails(tmp_path: Path) ->
     assert res.returncode != 0
     assert "SHA-256 checksum mismatch" in res.stderr
     assert not (runner_temp / "cargo-selective-bin/cargo-selective").exists()
-    assert not (runner_temp / "cargo-selective-downloads/cargo-selective-0.1.0-x86_64-unknown-linux-gnu.tar.gz").exists()
+    assert not (runner_temp / "cargo-selective-downloads/cargo-selective-0.2.0-x86_64-unknown-linux-gnu.tar.gz").exists()
 
 
 def test_install_cargo_selective_custom_version_requires_sha256(tmp_path: Path) -> None:
     env = {
         **os.environ,
-        "CARGO_SELECTIVE_VERSION": "0.2.0",
+        "CARGO_SELECTIVE_VERSION": "0.3.0",
         "CARGO_SELECTIVE_SHA256": "",
     }
     res = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True)
@@ -247,12 +294,12 @@ def test_install_cargo_selective_preserves_preinstalled_binary(tmp_path: Path) -
 
 
 def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstalled(tmp_path: Path) -> None:
-    archive = tmp_path / "fixture-0.2.0.tar.gz"
-    digest = _make_tarball(archive, "#!/bin/sh\necho 'cargo-selective 0.2.0'\n")
+    archive = tmp_path / "fixture-0.3.0.tar.gz"
+    digest = _make_tarball(archive, "#!/bin/sh\necho 'cargo-selective 0.3.0'\n")
 
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()
-    (stub_bin / "cargo-selective").write_text("#!/bin/sh\necho 'cargo-selective 0.1.0'\n", encoding="utf-8")
+    (stub_bin / "cargo-selective").write_text("#!/bin/sh\necho 'cargo-selective 0.2.0'\n", encoding="utf-8")
     (stub_bin / "cargo-selective").chmod(0o755)
     curl_called = tmp_path / "curl-called"
     (stub_bin / "curl").write_text(
@@ -277,7 +324,7 @@ def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstal
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_PATH": str(gh_path),
         "GITHUB_OUTPUT": str(gh_out),
-        "CARGO_SELECTIVE_VERSION": "0.2.0",
+        "CARGO_SELECTIVE_VERSION": "0.3.0",
         "CARGO_SELECTIVE_SHA256": digest,
         "CARGO_SELECTIVE_OS": "Linux",
         "CARGO_SELECTIVE_ARCH": "x86_64",
@@ -287,9 +334,9 @@ def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstal
     assert curl_called.exists(), "Mismatched preinstalled binary must not satisfy explicit version request"
     installed_dir = Path(gh_path.read_text(encoding="utf-8").strip())
     assert installed_dir == runner_temp / "cargo-selective-bin"
-    assert subprocess.check_output([str(installed_dir / "cargo-selective")], text=True).strip() == "cargo-selective 0.2.0"
+    assert subprocess.check_output([str(installed_dir / "cargo-selective")], text=True).strip() == "cargo-selective 0.3.0"
     outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
-    assert outputs == {"available": "true", "version": "0.2.0"}
+    assert outputs == {"available": "true", "version": "0.3.0"}
 
     # Matching explicit version preserves the preinstalled binary without downloading.
     curl_called.unlink()
@@ -297,7 +344,7 @@ def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstal
     gh_out_match = tmp_path / "gh_out_match.txt"
     env_match = {
         **env,
-        "CARGO_SELECTIVE_VERSION": "0.1.0",
+        "CARGO_SELECTIVE_VERSION": "0.2.0",
         "CARGO_SELECTIVE_SHA256": "",
         "GITHUB_PATH": str(gh_path_match),
         "GITHUB_OUTPUT": str(gh_out_match),
@@ -307,7 +354,7 @@ def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstal
     assert not curl_called.exists()
     assert not gh_path_match.exists()
     outputs_match = dict(line.split("=", 1) for line in gh_out_match.read_text(encoding="utf-8").splitlines())
-    assert outputs_match == {"available": "true", "version": "0.1.0"}
+    assert outputs_match == {"available": "true", "version": "0.2.0"}
 
 
 def test_install_cargo_selective_unsupported_platform_warns_and_sets_available_false(tmp_path: Path) -> None:
@@ -318,11 +365,11 @@ def test_install_cargo_selective_unsupported_platform_warns_and_sets_available_f
         **os.environ,
         "PATH": _clean_path_without_cargo_selective(stub_bin),
         "GITHUB_OUTPUT": str(gh_out),
-        "CARGO_SELECTIVE_OS": "Darwin",
-        "CARGO_SELECTIVE_ARCH": "arm64",
+        "CARGO_SELECTIVE_OS": "Windows_NT",
+        "CARGO_SELECTIVE_ARCH": "x86_64",
     }
     res = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "::warning::cargo-selective v0.1.0 has no published binary for platform aarch64-apple-darwin" in res.stdout
+    assert "::warning::cargo-selective v0.2.0 has no published binary for platform x86_64-pc-windows-msvc" in res.stdout
     outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
     assert outputs == {"available": "false", "version": ""}

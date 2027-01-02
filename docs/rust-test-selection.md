@@ -68,10 +68,12 @@ lane guards, and gates everything with `validation-gate@v1`.
 Both [`plan-work`](../actions/plan-work/action.yml) and
 [`run-cargo-tests`](../actions/run-cargo-tests/action.yml) accept `install-cargo-selective: 'true'`
 (default `'false'` to keep `@v1` upgrades behavior-preserving for existing adopters) to install the
-toolkit's pinned, SHA-256-verified `cargo-selective` binary under `$RUNNER_TEMP` and prepend it to
-`PATH`, while preserving any preinstalled binary and falling back to package precision on
-unsupported platforms or transient download errors. `run-cargo-tests` also installs `cargo-nextest`
-automatically via `taiki-e/install-action@v2` when `cargo nextest --version` is missing.
+toolkit's pinned, SHA-256-verified `cargo-selective` `v0.2.0` binary (Linux `x86_64`/`aarch64` and
+macOS `arm64`/`x86_64`) under `$RUNNER_TEMP` and prepend it to `PATH`, while preserving any
+preinstalled binary and falling back to package precision on unsupported platforms or transient
+download errors. `plan-work` also skips installing `cargo-selective` and Bun on full checkpoints.
+`run-cargo-tests` installs `cargo-nextest` automatically via `taiki-e/install-action@v2` when
+`cargo nextest --version` is missing.
 
 If a job needs `cargo-selective` standalone (for example to run `ci-esta cargo-declarations --strict`
 or custom commands), call [`setup-cargo-selective`](../actions/setup-cargo-selective/action.yml):
@@ -81,8 +83,8 @@ or custom commands), call [`setup-cargo-selective`](../actions/setup-cargo-selec
   uses: gigaverse-app/ci-esta/actions/setup-cargo-selective@v1
   # Optional overrides: any custom version requires an explicit sha256 checksum.
   # with:
-  #   version: '0.1.0'
-  #   sha256: 'eefdef929125012b4691a02b83156a65a7029ec39e5a32b5319bfab380c049fd'
+  #   version: '0.2.0'
+  #   sha256: '18cd889de36cf12fcf9cd5f65cc5b9d08d73c1b3af70eab792f0bea4e84dbb68'
 ```
 
 `setup-cargo-selective` exposes `available` (`'true'` or `'false'`) and `version` outputs, hard-fails

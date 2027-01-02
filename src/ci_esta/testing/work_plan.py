@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from pytest_selective.checkpoint import full_checkpoint_reason
@@ -26,8 +27,14 @@ from ci_esta.git import git
 from ci_esta.package_inputs import PackageInputsUnavailable, PackageKind, changed_package_inputs
 from ci_esta.testing.baseline_policy import BaselineKind, comparison
 from ci_esta.testing.bun.graph import bun_lane_reasons
-from ci_esta.testing.cargo.graph import cargo_lane_reasons
-from ci_esta.testing.lane_inference import resolve
+from ci_esta.testing.cargo.lanes import CargoPlanCache, cargo_check_lanes, cargo_lane_reasons
+from ci_esta.testing.cargo.packages import WorkPlan
+from ci_esta.testing.lane_inference import (
+    LaneRunner,
+    cargo_commands,
+    lanes_for_runner,
+    resolve,
+)
 from ci_esta.testing.lane_report import render
 from ci_esta.testing.lane_rules import (
     BUN_ENVIRONMENT,
@@ -38,27 +45,6 @@ from ci_esta.testing.lane_rules import (
     effective,
 )
 from ci_esta.workflow_graph import ALL, WorkflowGraph, changed_job_lanes, downstream_workflow_edit
-
-
-def plan_work(
-    repo: Path,
-    config: LaneConfig,
-    base: str,
-    head: str,
-    *,
-    full: bool = False,
-    bun: str = "bun",
-    rules: list[Rule] | None = None,
-    previous_failures: list[str] | None = None,
-) -> LanePlan:
-    """pytest-selective's lane plan, with CI changes routed through the workflow graph.
-
-    `rules` are the rules in force (`ci-esta lanes` lists them); None keeps the built-in defaults.
-    `previous_failures` are test files that failed in the previous run: their lanes run even when this
-    change reaches none of them, so a fix elsewhere still has to prove them.
-    """
-    result = _plan_changes(repo, config, base, head, full=full, bun=bun, rules=rules)
-    return admit_previous_failures(result, config, previous_failures or [])
 
 
 def admit_previous_failures(result: LanePlan, config: LaneConfig, failures: list[str]) -> LanePlan:
@@ -77,16 +63,25 @@ def _environment_when(rules: list[Rule], name: str, select_target: str) -> list[
     return rule.when if rule is not None and rule.select == [select_target] else None
 
 
-def _plan_changes(
+def plan_work(
     repo: Path,
     config: LaneConfig,
     base: str,
     head: str,
     *,
-    full: bool,
-    bun: str,
-    rules: list[Rule] | None,
-) -> LanePlan:
+    full: bool = False,
+    bun: str = "bun",
+    rules: list[Rule] | None = None,
+    previous_failures: list[str] | None = None,
+    runner_roots: Mapping[str, Mapping[LaneRunner, list[str]]] | None = None,
+) -> WorkPlan:
+    """pytest-selective's lane plan, with CI changes routed through the workflow graph.
+
+    `rules` are the rules in force (`ci-esta lanes` lists them); None keeps the built-in defaults.
+    `previous_failures` are test files that failed in the previous run: their lanes run even when this
+    change reaches none of them, so a fix elsewhere still has to prove them.
+    `runner_roots` narrows each lane's test roots per runner; None keeps every lane unscoped.
+    """
     rules = effective([], []) if rules is None else rules
     python = by_name(rules, PYTHON_ENVIRONMENT)
     if python is None or python.origin != "built-in":
@@ -102,12 +97,36 @@ def _plan_changes(
         # The selector's built-in policy treats non-Markdown .github/ files as global inputs because
         # it cannot see workflows. The workflow graph can, so keep only the environment defaults.
         config = config.model_copy(update={"global_inputs": list(DEFAULT_GLOBAL_INPUTS)})
-    result = plan(repo, config, base, head, full=full)
-    if full or not result.changed or result.reason.startswith("full-suite fallback"):
-        return result
+    python_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.PYTHON)
+    python_config = config.model_copy(update={"lanes": python_lanes}) if runner_roots else config
+    cache = CargoPlanCache(repo)
+    check_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.CARGO_CHECK)
+    check_manifests: dict[str, set[str]] = {}
+    downstream: set[str] = set()
+
+    def finish(result: LanePlan) -> WorkPlan:
+        # Only a lane admitted solely by compile units may narrow its Cargo command.
+        result = admit_previous_failures(result, config, previous_failures or [])
+        return cargo_check_lanes(cache, result, check_lanes, check_manifests, cargo_environment, downstream)
+
+    result = plan(repo, python_config, base, head, full=full)
+    complete = full or not result.changed or result.reason.startswith("full-suite fallback")
+    # A rooted override can inherit a check command even on a full checkpoint.
+    unscoped = {name for name, lane in config.lanes.items() if lane.roots and name not in (runner_roots or {})}
+    if complete and not unscoped:
+        return finish(result)
     try:
-        before, after = WorkflowGraph(repo, base), WorkflowGraph(repo, head)
+        after = WorkflowGraph.for_revision(repo, head)
+        unknown: set[str] = set()
+        commands = cargo_commands(after, unknown=unknown)
+        check_manifests = commands[LaneRunner.CARGO_CHECK]
+        check_lanes.update({name: config.lanes[name] for name in unscoped & check_manifests.keys()})
+        if complete:
+            return finish(result)
+        before = WorkflowGraph.for_revision(repo, base)
         reasons = changed_job_lanes(before, after, set(result.changed))
+        if uncertain := unknown & set(check_lanes):
+            reasons["full-suite fallback: unknown Cargo command"] = uncertain
         for reason, lanes in python_entry_lanes(repo, config, base, head, (before, after), set(result.changed)).items():
             reasons.setdefault(reason, set()).update(lanes)
     except DependencyDeclarationError:
@@ -115,10 +134,10 @@ def _plan_changes(
         raise
     except Exception as error:  # noqa: BLE001 - an unreadable workflow must run work, never skip it
         reason = f"full-suite fallback: workflow graph unavailable: {error}"
-        return result.model_copy(
+        return finish(result.model_copy(
             update={"lanes": dict.fromkeys(config.lanes, True), "reason": reason,
                     "lane_reasons": {name: [reason] for name in config.lanes}}
-        )
+        ))
     # Bun and Cargo tests reach lanes through their native dependency graphs, built from the checked-out head.
     selected_files = set(result.selected)
     admitted = {name for name, selected in result.lanes.items() if selected}
@@ -126,13 +145,25 @@ def _plan_changes(
         path for path in result.changed
         if downstream_workflow_edit(before.documents.get(path, {}), after.documents.get(path, {}))
     }
+    bun_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.BUN)
+    cargo_lanes = lanes_for_runner(config.lanes, runner_roots, LaneRunner.CARGO)
+    explicit_cargo_lanes = {
+        name for name, by_runner in (runner_roots or {}).items() if LaneRunner.CARGO in by_runner
+    }
+    test_commands = commands[LaneRunner.CARGO]
+    # A check-only override cannot prove the runtime inputs of a test command or alias.
+    if misplaced := (test_commands.keys() & check_lanes.keys()) - cargo_lanes.keys():
+        reasons["full-suite fallback: Cargo test command in a check-only lane"] = misplaced
+    cargo_claimants = (explicit_cargo_lanes | set(test_commands)) & set(cargo_lanes)
+    cargo_manifests = {name: paths for name, paths in test_commands.items() if name in cargo_lanes and paths}
     bun_reasons = bun_lane_reasons(
-        repo, config.lanes, set(result.changed), bun, bun_environment,
+        repo, bun_lanes, set(result.changed), bun, bun_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
     )
     cargo_reasons = cargo_lane_reasons(
-        repo, config.lanes, set(result.changed), cargo_environment,
+        repo, cargo_lanes, set(result.changed), cargo_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
+        claimants=cargo_claimants, command_manifests=cargo_manifests, cache=cache if check_lanes else None,
     )
     # A job that builds a package runs when that ecosystem's package inputs change, as the build tools list them.
     package_lanes = after.package_lanes()
@@ -155,7 +186,7 @@ def _plan_changes(
     for rule in generic:
         for path in rule.fired_by(set(result.changed)):
             reasons[f"rule {rule.name}: {path}" + (f" ({rule.reason})" if rule.reason else "")] = targets(
-                rule, after, package_lanes, set(bun_reasons), set(cargo_reasons)
+                rule, after, package_lanes, set(bun_reasons), set(cargo_reasons) | set(check_lanes)
             )
     lanes = dict(result.lanes)
     evidence = {
@@ -176,9 +207,9 @@ def _plan_changes(
     reason = result.reason
     if len(selected_files) != len(result.selected) and reason.startswith("dependency closure:"):
         reason = f"dependency closure: {len(selected_files)} test files"
-    return result.model_copy(
+    return finish(result.model_copy(
         update={"lanes": lanes, "lane_reasons": evidence, "selected": sorted(selected_files), "reason": reason}
-    )
+    ))
 
 
 def python_entry_lanes(
@@ -305,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         config = resolved.config
         result = plan_work(
             args.repo, config, args.base, args.head, full=args.full is not None, bun=args.bun, rules=resolved.rules,
-            previous_failures=failures,
+            previous_failures=failures, runner_roots=resolved.runner_roots,
         )
         if args.full is not None:
             result.reason = args.full
@@ -331,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
                 for name, enabled in result.lanes.items():
                     output.write(f"{name}={str(enabled).lower()}\n")
             output.write(f"lanes={json.dumps(result.lanes)}\n")
+            if args.action_output or result.cargo_packages:
+                output.write(f"cargo-packages={json.dumps(result.cargo_packages)}\n")
     return 0
 
 

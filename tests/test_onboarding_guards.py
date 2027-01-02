@@ -1165,3 +1165,484 @@ def test_reuse_after_merge_starves_cache_ref_name_dispatch_and_push_override(tmp
     )
     _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(push_override_doc, sort_keys=False))
     assert "reuse-after-merge-starves-cache" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+# ---------------------------------------------------------------------------
+# 6. Lane-input scoping & per-lane receipt poka-yoke guards
+# ---------------------------------------------------------------------------
+
+
+def _multi_lane_workflow(
+    *,
+    lanes: object = '{"backend":"Backend","frontend":"Frontend"}',
+    input_paths: object = "OMIT",
+    lanes_config: object = "OMIT",
+    lane_input_paths: object = "OMIT",
+    lane_keys: object = "OMIT",
+    allow_reuse: object = "OMIT",
+    plan_outputs: dict[str, object] | None = None,
+    backend_receipt_name: str = "${{ fromJSON(needs.plan.outputs.receipts || '{}').backend || 'Uncached' }}",
+    frontend_receipt_name: str = "${{ fromJSON(needs.plan.outputs.receipts || '{}').frontend || 'Uncached' }}",
+    plan_job_id: str = "plan",
+    workflow_env: dict[str, object] | None = None,
+) -> dict[str, object]:
+    evidence_with: dict[str, object] = {
+        "lanes": lanes,
+        "reuse-after-merge": "true",
+    }
+    if input_paths != "OMIT":
+        evidence_with["input-paths"] = input_paths
+    if lanes_config != "OMIT":
+        evidence_with["lanes-config"] = lanes_config
+    if lane_input_paths != "OMIT":
+        evidence_with["lane-input-paths"] = lane_input_paths
+    if lane_keys != "OMIT":
+        evidence_with["lane-keys"] = lane_keys
+    if allow_reuse != "OMIT":
+        evidence_with["allow-reuse"] = allow_reuse
+
+    outputs = (
+        plan_outputs
+        if plan_outputs is not None
+        else {
+            "receipts": "${{ steps.evidence.outputs.receipts || '{}' }}",
+            "reused": "${{ steps.evidence.outputs.reused || '{}' }}",
+        }
+    )
+    doc: dict[str, object] = {
+        "name": "CI",
+        "on": {"pull_request": None, "push": {"branches": ["main"]}},
+        "permissions": {
+            "actions": "read",
+            "checks": "read",
+            "contents": "read",
+            "pull-requests": "read",
+        },
+        "concurrency": {
+            "group": "ci-${{ github.ref }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        },
+        "jobs": {
+            plan_job_id: {
+                "runs-on": "ubuntu-latest",
+                "timeout-minutes": 5,
+                "outputs": outputs,
+                "steps": [
+                    {
+                        "name": "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}",
+                        "if": "github.event_name == 'pull_request'",
+                        "run": "true",
+                    },
+                    {
+                        "id": "evidence",
+                        "uses": "gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1",
+                        "with": evidence_with,
+                    },
+                ],
+            },
+            "backend": {
+                "name": "Backend",
+                "needs": plan_job_id,
+                "runs-on": "ubuntu-latest",
+                "timeout-minutes": 10,
+                "steps": [
+                    {"run": "echo backend"},
+                    {"name": backend_receipt_name, "run": "true"},
+                ],
+            },
+            "frontend": {
+                "name": "Frontend",
+                "needs": plan_job_id,
+                "runs-on": "ubuntu-latest",
+                "timeout-minutes": 10,
+                "steps": [
+                    {"run": "echo frontend"},
+                    {"name": frontend_receipt_name, "run": "true"},
+                ],
+            },
+        },
+    }
+    if workflow_env:
+        doc["env"] = workflow_env
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("input_paths", "workflow_env"),
+    [
+        ('["backend","frontend",".github/workflows/ci.yml"]', None),
+        ("${{ steps.inputs.outputs.paths }}", None),
+        ("${{ env.GLOBAL_PATHS }}", {"GLOBAL_PATHS": '["backend","frontend"]'}),
+    ],
+    ids=["literal-array", "dynamic-step-output", "env-reference"],
+)
+def test_coarse_lane_inputs_flags_multi_lane_shared_input_paths(
+    tmp_path: Path,
+    input_paths: str,
+    workflow_env: dict[str, object] | None,
+) -> None:
+    """INVARIANT: >=2 independent lanes sharing one global input-paths without lanes-config/lane-input-paths is flagged."""
+    from ci_esta.check_repo import check_repo
+
+    doc = _multi_lane_workflow(
+        input_paths=input_paths,
+        workflow_env=workflow_env,
+        plan_outputs={
+            "receipt": "${{ steps.evidence.outputs.receipt || '' }}",
+            "reused": "${{ steps.evidence.outputs.reused || '{}' }}",
+        },
+        backend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+        frontend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    report = inspect_adoption(tmp_path)
+    matches = [item for item in report.suggestions if item.id == "coarse-lane-inputs"]
+    assert len(matches) == 1
+    assert matches[0].evidence == [".github/workflows/ci.yml"]
+    assert "2 lanes" in matches[0].advice
+    assert "ci-esta replay" in matches[0].advice
+
+    # Surfaces as medium in doctor with fix command, and remains advisory (non-blocking) in check-repo.
+    doctor_report = diagnose(tmp_path)
+    by_id = {item.id: item for item in doctor_report.findings}
+    assert by_id["coarse-lane-inputs"].priority is Priority.MEDIUM
+    assert by_id["coarse-lane-inputs"].command == "ci-esta add evidence-reuse"
+    assert check_repo(tmp_path, strict=True).ok
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Whole-tree mode (omitted input-paths)
+        {"input_paths": "OMIT"},
+        # Empty input-paths array
+        {"input_paths": "[]"},
+        # Single lane with global input-paths
+        {"lanes": '{"backend":"Backend"}', "input_paths": '["backend"]'},
+        # Single logical planner lane expanded across matrix cells via lane-keys
+        {
+            "lanes": '{"py311":"Tests (3.11)","py314":"Tests (3.14)"}',
+            "lane_keys": '{"tests":["py311","py314"]}',
+            "input_paths": '["src","tests"]',
+        },
+        # Per-lane lanes-config present
+        {"lanes_config": ".github/ci-lanes.json", "input_paths": '["pyproject.toml"]'},
+        # Per-lane lane-input-paths present
+        {"lane_input_paths": '{"backend":["backend/**"],"frontend":["frontend/**"]}', "input_paths": '["pyproject.toml"]'},
+        # Disabled reuse
+        {"input_paths": '["backend","frontend"]', "allow_reuse": "false"},
+    ],
+    ids=[
+        "whole-tree",
+        "empty-input-paths",
+        "single-lane",
+        "single-logical-matrix-lane",
+        "uses-lanes-config",
+        "uses-lane-input-paths",
+        "allow-reuse-false",
+    ],
+)
+def test_coarse_lane_inputs_has_zero_false_positives(tmp_path: Path, kwargs: dict[str, object]) -> None:
+    doc = _multi_lane_workflow(**kwargs)
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+    if kwargs.get("lanes_config") == ".github/ci-lanes.json":
+        _write(
+            tmp_path,
+            ".github/ci-lanes.json",
+            json.dumps(
+                {
+                    "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                    "lanes": {
+                        "backend": {"inputs": ["backend/**"]},
+                        "frontend": {"inputs": ["frontend/**"]},
+                    },
+                }
+            ),
+        )
+
+    assert "coarse-lane-inputs" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+@pytest.mark.parametrize(
+    ("global_inputs", "expected_tokens"),
+    [
+        ([".github/**", "pyproject.toml"], [".github/**"]),
+        ([".github/", "pyproject.toml"], [".github"]),
+        (["**"], ["**"]),
+        (["README.md", ".github/ci-lanes.json"], ["README.md"]),
+        (["docs/**", "documentation/**", "CHANGELOG.md", "**/*.md"], ["docs/**", "documentation/**", "CHANGELOG.md", "**/*.md"]),
+        ([".github/**", "README.md", "docs"], [".github/**", "README.md", "docs"]),
+    ],
+)
+def test_overbroad_global_inputs_flags_catchall_ci_and_docs_patterns(
+    tmp_path: Path,
+    global_inputs: list[str],
+    expected_tokens: list[str],
+) -> None:
+    """INVARIANT: Catch-all .github/** and pure docs entries in lanes-config global_inputs are flagged."""
+    from ci_esta.check_repo import check_repo
+
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": global_inputs,
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(lanes_config=".github/ci-lanes.json")
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    report = inspect_adoption(tmp_path)
+    matches = [item for item in report.suggestions if item.id == "overbroad-global-inputs"]
+    assert len(matches) == 1
+    assert matches[0].evidence == [".github/workflows/ci.yml", ".github/ci-lanes.json"]
+    for token in expected_tokens:
+        assert token in matches[0].advice
+
+    # Medium in doctor, advisory (non-blocking) in check-repo.
+    doctor_report = diagnose(tmp_path)
+    by_id = {item.id: item for item in doctor_report.findings}
+    assert by_id["overbroad-global-inputs"].priority is Priority.MEDIUM
+    assert check_repo(tmp_path, strict=True).ok
+
+
+def test_overbroad_global_inputs_also_checks_inline_input_paths_in_per_lane_mode(tmp_path: Path) -> None:
+    doc = _multi_lane_workflow(
+        lane_input_paths='{"backend":["backend/**"],"frontend":["frontend/**"]}',
+        input_paths='[".github/**","README.md"]',
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "overbroad-global-inputs"]
+    assert len(matches) == 1
+    assert ".github/**" in matches[0].advice
+    assert "README.md" in matches[0].advice
+
+
+def test_overbroad_global_inputs_has_zero_false_positives_on_narrow_globals_and_lane_scoped_docs(
+    tmp_path: Path,
+) -> None:
+    """Narrow workflow/config globals and README/docs scoped to a specific lane are never flagged."""
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [
+                    ".github/ci-lanes.json",
+                    ".github/workflows/ci.yml",
+                    ".github/actions/shared/**",
+                    "pyproject.toml",
+                    "uv.lock",
+                    "docs/openapi.json",
+                ],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**", "README.md"]},
+                    "frontend": {"inputs": ["frontend/**", "docs/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(lanes_config=".github/ci-lanes.json")
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    ids = {item.id for item in inspect_adoption(tmp_path).suggestions}
+    assert "overbroad-global-inputs" not in ids
+    assert "coarse-lane-inputs" not in ids
+    assert "per-lane-receipt-mismatch" not in ids
+
+
+@pytest.mark.parametrize(
+    ("plan_outputs", "backend_receipt", "frontend_receipt", "expected_fragment"),
+    [
+        # Planner only exports singular receipt and lane jobs read singular receipt
+        (
+            {"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+            "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "exports singular `steps.evidence.outputs.receipt` without `steps.evidence.outputs.receipts`",
+        ),
+        # Planner exports both receipts and receipt, but one lane job forgot to migrate
+        (
+            {
+                "receipts": "${{ steps.evidence.outputs.receipts || '{}' }}",
+                "receipt": "${{ steps.evidence.outputs.receipt || '' }}",
+            },
+            "${{ fromJSON(needs.plan.outputs.receipts || '{}').backend || 'Uncached' }}",
+            "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "'frontend'",
+        ),
+        # Planner exports receipts only, but a lane job still reads legacy singular receipt
+        (
+            {"receipts": "${{ steps.evidence.outputs.receipts || '{}' }}"},
+            "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "${{ fromJSON(needs.plan.outputs.receipts || '{}').frontend || 'Uncached' }}",
+            "'backend'",
+        ),
+    ],
+    ids=["planner-singular-only", "one-lane-unmigrated", "lane-reads-missing-singular"],
+)
+def test_per_lane_receipt_mismatch_catches_silent_zero_reuse_and_blocks_check_repo(
+    tmp_path: Path,
+    plan_outputs: dict[str, object],
+    backend_receipt: str,
+    frontend_receipt: str,
+    expected_fragment: str,
+) -> None:
+    """INVARIANT: Multi-lane per-lane resolve-lane-evidence reading singular outputs.receipt fails check-repo."""
+    from ci_esta.check_repo import CheckSource, check_repo
+
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(
+        lanes_config=".github/ci-lanes.json",
+        plan_outputs=plan_outputs,
+        backend_receipt_name=backend_receipt,
+        frontend_receipt_name=frontend_receipt,
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    adoption = inspect_adoption(tmp_path)
+    matches = [item for item in adoption.suggestions if item.id == "per-lane-receipt-mismatch"]
+    assert len(matches) == 1
+    assert expected_fragment in matches[0].advice
+
+    # High priority in doctor AND blocking in check-repo (even without --strict).
+    doctor_report = diagnose(tmp_path)
+    by_id = {item.id: item for item in doctor_report.findings}
+    assert by_id["per-lane-receipt-mismatch"].priority is Priority.HIGH
+    assert by_id["per-lane-receipt-mismatch"].command == "ci-esta add evidence-reuse"
+
+    check_report = check_repo(tmp_path, strict=False)
+    assert not check_report.ok
+    blocking = [item for item in check_report.failures if item.id == "per-lane-receipt-mismatch"]
+    assert len(blocking) == 1
+    assert blocking[0].source is CheckSource.ADOPTION
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Single-lane lanes-config still populates singular receipt at runtime
+        {
+            "lanes": '{"backend":"Backend"}',
+            "lanes_config": ".github/ci-lanes.json",
+            "plan_outputs": {"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+            "backend_receipt_name": "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "frontend_receipt_name": "echo done",
+        },
+        # Single logical matrix lane via lane-keys shares one identical receipt
+        {
+            "lanes": '{"py311":"Tests (3.11)","py314":"Tests (3.14)"}',
+            "lane_keys": '{"backend":["py311","py314"]}',
+            "lanes_config": ".github/ci-lanes.json",
+            "plan_outputs": {"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+            "backend_receipt_name": "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "frontend_receipt_name": "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+        },
+        # Global mode (not per-lane) with singular receipt
+        {
+            "input_paths": '["backend","frontend"]',
+            "plan_outputs": {"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+            "backend_receipt_name": "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+            "frontend_receipt_name": "${{ needs.plan.outputs.receipt || 'Uncached' }}",
+        },
+        # Defensive step reading plural receipts with singular fallback
+        {
+            "lanes_config": ".github/ci-lanes.json",
+            "plan_outputs": {
+                "receipts": "${{ steps.evidence.outputs.receipts || '{}' }}",
+                "receipt": "${{ steps.evidence.outputs.receipt || '' }}",
+            },
+            "backend_receipt_name": "${{ fromJSON(needs.plan.outputs.receipts || '{}').backend || needs.plan.outputs.receipt || 'Uncached' }}",
+            "frontend_receipt_name": "${{ fromJSON(needs.plan.outputs.receipts || '{}').frontend || 'Uncached' }}",
+        },
+    ],
+    ids=["single-lane", "single-logical-matrix-lane", "global-mode", "plural-with-fallback"],
+)
+def test_per_lane_receipt_mismatch_has_zero_false_positives(tmp_path: Path, kwargs: dict[str, object]) -> None:
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(**kwargs)
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    assert "per-lane-receipt-mismatch" not in {item.id for item in inspect_adoption(tmp_path).suggestions}
+
+
+def test_overbroad_global_inputs_flags_github_workflows_and_actions_catchalls(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/workflows/**", ".github/actions/**"],
+                "lanes": {
+                    "backend": {"inputs": ["backend/**"]},
+                    "frontend": {"inputs": ["frontend/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(lanes_config=".github/ci-lanes.json")
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    matches = [item for item in inspect_adoption(tmp_path).suggestions if item.id == "overbroad-global-inputs"]
+    assert len(matches) == 1
+    assert ".github/workflows/**" in matches[0].advice
+    assert ".github/actions/**" in matches[0].advice
+
+
+def test_per_lane_receipt_mismatch_flags_single_lane_keys_group_with_distinct_cell_inputs(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".github/ci-lanes.json",
+        json.dumps(
+            {
+                "global_inputs": [".github/ci-lanes.json", ".github/workflows/ci.yml"],
+                "lanes": {
+                    "linux": {"inputs": ["src/**"]},
+                    "windows": {"inputs": ["src/**", "scripts/windows/**"]},
+                },
+            }
+        ),
+    )
+    doc = _multi_lane_workflow(
+        lanes='{"linux":"Tests (Linux)","windows":"Tests (Windows)"}',
+        lane_keys='{"tests":["linux","windows"]}',
+        lanes_config=".github/ci-lanes.json",
+        plan_outputs={"receipt": "${{ steps.evidence.outputs.receipt || '' }}"},
+        backend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+        frontend_receipt_name="${{ needs.plan.outputs.receipt || 'Uncached' }}",
+    )
+    _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    assert "per-lane-receipt-mismatch" in {item.id for item in inspect_adoption(tmp_path).suggestions}

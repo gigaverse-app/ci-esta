@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 from ci_esta.github_outputs import append_outputs
 from ci_esta.policy import ExecutionPlan, Policy, Request, Work, plan
 from ci_esta.policy.defaults import profile_for_run
+from ci_esta.yaml_io import safe_load_yaml
 
 
 def affected_ids(value: str) -> frozenset[str] | None:
@@ -60,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     destination.unlink(missing_ok=True)
     try:
         policy = (
-            Policy.model_validate(yaml.safe_load(Path(args.policy).read_text(encoding="utf-8")))
+            Policy.model_validate(safe_load_yaml(Path(args.policy).read_text(encoding="utf-8")))
             if args.policy
             else Policy()
         )
@@ -72,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         if sum(bool(value) for value in (args.work, args.lanes, args.inventory)) > 1:
             raise ValueError("choose one inventory source: work, lanes or inventory")
         if args.lanes:
-            lane_data = yaml.safe_load(Path(args.lanes).read_text(encoding="utf-8"))
+            lane_data = safe_load_yaml(Path(args.lanes).read_text(encoding="utf-8"))
             if isinstance(lane_data, dict) and "extends" in lane_data:
                 raise ValueError(
                     "an extending lane file lists only what differs from the workflow; pass the plan-work "

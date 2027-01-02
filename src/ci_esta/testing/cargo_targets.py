@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +24,33 @@ CARGO_ENVIRONMENT_NAMES: tuple[str, ...] = (
     ".cargo/config.toml",
     ".cargo/config",
     ".config/nextest.toml",
+)
+# Optional toolchain (`+nightly`, `+1.82.0`, `+${{ matrix.rust }}`) and global Cargo flags
+# (`-q`, `-v`, `--locked`, `--offline`, `--frozen`, `--color always`, `--config ...`) before the subcommand.
+_CARGO_TOOLCHAIN = r"(?:\+(?:\$\{\{[^}]*\}\}|\S+)\s+)?"
+_CARGO_PRE_FLAG = (
+    r"(?:(?:--color|--config|-C|-Z)(?:=|\s+)\S+\s+"
+    r"|--(?:locked|offline|frozen|quiet|verbose)\s+"
+    r"|-[qv]+\s+)"
+)
+_CARGO_PREFIX = rf"cargo\s+{_CARGO_TOOLCHAIN}(?:{_CARGO_PRE_FLAG})*"
+#: Classify after checking CARGO_TEST_COMMAND so aliases that run tests retain their test semantics.
+CARGO_SUBCOMMAND = re.compile(rf"(?:^|[\s;&|(]){_CARGO_PREFIX}([\w][\w-]*)")
+CARGO_NO_SOURCE = frozenset({
+    "install", "binstall", "uninstall", "fetch", "login", "logout", "metadata", "clean", "version", "help",
+})
+CARGO_COMPILE = frozenset({"check", "clippy", "doc", "build", "fmt", "rustc", "rustdoc"})
+#: Plain `cargo test` invocations (excluding `--doc`, which nextest does not replace).
+CARGO_TEST = re.compile(rf"\b{_CARGO_PREFIX}test\b(?![^;&|\n]*--doc(?:\s|$))")
+#: `cargo nextest` invocations.
+CARGO_NEXTEST = re.compile(rf"\b{_CARGO_PREFIX}nextest\b")
+#: Cargo commands that execute tests (including `--doc`), used for zero-config lane inference.
+CARGO_TEST_COMMAND = re.compile(
+    rf"(?:^|[\s;&|(]){_CARGO_PREFIX}"
+    r"(?:test|t|nextest\s+(?:run|r)|llvm-cov(?:\s+nextest)?|insta\s+test"
+    r"|miri\s+test|careful\s+test"
+    r"|hack\b[^;&|\n]*?\b(?:test|nextest\s+(?:run|r)))"
+    r"(?![\w:-])"
 )
 TargetKind = Literal["lib", "proc-macro", "bin", "test", "example", "bench"]
 
@@ -132,31 +162,42 @@ def extract_package_targets(
     return targets, build_script
 
 
+def workspace_owns_member(workspace_doc: Mapping[str, object], rel_member: str) -> bool:
+    """Whether a `[workspace]` table includes `rel_member` (neither excluded nor omitted from `members`)."""
+    workspace = workspace_doc.get("workspace")
+    if not isinstance(workspace, dict):
+        return False
+    clean = rel_member.strip("/")
+    exclude = workspace.get("exclude")
+    if isinstance(exclude, list):
+        for pattern in exclude:
+            if isinstance(pattern, str):
+                norm = pattern.strip("/")
+                if fnmatch.fnmatchcase(clean, norm) or clean == norm or clean.startswith(f"{norm}/"):
+                    return False
+    members = workspace.get("members")
+    if isinstance(members, list):
+        return any(
+            isinstance(pattern, str) and fnmatch.fnmatchcase(clean, pattern.strip("/"))
+            for pattern in members
+        )
+    return True
+
+
 def discover_cargo_manifests(repo: Path) -> tuple[Path, ...]:
-    """Return root `Cargo.toml` if present, else top-level nested Cargo manifests (depth <= 2)."""
+    """Return root `Cargo.toml` if present, else top-level nested Cargo manifests at any depth."""
     root_manifest = repo / "Cargo.toml"
     if root_manifest.is_file():
         return (root_manifest,)
     found: list[Path] = []
-    try:
-        entries = sorted(repo.iterdir())
-    except OSError:
-        return ()
-    for child in entries:
-        if not child.is_dir() or child.name in _SKIP_MANIFEST_DIRS or child.name.startswith("."):
+    for current_root, dirnames, filenames in os.walk(repo):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in _SKIP_MANIFEST_DIRS and not name.startswith(".")
+        )
+        if current_root == str(repo):
             continue
-        direct = child / "Cargo.toml"
-        if direct.is_file():
-            found.append(direct)
-            continue
-        try:
-            subentries = sorted(child.iterdir())
-        except OSError:
-            continue
-        for grandchild in subentries:
-            if not grandchild.is_dir() or grandchild.name in _SKIP_MANIFEST_DIRS or grandchild.name.startswith("."):
-                continue
-            nested = grandchild / "Cargo.toml"
-            if nested.is_file():
-                found.append(nested)
-    return tuple(found)
+        if "Cargo.toml" in filenames:
+            found.append(Path(current_root) / "Cargo.toml")
+            # Stop descending into member crates of this nested workspace.
+            dirnames.clear()
+    return tuple(sorted(found))

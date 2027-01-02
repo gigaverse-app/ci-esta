@@ -251,7 +251,10 @@ runtime choices need different `execution-context` values.
 - [ ] Demonstrate execution after changed inputs, missing/stale proof, a newer
   contradictory failure, a fork, and an explicit full/rerun request.
 - [ ] Keep planner failure and unexpectedly skipped prerequisites fatal to the gate.
-- [ ] Resolve `path-list-gap`: a check must not be skipped by a list that forgot a file it runs.
+- [ ] Resolve `path-list-gap`, `coarse-lane-inputs`, `overbroad-global-inputs`, and
+  `per-lane-receipt-mismatch` (`ci-esta check-repo --root . --strict` and `ci-esta doctor --root .`):
+  a check must not be skipped by a list that forgot a file it runs, and multi-lane reuse should use
+  per-lane `lanes-config` + plural `receipts` verified with `ci-esta replay --strict`.
 - [ ] Keep scheduled full runs for changing external state that Git cannot describe.
 
 **Done when:** both reuse and negative execution controls run through the real

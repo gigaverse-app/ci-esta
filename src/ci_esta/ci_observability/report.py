@@ -598,10 +598,10 @@ def _checks_fold(report: CiObservabilityReportV1, board: Board) -> str:
 
 def _plan_fold(report: CiObservabilityReportV1, board: Board) -> str:
     """Why these tests and lanes: changed paths, and the earlier passes that were reused."""
-    files, rested = board.selected_files, sum(lane.outcome == "rested" for lane in board.lanes)
+    files, (rested, _) = board.selected_files, board.lane_counts
     facts = [*([f"{files[0]:,} of {files[1]:,} files selected"] if files else []),
-             *([f"{rested} of {count(len(board.lanes), 'lane')} rested"] if board.record is not None else
-               [f"{count(rested, 'lane')} rested"] if rested else []), *([board.unchecked] if board.unchecked else [])]
+             *([board.lane_summary(with_noun=True)] if board.record is not None or rested else []),
+             *([board.unchecked] if board.unchecked else [])]
     body = []
     if report.work_selection is not None:
         body.append(work_selection.render_work_selection(report.work_selection))

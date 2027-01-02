@@ -650,7 +650,7 @@ def test_plan_cargo_shards_balances_on_canonical_keys_and_runs_cleanly(tmp_path:
 
 
 @requires_cargo_nextest
-def test_work_plan_cargo_lanes_positive_and_negative_controls(tmp_path: Path):
+def test_work_plan_cargo_lanes_positive_and_negative_controls(tmp_path: Path, monkeypatch):
     repo, base = _init_rust_workspace(tmp_path)
     config = LaneConfig(
         graph=ImpactConfig(module_roots=["."], test_roots=["crates"]),
@@ -677,7 +677,12 @@ def test_work_plan_cargo_lanes_positive_and_negative_controls(tmp_path: Path):
     # Conservative control: without module-precision proof, docs/guide.md falls back to all Cargo lanes!
     head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     write(repo, "docs/guide.md", "# Updated guide\n")
-    plan_docs = plan_work(repo, config, head2, commit(repo))
+    with monkeypatch.context() as missing_binary:
+        which = shutil.which
+        missing_binary.setattr(
+            shutil, "which", lambda cmd, *a, **kw: None if cmd == "cargo-selective" else which(cmd, *a, **kw)
+        )
+        plan_docs = plan_work(repo, config, head2, commit(repo))
     assert plan_docs.lanes == {"core": True, "app": True, "devutil": True, "cli": True}, plan_docs.lane_reasons
     assert any("undeclared non-import input: docs/guide.md" in r for r in plan_docs.lane_reasons["core"])
 

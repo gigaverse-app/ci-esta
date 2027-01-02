@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from pytest_selective.ci import LanePlan
 
 from ci_esta.ci_observability.critical_path import analyze
 from ci_esta.ci_observability.github import SNAPSHOT_PATTERN
@@ -14,11 +15,13 @@ from ci_esta.ci_observability.models import (
     ActionsJobGateSelectorV1,
     CiObservabilityReportV1,
     GitHubRunV1,
+    LaneSelectionSectionV1,
     ObservedGateV1,
     StickySnapshotV1,
 )
 from ci_esta.ci_observability.prediction import PREDICTION_EXTENSION, Prediction
 from ci_esta.ci_observability.report import COMMENT_CHARACTERS, STICKY_MARKER, build_report, render_markdown
+from ci_esta.ci_observability.work_selection import WorkDecisionV1, WorkSelectionV1
 from ci_esta.measurements import ReusedLane, ReuseMeasurement, ShardPoolMeasurement
 from tests.ci_observability.board_pages import HEAD, SOURCE, START, job, lane
 
@@ -26,7 +29,7 @@ GATE = "Required gate"
 
 
 def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=600, measurements=(), attempt=1, publisher=None,
-         phase=None, concluded=None, errors=()):
+         phase=None, concluded=None, errors=(), lane_selection=None, work_selection=None):
     run = GitHubRunV1(id=431, run_attempt=attempt, head_sha=HEAD, name="CI", status="completed", created_at=START,
                       run_started_at=START)
     extensions = {} if publisher is None else {"ci-esta.publisher-job-id": publisher}
@@ -43,8 +46,12 @@ def page(jobs, *, gates=(GATE,), needs=None, lanes=None, prediction=None, now=60
         gate_selectors=[ActionsJobGateSelectorV1(kind="actions_job", job_name=name) for name in gates],
         observed_at=START + timedelta(seconds=now), extensions=extensions)
     path = analyze(START, jobs, needs, list(gates)) if needs else None
-    return render_markdown(report.model_copy(update={"critical_path": path, "measurements": list(measurements),
-                                                   "measurement_errors": list(errors)}), phase=phase)
+    updates = {"critical_path": path, "measurements": list(measurements), "measurement_errors": list(errors)}
+    if lane_selection is not None:
+        updates["lane_selection"] = lane_selection
+    if work_selection is not None:
+        updates["work_selection"] = work_selection
+    return render_markdown(report.model_copy(update=updates), phase=phase)
 
 
 def visible(sticky):
@@ -167,12 +174,13 @@ def test_the_plan_says_of_each_lane_what_was_decided_and_why() -> None:
     ], lanes=[lane("migrations", "Migrations"), lane("python", "Types", "receipt_mismatch"),
               lane("ci", "ci-code / validate / Check", "no_pr_runs"), lane("late", "Not listed yet", "no_pr_runs")],
         phase="plan"))
-    assert "<b>Lanes: 1 of 4 can rest.</b>" in sticky
+    assert "<b>Lanes: 1 can rest, 1 skipped of 4.</b>" in sticky
     assert ("<b>Migrations</b> · rests: matching inputs "
             '<a href="https://github.com/org/repo/actions/runs/7/job/8">passed earlier</a>, and took 1m 50s') in sticky
     assert "<b>Types</b> · not reused: its inputs or check scope differed from the last pass" in sticky
     # GitHub lists a skipped reusable workflow by its caller only.
-    assert "<b>ci-code &#47; validate &#47; Check</b> · not run." in sticky
+    assert "<b>ci-code &#47; validate &#47; Check</b> · not run (skipped)" in sticky
+    assert "It could not rest either" not in sticky
     # A job GitHub does not list yet is not promised to run.
     assert "<b>Not listed yet</b> · cannot rest:" in sticky
 
@@ -217,8 +225,13 @@ def test_a_lane_that_ran_shows_its_time_and_the_recorded_reason() -> None:
 
 
 def test_a_skipped_lane_that_could_not_rest_gets_no_invented_cause() -> None:
-    text = visible(page([*PASSED, job("Types", 60, conclusion="skipped")], lanes=[lane("python", "Types", "no_pr_runs")]))
-    assert "<b>Types</b> · <b>not run</b>. It could not rest either: this pull request has no earlier pass to reuse" in text
+    sticky = page([*PASSED, job("Types", 60, conclusion="skipped")], lanes=[lane("python", "Types", "no_pr_runs")])
+    text = visible(sticky)
+    assert "<b>Lanes: 0 rested, 1 skipped of 1.</b>" in text
+    assert "<b>Types</b> · <b>not run</b> (skipped)" in text
+    assert "not affected by this change" not in text
+    assert "It could not rest either" not in text
+    assert {"reused: 0 / 1 lane", "skipped: 1 / 1 lane"} <= set(badges(sticky))
 
 
 def test_an_unknown_reason_code_is_shown_and_not_translated() -> None:
@@ -616,3 +629,112 @@ def test_a_failed_page_has_a_failed_badge_and_no_passed_one() -> None:
     shown = badges(page([PLAN, job("Tests", 60, 70, 202, conclusion="failure"), GATE_FAILED]))
     assert shown[0].startswith("First job failed at: ")
     assert not any("passed" in each for each in shown)
+
+
+# ---- skipped vs reused lanes
+
+
+def _lane_plan(lanes: dict[str, bool]) -> LaneSelectionSectionV1:
+    return LaneSelectionSectionV1(plan=LanePlan(
+        lanes=lanes, selected=[], changed=["src/app.py"], reason="path filter",
+        lane_reasons={name: ["affected"] if on else ["no affected tests or changed inputs"] for name, on in lanes.items()},
+    ))
+
+
+def test_unselected_skipped_lanes_are_distinguished_from_reused_lanes() -> None:
+    jobs = [
+        *PASSED,
+        job("Unit", 60, 70, 120),
+        job("Lint", 60, 70, 95),
+        job("Docs", 60, conclusion="skipped"),
+        job("Docker", 60, conclusion="skipped"),
+        job("Deploy", 60, conclusion="skipped"),
+    ]
+    lanes = [
+        lane("unit", "Unit", "receipt_mismatch"),
+        lane("lint", "Lint", "receipt_mismatch"),
+        lane("docs", "Docs", "receipt_mismatch"),
+        lane("docker", "Docker", "receipt_mismatch"),
+        lane("deploy", "Deploy", "receipt_mismatch"),
+    ]
+    selection = _lane_plan({"unit": True, "lint": True, "docs": False, "docker": False, "deploy": False})
+    sticky = page(jobs, lanes=lanes, lane_selection=selection)
+    text = visible(sticky)
+
+    assert {"reused: 0 / 5 lanes", "skipped: 3 / 5 lanes"} <= set(badges(sticky))
+    assert "<b>Lanes: 0 rested, 3 skipped of 5.</b>" in text
+    assert "<summary>Test plan: 0 rested, 3 skipped of 5 lanes</summary>" in sticky
+    for name in ("Docs", "Docker", "Deploy"):
+        assert f"<b>{name}</b> · <b>skipped</b> (not affected by this change)" in text
+    assert "It could not rest either" not in text
+
+    planned = page(jobs, lanes=lanes, lane_selection=selection, phase="plan")
+    assert "<b>Lanes: 0 can rest, 3 skipped of 5.</b>" in visible(planned)
+    assert "<b>Docs</b> · skipped (not affected by this change)" in visible(planned)
+    assert not any(each.startswith("skipped:") for each in badges(planned))
+
+
+def test_mixed_rested_skipped_and_ran_lanes_report_each_accurately() -> None:
+    jobs = [
+        *PASSED,
+        job("Migrations", 60, conclusion="skipped"),
+        job("Unit", 60, 70, 120),
+        job("Docs", 60, conclusion="skipped"),
+        job("Docker", 60, conclusion="skipped"),
+        job("Extra", 60, conclusion="skipped"),
+    ]
+    lanes = [
+        lane("migrations", "Migrations"),
+        lane("unit", "Unit", "receipt_mismatch"),
+        lane("docs", "Docs", "no_pr_runs"),
+        lane("docker", "Docker", "no_pr_runs"),
+        lane("extra", "Extra", "no_pr_runs"),
+    ]
+    # Extra is explicitly selected=True in lane_selection yet skipped by GitHub: must not claim unaffected.
+    selection = _lane_plan({"migrations": True, "unit": True, "docs": False, "docker": False, "extra": True})
+    sticky = page(jobs, lanes=lanes, lane_selection=selection)
+    text = visible(sticky)
+
+    assert {"reused: 1 / 5 lanes", "skipped: 3 / 5 lanes"} <= set(badges(sticky))
+    assert "<b>Lanes: 1 rested, 3 skipped of 5.</b>" in text
+    assert "<summary>Test plan: 1 rested, 3 skipped of 5 lanes</summary>" in sticky
+    assert "<b>Migrations</b> · <b>rested</b>: matching inputs" in text
+    assert "<b>Unit</b> · <b>50s</b>, ran: its inputs or check scope differed from the last pass" in text
+    assert "<b>Docs</b> · <b>skipped</b> (not affected by this change)" in text
+    assert "<b>Docker</b> · <b>skipped</b> (not affected by this change)" in text
+    assert "<b>Extra</b> · <b>not run</b> (skipped)" in text
+    assert "It could not rest either" not in text
+
+
+def test_zero_skipped_lanes_preserve_existing_reused_badge_and_header() -> None:
+    jobs = [*PASSED, job("Migrations", 60, conclusion="skipped"), job("Types", 60, 70, 124)]
+    lanes = [lane("migrations", "Migrations"), lane("python", "Types", "receipt_mismatch")]
+    sticky = page(jobs, lanes=lanes)
+
+    assert "<b>Lanes: 1 of 2 rested.</b>" in visible(sticky)
+    assert "<summary>Test plan: 1 of 2 lanes rested</summary>" in sticky
+    shown = badges(sticky)
+    assert "reused: 1 / 2 lanes" in shown
+    assert not any(each.startswith("skipped:") for each in shown)
+
+
+def test_work_selection_and_offline_dict_lane_selection_confirm_unaffected_lanes() -> None:
+    work = WorkSelectionV1(
+        provider="Bun", run_id=431, run_attempt=1, head_sha=HEAD, input_identity="tree",
+        decisions=[WorkDecisionV1(name="Bun tests", decision="unaffected", reason="No JS changes")],
+    )
+    sticky_work = page([*PASSED, job("Bun tests", 60, conclusion="skipped")],
+                       lanes=[lane("bun", "Bun tests", "no_pr_runs")], work_selection=work)
+    assert "<b>Bun tests</b> · <b>skipped</b> (not affected by this change)" in visible(sticky_work)
+
+    raw_selection = {"plan": {"lanes": {"integration": False, "core": True}}}
+    sticky_dict = page(
+        [*PASSED, job("integration (${{ matrix.python }})", 60, conclusion="skipped"), job("Core", 60, 70, 110)],
+        lanes=[
+            lane("py314", "integration (${{ matrix.python }})", "no_pr_runs"),
+            lane("core", "Core", "receipt_mismatch"),
+        ],
+        lane_selection=raw_selection,
+    )
+    assert "<b>integration (…)</b> · <b>skipped</b> (not affected by this change)" in html.unescape(visible(sticky_dict))
+    assert "<b>Not selected for this change:</b> integration." in visible(sticky_dict)

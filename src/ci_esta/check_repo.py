@@ -21,8 +21,6 @@ by composing the canonical owners rather than reimplementing checks:
 from __future__ import annotations
 
 import argparse
-import json
-import re
 import subprocess
 import sys
 from enum import StrEnum
@@ -36,7 +34,7 @@ from selective_deps import DependencyDeclarationError
 from ci_esta.adoption import REVIEWED_FILE
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.extras import SELECTION_INSTALL, SELECTION_MODULES
-from ci_esta.resources import load_per_lane_inputs, validate_input_paths
+from ci_esta.resources import load_per_lane_inputs
 from ci_esta.testing.workflow_policy import (
     find_base_branch_filtered_triggers,
     find_cancel_immune_jobs,
@@ -44,7 +42,16 @@ from ci_esta.testing.workflow_policy import (
     find_release_scope_wiring_issues,
     iter_workflow_files,
 )
-from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
+from ci_esta.workflow_contracts import (
+    is_ci_esta_action,
+    iter_resolve_lane_evidence_steps,
+    load_repo_lanes_config,
+    normalize_uses_target,
+    parse_static_input_paths,
+    parse_static_json_map,
+    resolve_static_input_text,
+)
+from ci_esta.yaml_io import safe_load_yaml
 
 PROG = "ci-esta check-repo"
 
@@ -57,6 +64,7 @@ BLOCKING_ADOPTION_IDS: frozenset[str] = frozenset(
         "sticky-concurrency",
         "gate-indirect",
         "reuse-receipt",
+        "per-lane-receipt-mismatch",
         "reuse-no-lanes",
         "reuse-ownership-marker",
         "path-list-gap",
@@ -74,7 +82,6 @@ STRICT_ADOPTION_IDS: frozenset[str] = frozenset(
     }
 )
 
-_ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 _EXTERNAL_LANE_PLANNERS = frozenset({"gigaverse-app/pytest-selective/actions/plan-lanes"})
 
 
@@ -148,7 +155,7 @@ def _load_parsed_workflows(
     for path in workflow_files:
         rel = path.relative_to(root).as_posix()
         try:
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            document = safe_load_yaml(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError) as error:
             errors.append(
                 RepoCheckFindingV1(
@@ -420,63 +427,6 @@ def _check_workflow_adoption(
     return findings, notes, checked_gates
 
 
-def _resolve_static_input_text(value: object, environment: dict[str, object]) -> tuple[str | None, bool]:
-    """Return ``(text, is_dynamic)`` for a workflow input or ``${{ env.NAME }}`` reference."""
-    if value is None:
-        return None, False
-    text = str(value).strip()
-    if not text:
-        return None, False
-    env_match = _ENV_REFERENCE.match(text)
-    if env_match is not None:
-        env_value = environment.get(env_match.group(1))
-        if env_value is None:
-            return None, True
-        text = str(env_value).strip()
-        if not text:
-            return None, False
-    if "${{" in text:
-        return None, True
-    return text, False
-
-
-def _parse_static_json_map(
-    value: object, environment: dict[str, object], label: str
-) -> tuple[dict[str, object] | None, bool, str | None]:
-    """Return ``(mapping, is_dynamic, error)`` for a literal JSON object or ``${{ env.NAME }}``."""
-    if isinstance(value, dict):
-        return {str(k): v for k, v in value.items()}, False, None
-    text, is_dynamic = _resolve_static_input_text(value, environment)
-    if text is None:
-        return None, is_dynamic, None
-    try:
-        parsed = json.loads(text)
-    except ValueError as error:
-        return None, False, f"{label}: invalid JSON ({error})"
-    if not isinstance(parsed, dict):
-        return None, False, f"{label}: expected a JSON object"
-    return {str(k): v for k, v in parsed.items()}, False, None
-
-
-def _parse_static_input_paths(
-    per_lane: object, value: object, environment: dict[str, object]
-) -> tuple[tuple[str, ...], bool, str | None]:
-    """Return ``(paths, is_dynamic, error)`` for a literal ``input-paths`` JSON array."""
-    del per_lane
-    if isinstance(value, list):
-        source: object = value
-    else:
-        text, is_dynamic = _resolve_static_input_text(value, environment)
-        if text is None:
-            return (), is_dynamic, None
-        source = text
-    try:
-        validated = validate_input_paths(source, label="input-paths")
-    except ValueError as error:
-        return (), False, f"input-paths: {error}"
-    return validated, False, None
-
-
 def _check_lanes_configs(
     root: Path,
     parsed_workflows: list[tuple[Path, str, dict[object, object]]],
@@ -490,29 +440,15 @@ def _check_lanes_configs(
 
     references: list[tuple[str, str, dict[object, object], dict[str, object]]] = []
     for _path, rel, document in parsed_workflows:
-        raw_jobs = document.get("jobs")
-        if not isinstance(raw_jobs, dict):
-            continue
-        workflow_env = document.get("env") if isinstance(document.get("env"), dict) else {}
-        for raw_job_id, job in raw_jobs.items():
-            if not isinstance(job, dict):
+        for job_id, _job, step, env_map in iter_resolve_lane_evidence_steps(document, include_disabled=True):
+            inputs = step.get("with")
+            if not isinstance(inputs, dict):
                 continue
-            steps = job.get("steps")
-            if not isinstance(steps, list):
+            config_text, config_dynamic = resolve_static_input_text(inputs.get("lanes-config"), env_map)
+            override_text, override_dynamic = resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
+            if (config_text is None or config_dynamic) and (override_text is None or override_dynamic):
                 continue
-            job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
-            env_map = {**{str(k): v for k, v in workflow_env.items()}, **{str(k): v for k, v in job_env.items()}}
-            for step in steps:
-                if not isinstance(step, dict) or not is_ci_esta_action(step.get("uses"), "resolve-lane-evidence"):
-                    continue
-                inputs = step.get("with")
-                if not isinstance(inputs, dict):
-                    continue
-                config_text, config_dynamic = _resolve_static_input_text(inputs.get("lanes-config"), env_map)
-                override_text, override_dynamic = _resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
-                if (config_text is None or config_dynamic) and (override_text is None or override_dynamic):
-                    continue
-                references.append((rel, str(raw_job_id), inputs, env_map))
+            references.append((rel, job_id, inputs, env_map))
 
     if not references:
         return findings, checked_configs
@@ -521,15 +457,14 @@ def _check_lanes_configs(
     seen_configs: set[str] = set()
 
     for rel, job_id, inputs, env_map in references:
-        config_text, config_dynamic = _resolve_static_input_text(inputs.get("lanes-config"), env_map)
+        config_text, config_dynamic = resolve_static_input_text(inputs.get("lanes-config"), env_map)
         parsed_config = None
         normalized_path: str | None = None
         evidence_files = [rel]
 
         if config_text is not None and not config_dynamic:
-            try:
-                normalized_path = per_lane.validate_config_path(config_text)
-            except ValueError as error:
+            normalized_path, parsed_config, error_kind, error_message = load_repo_lanes_config(root, config_text)
+            if error_kind == "invalid_path":
                 key = f"{rel}:{job_id}:{config_text}"
                 if not _is_ignored("lanes-config-invalid", ignored, key=key):
                     findings.append(
@@ -538,38 +473,29 @@ def _check_lanes_configs(
                             source=CheckSource.LANES_CONFIG,
                             evidence=[rel],
                             key=key,
-                            message=f"{rel}: job '{job_id}' has invalid lanes-config {config_text!r}: {error}",
+                            message=f"{rel}: job '{job_id}' has invalid lanes-config {config_text!r}: {error_message}",
                         )
                     )
                 continue
 
+            assert normalized_path is not None
             seen_configs.add(normalized_path)
             evidence_files = [rel, normalized_path]
-            config_file = root / normalized_path
-            resolved_file = config_file.resolve()
-            if config_file.is_symlink() or not resolved_file.is_relative_to(root) or not config_file.is_file():
+            if error_kind == "file":
                 key = f"{rel}:{job_id}:{normalized_path}"
                 if not _is_ignored("lanes-config-invalid", ignored, key=key):
-                    reason = (
-                        "must be a regular file, not a symlink"
-                        if config_file.is_symlink()
-                        else "does not exist as a file in the repository"
-                    )
                     findings.append(
                         RepoCheckFindingV1(
                             id="lanes-config-invalid",
                             source=CheckSource.LANES_CONFIG,
                             evidence=evidence_files,
                             key=key,
-                            message=f"{rel}: job '{job_id}' references lanes-config '{normalized_path}', which {reason}.",
+                            message=f"{rel}: job '{job_id}' references lanes-config '{normalized_path}', which {error_message}.",
                         )
                     )
                 continue
 
-            try:
-                raw_text = config_file.read_text(encoding="utf-8")
-                parsed_config = per_lane.parse_lanes_config(raw_text)
-            except (OSError, UnicodeDecodeError, ValueError) as error:
+            if error_kind == "schema":
                 key = f"{normalized_path}:schema"
                 if not _is_ignored("lanes-config-invalid", ignored, key=key):
                     findings.append(
@@ -578,14 +504,14 @@ def _check_lanes_configs(
                             source=CheckSource.LANES_CONFIG,
                             evidence=evidence_files,
                             key=key,
-                            message=f"{rel}: job '{job_id}' lanes-config '{normalized_path}': {error}",
+                            message=f"{rel}: job '{job_id}' lanes-config '{normalized_path}': {error_message}",
                         )
                     )
                 continue
 
         # Validate optional literal `lane-input-paths` overrides alongside or instead of `lanes-config`.
         overrides: dict[str, tuple[str, ...]] | None = None
-        override_text, overrides_dynamic = _resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
+        override_text, overrides_dynamic = resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
         if override_text is not None and not overrides_dynamic:
             try:
                 parsed_overrides = per_lane.parse_lane_input_paths(override_text)
@@ -607,11 +533,9 @@ def _check_lanes_configs(
         if parsed_config is None and overrides is None:
             continue
 
-        explicit_global, global_dynamic, global_error = _parse_static_input_paths(
-            per_lane, inputs.get("input-paths"), env_map
-        )
-        lanes_map, lanes_dynamic, lanes_error = _parse_static_json_map(inputs.get("lanes"), env_map, "lanes")
-        lane_keys_map, lane_keys_dynamic, lane_keys_error = _parse_static_json_map(
+        explicit_global, global_dynamic, global_error = parse_static_input_paths(inputs.get("input-paths"), env_map)
+        lanes_map, lanes_dynamic, lanes_error = parse_static_json_map(inputs.get("lanes"), env_map, "lanes")
+        lane_keys_map, lane_keys_dynamic, lane_keys_error = parse_static_json_map(
             inputs.get("lane-keys"), env_map, "lane-keys"
         )
         for field_name, parse_error in (

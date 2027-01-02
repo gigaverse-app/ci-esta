@@ -37,6 +37,7 @@ from ci_esta.ci_observability.waste.history import (
 from ci_esta.git import git
 from ci_esta.resources import load_per_lane_inputs, parse_lanes_mapping, validate_input_paths
 from ci_esta.timing import format_duration
+from ci_esta.yaml_io import safe_load_yaml
 
 PROG = "ci-esta replay"
 DEFAULT_MAX_AGE_HOURS = 24
@@ -179,7 +180,7 @@ def _workflow_job_names(root: Path, workflow_filter: str | None, runs: Sequence[
     jobs: list[tuple[str, str]] = []
     for path in candidates:
         try:
-            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            doc = safe_load_yaml(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
         if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):

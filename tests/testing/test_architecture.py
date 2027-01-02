@@ -45,6 +45,17 @@ def test_diagnostics_contract_detects_pytest_dependency(tmp_path: Path, forbidde
     assert "Native selection core remains independent of language adapters and pytest KEPT" in result.stdout
     assert "Cargo adapter remains independent of Bun adapter KEPT" in result.stdout
     assert "Bun adapter remains independent of Cargo adapter KEPT" in result.stdout
+    assert "Language adapters stay independent of lane resolution and planning KEPT" in result.stdout
+
+
+def test_adapter_lane_independence_contract_detects_lane_inference_import(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    shutil.copytree(root / "src/ci_esta", tmp_path / "ci_esta", ignore=shutil.ignore_patterns("__pycache__"))
+    with (tmp_path / "ci_esta/testing/bun/runtime.py").open("a", encoding="utf-8") as output:
+        output.write("\nimport ci_esta.testing.lane_inference\n")
+    result = _run_import_linter(tmp_path, root)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Language adapters stay independent of lane resolution and planning BROKEN" in result.stdout
 
 
 def test_cargo_bun_independence_contract_detects_cross_import(tmp_path: Path) -> None:
