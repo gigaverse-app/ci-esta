@@ -18,7 +18,7 @@ from ci_esta.testing.bun.report import work_selection_report
 from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, read_test_selection, safe_path
 from ci_esta.testing.junit import plan_failure_canary
 from ci_esta.testing.report_dialects import DIALECTS
-from ci_esta.testing.scheduling import balanced_batches as balanced_batches
+from ci_esta.testing.scheduling import balanced_batches
 
 ARGUMENT = re.compile(
     r"(?:--isolate|--parallel(?:=[1-9]\d*)?|--timeout=[1-9]\d*|--max-concurrency=[1-9]\d*"

@@ -11,6 +11,7 @@ from ci_esta.testing.junit import (
     plan_failure_canary,
     summarize_junit_timings,
 )
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect, get_dialect
 
 
 def _write_junit(tmp_path: Path, name: str, testcases: str) -> Path:
@@ -323,10 +324,12 @@ def test_error(broken): pass
     assert sorted(found.failed_names) == ["test_real::test_error", "test_real::test_fails"]
 
 
-def test_plan_failure_canary_supports_report_dialect_and_rejects_ambiguous_args(tmp_path: Path) -> None:
-    from ci_esta.testing.report_dialects import BUN_SUFFIXES, DIALECTS, get_dialect
+def test_plan_failure_canary_supports_report_dialect_and_validates_custom_resolver_paths(tmp_path: Path) -> None:
+    _touch_test_files(tmp_path, "src/app.test.ts", "-flag.rs", "tests/valid.rs")
+    abs_file = tmp_path / "tests/valid.rs"
+    lf_file = tmp_path / "tests/line\nbreak.rs"
+    lf_file.write_text("", encoding="utf-8")
 
-    _touch_test_files(tmp_path, "src/app.test.ts")
     report = _write_junit(
         tmp_path,
         "bun.xml",
@@ -335,7 +338,24 @@ def test_plan_failure_canary_supports_report_dialect_and_rejects_ambiguous_args(
     plan = plan_failure_canary([report], working_directory=tmp_path, dialect=DIALECTS["bun"])
     assert plan.selected_files == ["src/app.test.ts"]
 
-    with pytest.raises(ValueError, match="either dialect or suffixes"):
-        plan_failure_canary([report], working_directory=tmp_path, suffixes=BUN_SUFFIXES, dialect=DIALECTS["bun"])
+    # Raw custom resolver returning unvalidated XML attributes: junit must still reject
+    # absolute paths, leading-dash options, and newline-bearing paths before serializing.
+    raw_dialect = ReportDialect("raw", (".rs",), lambda case, _repo: case.get("file"))
+    hostile = _write_junit(
+        tmp_path,
+        "raw.xml",
+        (
+            '<testcase file="tests/valid.rs" name="ok"><failure /></testcase>'
+            f'<testcase file="{abs_file}" name="abs"><failure /></testcase>'
+            '<testcase file="-flag.rs" name="opt"><failure /></testcase>'
+            '<testcase file="tests/line&#10;break.rs" name="lf"><failure /></testcase>'
+            '<testcase file="tests/missing.rs" name="stale"><failure /></testcase>'
+        ),
+    )
+    raw_plan = plan_failure_canary([hostile], working_directory=tmp_path, dialect=raw_dialect)
+    assert raw_plan.selected_files == ["tests/valid.rs"]
+    assert raw_plan.invalid_path_count == 3
+    assert raw_plan.stale_file_count == 1
+
     with pytest.raises(ValueError, match="unknown report dialect"):
         get_dialect("unknown")

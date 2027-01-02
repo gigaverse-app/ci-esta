@@ -12,7 +12,8 @@ import yaml
 from ci_esta.testing.bun.execution import run_bun_tests
 from ci_esta.testing.bun.models import RunRequest, SelectionRequest
 from ci_esta.testing.bun.selection import plan_affected_tests, read_test_selection
-from ci_esta.testing.junit import BUN_SUFFIXES, plan_failure_canary
+from ci_esta.testing.junit import plan_failure_canary
+from ci_esta.testing.report_dialects import DIALECTS
 
 
 @pytest.fixture
@@ -91,7 +92,7 @@ def test_python_executor_retains_a_real_bun_failure(repository, tmp_path):
     retained = [file for pattern in upload["path"].splitlines()
                 for file in tmp_path.glob(pattern.removeprefix("${{ runner.temp }}/"))]
     assert plan_failure_canary([file for file in retained if file.suffix == ".xml"],
-                               working_directory=root, suffixes=BUN_SUFFIXES).selected_files == result.executed_files
+                               working_directory=root, dialect=DIALECTS["bun"]).selected_files == result.executed_files
 
 
 @pytest.mark.skipif(shutil.which('bun') is None, reason='Bun required')

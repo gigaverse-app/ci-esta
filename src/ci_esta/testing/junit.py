@@ -23,19 +23,9 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, computed_fiel
 from ci_esta.measurements import MeasurementIdentity
 from ci_esta.testing.persistence import write_atomic_text
 from ci_esta.testing.report_dialects import (
-    BUN_SUFFIXES as BUN_SUFFIXES,
-)
-from ci_esta.testing.report_dialects import (
-    DIALECTS as DIALECTS,
-)
-from ci_esta.testing.report_dialects import (
-    PYTEST_SUFFIXES as PYTEST_SUFFIXES,
-)
-from ci_esta.testing.report_dialects import (
-    ReportDialect as ReportDialect,
-)
-from ci_esta.testing.report_dialects import (
-    dialect_for_suffixes,
+    DIALECTS,
+    ReportDialect,
+    validate_relative_test_path,
 )
 from ci_esta.testing.report_dialects import (
     is_current_test_file as _is_current_test_file,
@@ -163,18 +153,6 @@ def reported_deselections(paths: list[Path]) -> set[str]:
     return files
 
 
-def _testcase_file_path(
-    testcase: Element,
-    working_directory: Path,
-    suffixes: tuple[str, ...] = PYTEST_SUFFIXES,
-    *,
-    dialect: ReportDialect | None = None,
-) -> str | None:
-    """Resolve a testcase to a safe current file using the selected ``ReportDialect``."""
-    active = dialect if dialect is not None else dialect_for_suffixes(suffixes)
-    return active.test_file(testcase, working_directory)
-
-
 class JUnitCounts(BaseModel):
     """How the test cases of one JUnit report ended."""
 
@@ -260,7 +238,7 @@ def learn_junit_timings(
     paths: list[Path],
     working_directory: Path = Path("."),
     *,
-    dialect: ReportDialect | None = None,
+    dialect: ReportDialect = DIALECTS["pytest"],
 ) -> LearnedTimings:
     """Learn file costs from successful, disjoint JUnit reports.
 
@@ -271,7 +249,6 @@ def learn_junit_timings(
     """
     if not paths or len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("provide at least one report, without duplicate paths")
-    active = dialect if dialect is not None else DIALECTS["pytest"]
     durations: Counter[str] = Counter()
     unmapped = skipped = 0
     parts: dict[str, list[tuple[int, int]]] = {}
@@ -309,7 +286,9 @@ def learn_junit_timings(
                 raise ValueError(f"missing or invalid testcase duration in {path}") from exc
             if not math.isfinite(duration) or duration < 0:
                 raise ValueError(f"non-finite or negative testcase duration in {path}")
-            file_path = active.test_file(element, working_directory)
+            # Enforcement point: centrally validate every dialect's returned path so no
+            # custom resolver can introduce options, control chars, or escaping paths.
+            file_path = validate_relative_test_path(dialect.test_file(element, working_directory))
             if file_path is None or not _is_current_test_file(file_path, working_directory):
                 unmapped += 1
                 continue
@@ -339,9 +318,8 @@ def plan_failure_canary(
     paths: list[Path],
     max_files: int = DEFAULT_CANARY_MAX_FILES,
     working_directory: Path = Path("."),
-    suffixes: tuple[str, ...] | None = None,
     *,
-    dialect: ReportDialect | None = None,
+    dialect: ReportDialect = DIALECTS["pytest"],
 ) -> PytestFailureCanaryPlan:
     """
     Select whole files with prior terminal failures, most failures first.
@@ -351,13 +329,6 @@ def plan_failure_canary(
     """
     if max_files < 1:
         raise ValueError("max_files must be at least 1")
-    if dialect is not None and suffixes is not None:
-        raise ValueError("specify either dialect or suffixes, not both")
-    active = (
-        dialect
-        if dialect is not None
-        else (DIALECTS["pytest"] if suffixes is None else dialect_for_suffixes(suffixes))
-    )
 
     failure_counts: Counter[str] = Counter()
     terminal_failure_count = 0
@@ -375,7 +346,9 @@ def plan_failure_canary(
             if not terminal:
                 continue
             terminal_failure_count += 1
-            file_path = active.test_file(testcase, working_directory)
+            # Enforcement point: validate every dialect's resolved path centrally before
+            # counting or serializing into line-delimited runner arguments.
+            file_path = validate_relative_test_path(dialect.test_file(testcase, working_directory))
             if file_path is None:
                 invalid_path_count += 1
                 continue

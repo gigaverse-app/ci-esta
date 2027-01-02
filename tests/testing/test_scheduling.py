@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+import pytest
+
 from ci_esta.testing.bun.execution import balanced_batches as bun_balanced_batches
 from ci_esta.testing.scheduling import balanced_batches
 
 
 def test_bun_execution_reexports_canonical_balanced_batches() -> None:
     assert bun_balanced_batches is balanced_batches
+
+
+def test_balanced_batches_rejects_non_positive_shard_count() -> None:
+    for costs in ({}, {"a": 1.0}):
+        with pytest.raises(ValueError, match="at least 1"):
+            balanced_batches(["a"], 0, costs)
+        with pytest.raises(ValueError, match="at least 1"):
+            balanced_batches(["a"], -2, costs)
+
+
+def test_balanced_batches_conserves_every_item_exactly_once() -> None:
+    items = ["a", "b", "c", "d", "e"]
+    for costs in ({}, {"a": 5.0, "c": 2.0}):
+        batches = balanced_batches(items, 3, costs)
+        assert len(batches) == 3
+        flattened = [item for batch in batches for item in batch]
+        assert sorted(flattened) == sorted(items)
+        assert len(flattened) == len(items)
 
 
 def test_balanced_batches_packs_heaviest_items_first_with_deterministic_ties() -> None:

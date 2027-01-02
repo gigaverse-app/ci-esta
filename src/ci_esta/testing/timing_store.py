@@ -19,7 +19,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from ci_esta.git import tracked_files
 from ci_esta.testing.junit import LearnedTimings, learn_junit_timings, write_learned_timings
 from ci_esta.testing.persistence import write_atomic_text
-from ci_esta.testing.report_dialects import DIALECTS, ReportDialect
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect, get_dialect
 from ci_esta.testing.timing_history import Observation, load_observations, merge_observations, owner
 
 
@@ -49,6 +49,7 @@ class TimingHistory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal[1] = 1
     key: str = Field(min_length=1)
+    dialect: str = Field(default="pytest", min_length=1)
     observations: dict[str, Observation] = Field(default_factory=dict)
     inventory_stamp: str = ""
     inventory_at: AwareDatetime = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -63,6 +64,7 @@ class TimingHistory(BaseModel):
 
     @model_validator(mode="after")
     def valid_measurements(self) -> Self:
+        get_dialect(self.dialect)
         for name, value in self.observations.items():
             if not name or not math.isfinite(value.seconds) or value.seconds < 0 or not value.stamp:
                 raise ValueError("history requires named, finite nonnegative, stamped observations")
@@ -94,6 +96,8 @@ def combine_histories(states: list[TimingHistory], key: str, now: datetime) -> T
     """Reconcile independent writers using the shared complete-file merge contract."""
     if any(state.key != key for state in states):
         raise ValueError("history key mismatch; use a separate history path for each environment")
+    if len({state.dialect for state in states}) > 1:
+        raise ValueError("history dialect mismatch; keep separate history keys for different runners")
     if not states:
         return TimingHistory(key=key)
     latest = max(states, key=lambda state: state.inventory_stamp)
@@ -162,7 +166,7 @@ def learn_complete_files(
     complete_files: bool,
     working_directory: Path = Path("."),
     *,
-    dialect: ReportDialect | None = None,
+    dialect: ReportDialect = DIALECTS["pytest"],
 ) -> LearnedTimings:
     if not complete_files:
         raise ValueError("retention requires --complete-files; partial cases within a file cannot replace its cost")
@@ -173,7 +177,7 @@ def learn_with_history(
     reports: list[Path], *, history: Path, key: str, output: Path,
     complete_files: bool, observed_at: datetime, working_directory: Path = Path("."),
     inventory: Path | None = None, snapshots: Sequence[TimingHistory] = (),
-    run_id: int = 0, attempt: int = 0, dialect: ReportDialect | None = None,
+    run_id: int = 0, attempt: int = 0, dialect: ReportDialect = DIALECTS["pytest"],
 ) -> LearnedTimings:
     """Validate before mutation; retain untouched files and reject stale observations.
 
@@ -181,9 +185,8 @@ def learn_with_history(
 to each observed file in this lane. JUnit alone cannot prove absence of -k/-m
 or node-level selection. Different fixed marker lanes require different keys.
     """
-    active = dialect if dialect is not None else DIALECTS["pytest"]
-    learned = learn_complete_files(reports, complete_files, working_directory, dialect=active)
-    tracked = tracked_test_files(working_directory, active, inventory)
+    learned = learn_complete_files(reports, complete_files, working_directory, dialect=dialect)
+    tracked = tracked_test_files(working_directory, dialect, inventory)
     stamp = observation_stamp(observed_at, run_id, attempt)
     history.parent.mkdir(parents=True, exist_ok=True)
     if history.resolve() == output.resolve():
@@ -196,6 +199,9 @@ or node-level selection. Different fixed marker lanes require different keys.
             states.append(TimingHistory.model_validate_json(history.read_bytes()))
         now = datetime.now(timezone.utc)
         state = combine_histories(states, key, now)
+        if states and state.dialect != dialect.name:
+            raise ValueError("history dialect mismatch; keep separate history keys for different runners")
+        state.dialect = dialect.name
         if stamp > state.inventory_stamp:
             state.inventory_stamp = stamp
             state.inventory_at = observed_at

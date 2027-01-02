@@ -10,7 +10,7 @@ import pytest
 
 from ci_esta.testing.cli import main
 from ci_esta.testing.junit import learn_junit_timings
-from ci_esta.testing.report_dialects import DIALECTS, safe_relative_test_path
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect
 from ci_esta.testing.timing_feedback import main as feedback
 
 
@@ -165,25 +165,24 @@ def test_learn_junit_timings_learns_bun_reports_with_bun_dialect(tmp_path):
     assert learned.unmapped_cases == 1
 
 
-def test_learn_junit_timings_accepts_custom_report_dialect(tmp_path):
-    class _NextestStubDialect:
-        name = "nextest-stub"
-        pathspecs = ("*.rs",)
-
-        def test_file(self, case, repo):
-            return safe_relative_test_path(case.get("file"), (".rs",))
+def test_learn_junit_timings_accepts_custom_report_dialect_and_enforces_path_safety(tmp_path):
+    # Real cargo-nextest reports omit `file` and put binary_id in `classname`.
+    binary_map = {"pkg::integration": "tests/integration.rs", "pkg::bad": "-option.rs"}
+    nextest_like = ReportDialect("nextest-like", (".rs",), lambda case, _repo: binary_map.get(case.get("classname", "")))
 
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/integration.rs").write_text("", encoding="utf-8")
+    (tmp_path / "-option.rs").write_text("", encoding="utf-8")
     report = tmp_path / "nextest.xml"
     report.write_text(
-        '<testsuites><testsuite name="pkg::integration" tests="1" failures="0">'
-        '<testcase name="works" classname="pkg::integration" time="2.5" file="tests/integration.rs" />'
+        '<testsuites><testsuite name="pkg::integration" tests="2" failures="0">'
+        '<testcase name="mod::works" classname="pkg::integration" time="2.5" />'
+        '<testcase name="mod::bad" classname="pkg::bad" time="1.0" />'
         "</testsuite></testsuites>",
         encoding="utf-8",
     )
 
-    learned = learn_junit_timings([report], tmp_path, dialect=_NextestStubDialect())
+    learned = learn_junit_timings([report], tmp_path, dialect=nextest_like)
 
     assert learned.durations == {"tests/integration.rs": pytest.approx(2.5)}
-    assert learned.unmapped_cases == 0
+    assert learned.unmapped_cases == 1

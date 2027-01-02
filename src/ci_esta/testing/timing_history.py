@@ -23,7 +23,7 @@ class Observation:
 
 
 def owner(node: str) -> str:
-    """The complete test unit (file or target) that owns a recorded timing node."""
+    """The complete test file that owns a recorded timing node."""
     return node.split("::", 1)[0]
 
 

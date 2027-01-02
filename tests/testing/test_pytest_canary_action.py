@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from ci_esta.testing.canary_action import CanaryConfig, build_canary, main
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect, safe_relative_test_path
 
 
 def _write_reports(root: Path) -> None:
@@ -258,8 +259,6 @@ def test_bun_reports_name_their_failed_files_only_when_asked(tmp_path: Path, tes
 def test_canary_config_rejects_unknown_dialect_and_uses_registered_dialects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ci_esta.testing.report_dialects import DIALECTS, safe_relative_test_path
-
     with pytest.raises(ValueError, match="unknown report dialect"):
         CanaryConfig(
             artifact_directory=tmp_path,
@@ -269,14 +268,12 @@ def test_canary_config_rejects_unknown_dialect_and_uses_registered_dialects(
             test_files="nonexistent-runner",
         )
 
-    class _CustomDialect:
-        name = "custom-rs"
-        pathspecs = ("*.rs",)
-
-        def test_file(self, case, repo):
-            return safe_relative_test_path(case.get("file"), (".rs",))
-
-    monkeypatch.setitem(DIALECTS, "custom-rs", _CustomDialect())
+    custom = ReportDialect(
+        "custom-rs",
+        (".rs",),
+        lambda case, _repo: safe_relative_test_path(case.get("file"), (".rs",)),
+    )
+    monkeypatch.setitem(DIALECTS, "custom-rs", custom)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/smoke.rs").touch()
     (tmp_path / "junit-group-1.xml").write_text(

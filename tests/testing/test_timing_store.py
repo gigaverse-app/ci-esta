@@ -224,4 +224,9 @@ def test_tracked_test_files_uses_dialect_pathspecs_and_learns_bun_history(tmp_pa
     assert learned.durations == {"src/a.test.ts": pytest.approx(1.0)}
     assert json.loads(output.read_text()) == {"src/a.test.ts": pytest.approx(1.0)}
     state = TimingHistory.model_validate_json(history.read_text())
+    assert state.dialect == "bun"
     assert state.tracked_files == {"src/a.test.ts", "src/b.test.tsx"}
+
+    py_state = TimingHistory(key="bun-unit", dialect="pytest")
+    with pytest.raises(ValueError, match="history dialect mismatch"):
+        combine_histories([state, py_state], "bun-unit", datetime(2026, 10, 21, tzinfo=timezone.utc))

@@ -16,6 +16,7 @@ from ci_esta.testing.artifacts import matching_artifacts
 from ci_esta.testing.coverage import read_coverage_summary
 from ci_esta.testing.junit import format_duration, reported_deselections, summarize_junit_timings
 from ci_esta.testing.persistence import write_atomic_text
+from ci_esta.testing.timing_history import owner
 
 
 class AggregationConfig(BaseModel):
@@ -78,7 +79,7 @@ def aggregate_artifacts(config: AggregationConfig) -> AggregationResult:
     merged = merge_duration_files(duration_files, config.duration_output)
     timings = summarize_junit_timings(junit_files)
     if config.scheduling_output is not None:
-        measured_files = {node.partition("::")[0] for node in merged}
+        measured_files = {owner(node) for node in merged}
         hints = {file: 0.0 for file in reported_deselections(junit_files) - measured_files}
         write_atomic_text(json.dumps(merged | hints, sort_keys=True), config.scheduling_output)
 

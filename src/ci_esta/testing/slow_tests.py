@@ -115,11 +115,14 @@ def _counted_cases(path: Path, working_directory: Path, files: dict[tuple, str |
             left_out["untimed"] += 1
         else:
             if (source := (classname, case.get("file"))) not in files:  # the lookup touches the disk
+                # Resolve explicit non-Python file declarations (Bun) before dotted classname
+                # lookups (pytest) so a Bun describe block cannot collide with a Python module,
+                # while pytest inherited-class tests (whose `file` is `.py`) still resolve via pytest.
                 files[source] = next(
                     (
                         resolved
-                        for dialect in DIALECTS.values()
-                        if (resolved := dialect.test_file(case, working_directory)) is not None
+                        for name in ("bun", "pytest")
+                        if (resolved := DIALECTS[name].test_file(case, working_directory)) is not None
                     ),
                     None,
                 )
