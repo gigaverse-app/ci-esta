@@ -65,6 +65,7 @@
     "examples/**/*[!m]d",
     "examples/**/*[!.]md",
     ".github/workflows/public-actions.yml",
-    ".github/validation-inputs.json"
+    ".github/ci-lanes.json",
+    ".github/public-actions-lanes.json"
   ]
 }
