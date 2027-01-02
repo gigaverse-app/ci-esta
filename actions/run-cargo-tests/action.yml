@@ -39,13 +39,16 @@ inputs:
   shard-index:
     description: Optional 1-indexed shard to run (for matrix jobs). Omit to run all shards sequentially.
     default: ''
+  shard-plan:
+    description: Optional path to shard-plan.json emitted by plan-cargo-shards. Executes that exact pre-planned shard without recomputing partitions.
+    default: ''
   archive-file:
     description: Optional prebuilt cargo-nextest archive (.tar.zst). Omits Cargo build flags and passes --workspace-remap and --extract-to.
     default: ''
   extract-to:
     description: >-
       Optional extraction directory for --archive-file (defaults to <output-directory>/nextest-extracted).
-      Pass ${{ github.workspace }} for repositories baking env!("CARGO_BIN_EXE_*") or insta env!("CARGO_MANIFEST_DIR").
+      Pass github.workspace for repositories baking env!("CARGO_BIN_EXE_*") or insta env!("CARGO_MANIFEST_DIR").
     default: ''
   timing-history:
     description: Optional retained TimingHistory JSON outside the checkout. Used only to balance shards; successful runs update it.
@@ -87,6 +90,9 @@ outputs:
   doctest-packages:
     description: JSON array of Cargo package names executed with cargo test --doc.
     value: ${{ steps.run.outputs.doctest-packages }}
+  exit-code:
+    description: Process exit code of the Cargo test run (non-zero on test failure, doctest failure, or incomplete execution).
+    value: ${{ steps.run.outputs.exit-code }}
 runs:
   using: composite
   steps:
@@ -119,6 +125,7 @@ runs:
         CARGO_ARGS: ${{ inputs.cargo-args }}
         CARGO_TEST_SHARDS: ${{ inputs.shards }}
         CARGO_TEST_SHARD_INDEX: ${{ inputs.shard-index }}
+        CARGO_TEST_SHARD_PLAN: ${{ inputs.shard-plan }}
         CARGO_TEST_ARCHIVE_FILE: ${{ inputs.archive-file }}
         CARGO_TEST_EXTRACT_TO: ${{ inputs.extract-to }}
         CARGO_TEST_TIMING_HISTORY: ${{ inputs.timing-history }}

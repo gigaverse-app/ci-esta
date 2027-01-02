@@ -29,7 +29,7 @@ from ci_esta.measurements import (
     WorkloadActivity,
     format_operation_marker,
 )
-from ci_esta.testing.junit import EXECUTION_PROPERTY, _parse_junit
+from ci_esta.testing.junit import EXECUTION_PROPERTY, parse_junit
 from ci_esta.testing.persistence import write_atomic_text
 
 
@@ -88,7 +88,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
     if identity is None or not destination or exitstatus != 0:
         return
     path = Path(destination)
-    root = _parse_junit(path)
+    root = parse_junit(path)
     if root is None:
         return
     for suite in root.iter("testsuite"):

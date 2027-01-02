@@ -49,7 +49,7 @@ FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first
 RUST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
-CARGO_TEST = re.compile(r"\bcargo\s+test\b")
+CARGO_TEST = re.compile(r"\bcargo\s+test\b(?![^;&|\n]*--doc(?:\s|$))")
 CARGO_NEXTEST = re.compile(r"\bcargo\s+nextest\b")
 # Words a shell or a wrapper program puts in front of the command it runs, as in `if ! nice lake build`.
 COMMAND_PREFIXES = frozenset({"!", "{", "if", "then", "elif", "else", "while", "until", "do",
@@ -63,7 +63,7 @@ LAKE_VALUE_OPTIONS = frozenset({"-d", "--dir", "-f", "--file", "-K", "--packages
 LEAN_ACTION = "leanprover/lean-action"
 BUN_RUNNER = "gigaverse-app/ci-esta/actions/run-bun-tests"
 CARGO_RUNNER = "gigaverse-app/ci-esta/actions/run-cargo-tests"
-RUST_CACHE_ACTIONS = ("swatinem/rust-cache", "mozilla-actions/sccache-action", "actions/cache")
+RUST_CACHE_ACTIONS = ("swatinem/rust-cache", "mozilla-actions/sccache-action")
 # Jobs that still run after a failed prerequisite; a gate reached only through one can miss that failure.
 RUNS_AFTER_FAILURE = re.compile(r"always\(\)|!\s*cancelled\(\)|failure\(\)")
 GATE_ACTIONS = ("re-actors/alls-green", "gigaverse-app/ci-esta/actions/validation-gate")
@@ -994,8 +994,18 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
         advise("cargo-nextest", "Rust tests run with plain `cargo test`. Consider `cargo-nextest` for per-test JUnit reporting, faster parallel execution, and duration-balanced sharding.", cargo_test, RUST_GUIDE)
     if cargo_sources and not cargo_runs:
         advise("cargo-selection", "Consider `gigaverse-app/ci-esta/actions/run-cargo-tests@v1` with optional `cargo-selective` for module-level Rust test selection, compile-scope narrowing (`-p`), and execution evidence.", cargo_sources, RUST_GUIDE)
-    if (cargo_sources or cargo_runs or "Cargo.toml" in report.project_files) and (cargo_sources or cargo_runs):
-        has_rust_cache = any(item.uses.split("@", 1)[0].lower() in RUST_CACHE_ACTIONS for item in report.actions)
+    if cargo_sources or cargo_runs:
+        has_rust_cache = any(
+            item.uses.split("@", 1)[0].lower() in RUST_CACHE_ACTIONS
+            or (
+                item.uses.split("@", 1)[0].lower() == "actions/cache"
+                and any(
+                    token in str(item.inputs.get("path", "")).lower()
+                    for token in (".cargo", "target", "cargo", "rust")
+                )
+            )
+            for item in report.actions
+        )
         if not has_rust_cache:
             advise("rust-cache", "Cargo workflow runs without a Rust build cache. Consider `Swatinem/rust-cache@v2` to avoid recompiling dependencies on every run.", cargo_sources or [item.source for item in cargo_runs], RUST_GUIDE)
     for flow in report.workflows:

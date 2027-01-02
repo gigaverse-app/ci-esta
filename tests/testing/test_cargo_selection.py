@@ -125,22 +125,38 @@ def test_cargo_selective_graph_v1_fixture_contract_and_closure():
     assert graph.schema_version == "cargo-selective/graph/v1"
     assert graph.precision == "module"
     assert graph.targets[0].binary_id == "git-cliff-core"
-    assert graph.unresolved[0].scope.kind == "dir"
+    assert [u.scope.kind for u in graph.unresolved] == ["dir", "file", "package"]
     assert graph.unresolved[0].scope.path == "config"
+    assert graph.unresolved[1].scope.path == "templates/default.toml"
+    assert graph.unresolved[2].scope.package == "git-cliff-shared"
 
     files = {
         "git-cliff-core/Cargo.toml",
         "git-cliff-core/src/lib.rs",
         "git-cliff-core/src/embed.rs",
         "config/cliff.toml",
+        "templates/default.toml",
+        "shared/Cargo.toml",
+        "shared/src/lib.rs",
+        "data/a.txt",
         "README.md",
     }
-    closed = close_cargo_graph(graph, ["git-cliff-core/src/lib.rs"], files, {})
+    # Declaring data/a.txt for embed.rs must NEVER discard its typed dir/file/package scopes!
+    closed = close_cargo_graph(
+        graph,
+        ["git-cliff-core/src/lib.rs"],
+        files,
+        {"git-cliff-core/src/embed.rs": {"data/a.txt"}},
+    )
     assert closed.inputs["git-cliff-core/src/lib.rs"] == {
         "git-cliff-core/Cargo.toml",
         "git-cliff-core/src/lib.rs",
         "git-cliff-core/src/embed.rs",
         "config/cliff.toml",
+        "templates/default.toml",
+        "shared/Cargo.toml",
+        "shared/src/lib.rs",
+        "data/a.txt",
     }
     assert "README.md" not in closed.inputs["git-cliff-core/src/lib.rs"]
 
@@ -239,6 +255,11 @@ def test_archive_scope_args_omit_cargo_build_flags(tmp_path: Path):
     assert ws_args[ws_args.index("--extract-to") + 1] == str(tmp_path.resolve())
     assert "--extract-overwrite" in ws_args
 
+    # Listing from an archive omits --extract-to / --extract-overwrite to avoid double extraction.
+    list_args = _scope_args(ws_req, ["core-lib"], full=False, for_list=True)
+    assert "--archive-file" in list_args and "--workspace-remap" in list_args
+    assert "--extract-to" not in list_args and "--extract-overwrite" not in list_args
+
 
 def test_nextest_flaky_honesty_in_nextest_helper_and_canary(tmp_path: Path):
     junit_xml = tmp_path / "junit.xml"
@@ -247,12 +268,14 @@ def test_nextest_flaky_honesty_in_nextest_helper_and_canary(tmp_path: Path):
 <testsuites name="nextest-run">
   <testsuite name="core-lib">
     <testcase name="tests::flaky_pass" classname="core-lib" time="0.1">
-      <failure message="attempt 1 failed"/>
       <flakyFailure message="attempt 1 failed"/>
     </testcase>
     <testcase name="tests::flaky_err" classname="core-lib" time="0.1">
-      <error message="attempt 1 errored"/>
       <flakyError message="attempt 1 errored"/>
+    </testcase>
+    <testcase name="tests::flaky_configured_fail" classname="core-lib" time="0.1">
+      <failure message="configured to fail when flaky" type="flaky failure"/>
+      <flakyFailure message="attempt 1 failed"/>
     </testcase>
     <testcase name="tests::terminal_rerun_fail" classname="core-lib" time="0.2">
       <failure message="attempt 2 failed"/>
@@ -263,7 +286,10 @@ def test_nextest_flaky_honesty_in_nextest_helper_and_canary(tmp_path: Path):
 """,
         encoding="utf-8",
     )
-    assert nextest_failed_tests([junit_xml]) == [("core-lib", "tests::terminal_rerun_fail")]
+    assert nextest_failed_tests([junit_xml]) == [
+        ("core-lib", "tests::flaky_configured_fail"),
+        ("core-lib", "tests::terminal_rerun_fail"),
+    ]
 
 
 @requires_cargo_nextest
@@ -291,17 +317,22 @@ def test_package_graph_non_transitive_dev_deps_and_external_path_dep(tmp_path: P
 
     # Editing devutil selects core-lib's lib & integ tests (and devutil), NOT app-crate (non-transitive dev-deps I6!).
     write(repo, "crates/devutil/src/lib.rs", "pub fn expected() -> i32 { 42 } // edited\n")
-    commit(repo)
-    plan = select_affected(CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "out", selector="package"), CargoRunner(selector="package"))
+    base2 = commit(repo)
+    plan = select_affected(
+        CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "out", selector="package"),
+        CargoRunner(selector="package", workspace=workspace),
+    )
     assert plan.mode == "scoped"
     assert set(plan.selected_files or []) == {"crates/core/src/lib.rs", "crates/core/tests/integ.rs", "crates/devutil/src/lib.rs"}
     assert "crates/app/src/lib.rs" not in (plan.selected_files or [])
 
     # Editing external in-repo path dep outside workspace members selects core-lib AND app-crate transitively!
-    base2 = commit(repo) if False else subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     write(repo, "vendor/ext/src/lib.rs", "pub fn magic() -> i32 { 40 } // edited\n")
     commit(repo)
-    plan2 = select_affected(CargoRunRequest(cwd=repo, base=base2, output_directory=tmp_path / "out2", selector="package"), CargoRunner(selector="package"))
+    plan2 = select_affected(
+        CargoRunRequest(cwd=repo, base=base2, output_directory=tmp_path / "out2", selector="package"),
+        CargoRunner(selector="package", workspace=workspace),
+    )
     assert plan2.mode == "scoped"
     assert "crates/core/src/lib.rs" in (plan2.selected_files or [])
     assert "crates/app/src/lib.rs" in (plan2.selected_files or [])
@@ -341,37 +372,48 @@ def test_load_graph_fallback_and_strict_module_mode(tmp_path: Path):
 @requires_cargo_nextest
 def test_no_blanket_md_exemption_in_package_precision(tmp_path: Path):
     repo, base = _init_rust_workspace(tmp_path)
+    workspace = load_workspace(repo)
+    runner = CargoRunner(selector="package", workspace=workspace)
+
     # In-package README.md selects its crate (I6).
     write(repo, "crates/core/README.md", "# updated core docs\n")
-    commit(repo)
+    head1 = commit(repo)
     plan_pkg = select_affected(
         CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "o1", selector="package"),
-        CargoRunner(selector="package"),
+        runner,
     )
     assert plan_pkg.mode == "scoped"
     assert "crates/core/src/lib.rs" in (plan_pkg.selected_files or [])
 
     # Root README.md in package precision is NOT auto-ignored (conservative full fallback!).
-    head1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     write(repo, "README.md", "# updated root\n")
-    commit(repo)
+    head2 = commit(repo)
     plan_root = select_affected(
         CargoRunRequest(cwd=repo, base=head1, output_directory=tmp_path / "o2", selector="package"),
-        CargoRunner(selector="package"),
+        runner,
     )
     assert plan_root.mode == "full"
     assert "undeclared non-import input: README.md" in plan_root.reason
 
-    # Dedicated docs/guide.md outside all package roots selects 0 tests!
-    head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    # Without module-precision proof, docs/guide.md ALSO conservatively falls back (e.g. include_str!("../docs/guide.md")).
     write(repo, "docs/guide.md", "# updated guide\n")
     commit(repo)
     plan_docs = select_affected(
         CargoRunRequest(cwd=repo, base=head2, output_directory=tmp_path / "o3", selector="package"),
-        CargoRunner(selector="package"),
+        runner,
     )
-    assert plan_docs.mode == "none"
-    assert plan_docs.selected_files == []
+    assert plan_docs.mode == "full"
+    assert "undeclared non-import input: docs/guide.md" in plan_docs.reason
+
+    # With module-precision proof (cargo-selective), unmodeled docs/guide.md selects 0 tests!
+    files = set(subprocess.check_output(["git", "ls-files"], cwd=repo, text=True).splitlines())
+    mod_graph = package_graph(workspace, files).model_copy(update={"precision": "module"})
+    plan_docs_mod = select_affected(
+        CargoRunRequest(cwd=repo, base=head2, output_directory=tmp_path / "o4", selector="module"),
+        CargoRunner(selector="module", workspace=workspace, cargo_graph=mod_graph),
+    )
+    assert plan_docs_mod.mode == "none"
+    assert plan_docs_mod.selected_files == []
 
 
 @requires_cargo_nextest
@@ -514,16 +556,18 @@ def test_plan_cargo_shards_balances_on_canonical_keys_and_runs_cleanly(tmp_path:
     # LPT puts 10.0 in shard 1 and 4+4+2 = 10.0 in shard 2!
     assert sorted(spec.estimated_seconds for spec in specs) == [10.0, 10.0]
 
-    # Run each generated shard TOML directly with real cargo-nextest!
+    # Run each generated shard TOML directly with real cargo-nextest (portable relative config_path)!
     for spec in specs:
+        assert spec.config_path == f"shard-{spec.shard_index}.toml"
+        assert spec.cases and spec.target_files
         proc = subprocess.run(
             [
                 "cargo",
                 "nextest",
                 "run",
                 "--workspace",
-                "--tool-config-file",
-                f"ci-esta:{spec.config_path}",
+                "--config-file",
+                str((shard_dir / spec.config_path).resolve()),
                 "--profile",
                 spec.profile_name,
             ],
@@ -555,7 +599,7 @@ def test_plan_cargo_shards_balances_on_canonical_keys_and_runs_cleanly(tmp_path:
     )
     assert (cli_shards_dir / "shard-1.toml").is_file()
     assert (cli_shards_dir / "shard-2.toml").is_file()
-    assert (cli_shards_dir / "shards.json").is_file()
+    assert (cli_shards_dir / "shard-plan.json").is_file()
 
     # Archive mode run (I3) with default nextest-extracted and explicit extract_to=repo
     archive = tmp_path / "tests.tar.zst"
@@ -617,11 +661,12 @@ def test_work_plan_cargo_lanes_positive_and_negative_controls(tmp_path: Path):
     plan_app = plan_work(repo, config, head1, commit(repo))
     assert plan_app.lanes == {"core": False, "app": True, "devutil": False, "cli": False}, plan_app.lane_reasons
 
-    # Negative control: docs-only edit outside all crates selects ZERO Cargo lanes!
+    # Conservative control: without module-precision proof, docs/guide.md falls back to all Cargo lanes!
     head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     write(repo, "docs/guide.md", "# Updated guide\n")
     plan_docs = plan_work(repo, config, head2, commit(repo))
-    assert plan_docs.lanes == {"core": False, "app": False, "devutil": False, "cli": False}, plan_docs.lane_reasons
+    assert plan_docs.lanes == {"core": True, "app": True, "devutil": True, "cli": True}, plan_docs.lane_reasons
+    assert any("undeclared non-import input: docs/guide.md" in r for r in plan_docs.lane_reasons["core"])
 
     # Positive control: Cargo.lock edit fires built-in cargo-environment rule across all Cargo lanes!
     head3 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()

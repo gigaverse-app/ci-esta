@@ -786,3 +786,57 @@ jobs:
     report = audit(tmp_path, "--ignore", "no-cancel-rule")
     assert waste & {item["id"] for item in report["suggestions"]} == {"push-and-pull-request", "install-without-cache"}
     assert [entry["suggestion"]["id"] for entry in report["reviewed"]] == ["no-time-limit"]
+
+
+def test_adoption_excludes_cargo_doctests_from_nextest_and_unrelated_cache_from_rust_cache(tmp_path):
+    write(tmp_path, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(
+        tmp_path,
+        ".github/workflows/doctests.yml",
+        """on: pull_request
+jobs:
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-1
+      - run: cargo test --workspace --doc
+""",
+    )
+    ids = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "cargo-nextest" not in ids
+
+    write(
+        tmp_path,
+        ".github/workflows/nextest.yml",
+        """on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-1
+      - run: cargo nextest run --workspace
+""",
+    )
+    ids_with_npm_cache = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "rust-cache" in ids_with_npm_cache
+
+    write(
+        tmp_path,
+        ".github/workflows/nextest.yml",
+        """on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo nextest run --workspace
+""",
+    )
+    ids_with_rust_cache = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "rust-cache" not in ids_with_rust_cache

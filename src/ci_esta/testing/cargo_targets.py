@@ -1,0 +1,167 @@
+"""Stdlib-only Cargo metadata and target-to-binary_id parsing shared by workspace and JUnit dialect."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+_LIB_KINDS = frozenset({"lib", "rlib", "dylib", "cdylib", "staticlib"})
+_SKIP_MANIFEST_DIRS = frozenset({".git", "target", "node_modules", ".venv", "__pycache__", ".tox"})
+CARGO_ENVIRONMENT_NAMES: tuple[str, ...] = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".config/nextest.toml",
+)
+
+
+@dataclass(frozen=True)
+class RawCargoTarget:
+    """One parsed Cargo target with repository-relative root file and nextest `binary_id`."""
+
+    file: str
+    package: str
+    kind: str
+    name: str
+    binary_id: str
+    test: bool
+    doctest: bool
+    package_root: str
+
+
+def normalize_cargo_target_kind(kinds: Sequence[str]) -> str | None:
+    """Normalize Cargo metadata target `kind` list to a canonical single kind, skipping build scripts."""
+    kind_set = set(kinds)
+    if "custom-build" in kind_set:
+        return None
+    if "proc-macro" in kind_set:
+        return "proc-macro"
+    if kind_set & _LIB_KINDS:
+        return "lib"
+    for kind in ("test", "bin", "example", "bench"):
+        if kind in kind_set:
+            return kind
+    return None
+
+
+def cargo_binary_id(package_name: str, kind: str, target_name: str) -> str:
+    """Compute the exact `cargo-nextest` `binary_id` for a Cargo target."""
+    if kind in {"lib", "proc-macro"}:
+        return package_name
+    if kind == "test":
+        return f"{package_name}::{target_name}"
+    if kind in {"bin", "example", "bench"}:
+        return f"{package_name}::{kind}/{target_name}"
+    raise ValueError(f"Unsupported Cargo target kind: {kind!r}")
+
+
+def cargo_metadata_json(repo: Path, manifest_path: Path | None = None) -> dict[str, object]:
+    """Run `cargo metadata --format-version 1 --no-deps --offline`, never mutating `Cargo.lock`."""
+    manifest_args = ["--manifest-path", str(manifest_path)] if manifest_path is not None else []
+    base_cmd = ["cargo", "metadata", "--format-version", "1", "--no-deps", *manifest_args]
+    result = subprocess.run([*base_cmd, "--offline"], cwd=repo, capture_output=True, text=True)
+    if result.returncode != 0:
+        lock_dir = manifest_path.parent if manifest_path is not None else repo
+        locked = ["--locked"] if (lock_dir / "Cargo.lock").is_file() else []
+        result = subprocess.run([*base_cmd, *locked], cwd=repo, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def _in_repo_relative(repo_real: str, path: Path) -> str | None:
+    rel = os.path.relpath(os.path.realpath(path), repo_real).replace("\\", "/")
+    if rel == ".." or rel.startswith("../"):
+        return None
+    return "." if rel == "." else rel.removeprefix("./")
+
+
+def extract_package_targets(
+    repo: Path,
+    raw_package: Mapping[str, object],
+    *,
+    pkg_root: str | None = None,
+    allow_outside: bool = False,
+) -> tuple[list[RawCargoTarget], str | None]:
+    """Parse one `cargo metadata` package entry into normalized targets and optional build script."""
+    pkg_name = raw_package.get("name")
+    raw_targets = raw_package.get("targets")
+    if not isinstance(pkg_name, str) or not isinstance(raw_targets, list):
+        return [], None
+    repo_real = os.path.realpath(repo)
+    resolved_pkg_root = pkg_root
+    if resolved_pkg_root is None and isinstance(raw_package.get("manifest_path"), str):
+        resolved_pkg_root = _in_repo_relative(repo_real, Path(str(raw_package["manifest_path"])).parent) or "."
+    resolved_pkg_root = resolved_pkg_root or "."
+
+    targets: list[RawCargoTarget] = []
+    build_script: str | None = None
+    for raw_target in raw_targets:
+        if not isinstance(raw_target, dict):
+            continue
+        raw_kinds = raw_target.get("kind") or ()
+        src_path = raw_target.get("src_path")
+        if not isinstance(src_path, str):
+            continue
+        if "custom-build" in raw_kinds:
+            build_script = _in_repo_relative(repo_real, Path(src_path))
+            continue
+        kind = normalize_cargo_target_kind(raw_kinds)
+        target_name = raw_target.get("name")
+        if kind is None or not isinstance(target_name, str):
+            continue
+        rel_file = _in_repo_relative(repo_real, Path(src_path))
+        if rel_file is None:
+            if allow_outside:
+                continue
+            raise ValueError(f"Cargo target {target_name!r} in {pkg_name!r} lies outside repository")
+        targets.append(
+            RawCargoTarget(
+                file=rel_file,
+                package=pkg_name,
+                kind=kind,
+                name=target_name,
+                binary_id=cargo_binary_id(pkg_name, kind, target_name),
+                test=bool(raw_target.get("test", False)),
+                doctest=bool(raw_target.get("doctest", False)),
+                package_root=resolved_pkg_root,
+            )
+        )
+    return targets, build_script
+
+
+def discover_cargo_manifests(repo: Path) -> tuple[Path, ...]:
+    """Return root `Cargo.toml` if present, else top-level nested Cargo manifests (depth <= 2)."""
+    root_manifest = repo / "Cargo.toml"
+    if root_manifest.is_file():
+        return (root_manifest,)
+    found: list[Path] = []
+    try:
+        entries = sorted(repo.iterdir())
+    except OSError:
+        return ()
+    for child in entries:
+        if not child.is_dir() or child.name in _SKIP_MANIFEST_DIRS or child.name.startswith("."):
+            continue
+        direct = child / "Cargo.toml"
+        if direct.is_file():
+            found.append(direct)
+            continue
+        try:
+            subentries = sorted(child.iterdir())
+        except OSError:
+            continue
+        for grandchild in subentries:
+            if not grandchild.is_dir() or grandchild.name in _SKIP_MANIFEST_DIRS or grandchild.name.startswith("."):
+                continue
+            nested = grandchild / "Cargo.toml"
+            if nested.is_file():
+                found.append(nested)
+    return tuple(found)

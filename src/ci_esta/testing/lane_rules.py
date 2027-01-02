@@ -24,7 +24,10 @@ from pytest_selective.impact_graph import matches
 from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 
 from ci_esta.testing.bun.models import BUN_ENVIRONMENT_FILES
-from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES
+from ci_esta.testing.cargo_targets import CARGO_ENVIRONMENT_NAMES
+from ci_esta.testing.native.runner import environment_patterns
+
+CARGO_ENVIRONMENT_FILES: list[str] = environment_patterns(CARGO_ENVIRONMENT_NAMES)
 
 PYTHON_ENVIRONMENT = "python-environment"
 BUN_ENVIRONMENT = "bun-environment"

@@ -23,9 +23,14 @@ _BUN_FAILED = re.compile(r"\(fail\) |# Unhandled error between tests$")
 # Where a file's results end: its log group closes, the next `bun test` starts, or Bun lists the run's
 # failed and skipped tests again, this time under no file.
 _BUN_END = re.compile(r"(?:##\[endgroup\]|::endgroup::)$|bun test v\d|\d+ tests? \w+:$")
-# cargo-nextest terminal failure lines: `FAIL [   0.002s] (1/2) crate-a::integ test_name` or without `(1/2)`.
-# Excludes intermediate retry lines (`TRY 1 FAIL [...]`).
-_NEXTEST_FAIL = re.compile(r"^\s*(?:FAIL|TIMEOUT)\s+\[\s*[\d.]+s\]\s+(?:\(\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+# cargo-nextest result lines (including retries, signals, leaks, exec errors, and flaky-fail):
+# e.g. `TRY 1 FAIL [ 0.002s] (───) crate test`, `TRY 2 PASS [ 0.002s] (1/2) crate test`,
+# `FAIL [ 0.025s] (2/3) crate::integ test`, `SIGABRT [ 0.010s] crate test`, `FLKY-FL 2/2 [ 0.002s] (1/1) crate test`.
+_NEXTEST_RESULT = re.compile(
+    r"^\s*(?:TRY\s+\d+\s+)?"
+    r"(PASS|FLAKY\s+\d+/\d+|FLKY-FL\s+\d+/\d+|FAIL|TIMEOUT|LEAK-FAIL|EXECFAIL|SIG[A-Z0-9]+)"
+    r"\s+\[\s*[\d.]+s\]\s+(?:\([^)]+\)\s+)?(\S+)\s+(\S+)\s*$"
+)
 
 
 def _plain(raw: str) -> str:
@@ -91,24 +96,44 @@ def bun_files(repo: Path, lines: Iterable[str], skipped: list[str]) -> list[str]
     return list(found)
 
 
-def nextest_cases(repo: Path, lines: Iterable[str], skipped: list[str]) -> list[tuple[str, str]]:
-    """Failed cargo-nextest `(binary_id, test_name)` pairs in log order."""
+def _nextest_known_binaries(repo: Path) -> tuple[set[str] | None, str | None]:
     from ci_esta.testing.cargo.workspace import load_workspace
+    from ci_esta.testing.cargo_targets import discover_cargo_manifests
+    from ci_esta.testing.native.runner import repository_path
 
-    raw_cases: dict[tuple[str, str], None] = {}
+    manifests = discover_cargo_manifests(repo)
+    if not manifests:
+        return set(), None
+    known: set[str] = set()
+    loaded_manifests: list[str] = []
+    any_error = False
+    for manifest in manifests:
+        rel = repository_path(manifest, repo)
+        try:
+            known.update(load_workspace(repo, manifest_path=rel).binary_to_file)
+            loaded_manifests.append(rel)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            any_error = True
+    if not known and any_error:
+        return None, None
+    single_nested = (
+        loaded_manifests[0] if len(loaded_manifests) == 1 and loaded_manifests[0] != "Cargo.toml" else None
+    )
+    return known, single_nested
+
+
+def nextest_cases(repo: Path, lines: Iterable[str], skipped: list[str]) -> list[tuple[str, str]]:
+    """Failed cargo-nextest `(binary_id, test_name)` pairs in log order, skipping flaky passes."""
+    final_status: dict[tuple[str, str], str] = {}
     for line in lines:
-        if match := _NEXTEST_FAIL.match(line):
-            raw_cases[(match[1], match[2])] = None
+        if match := _NEXTEST_RESULT.match(line):
+            status = match[1]
+            key = (match[2], match[3])
+            final_status[key] = "pass" if status == "PASS" or status.startswith("FLAKY ") else "fail"
+    raw_cases = [key for key, status in final_status.items() if status == "fail"]
     if not raw_cases:
         return []
-    known_binaries: set[str] | None = None
-    if (repo / "Cargo.toml").is_file():
-        try:
-            known_binaries = set(load_workspace(repo).binary_to_file)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            known_binaries = None
-    else:
-        known_binaries = set()
+    known_binaries, _manifest = _nextest_known_binaries(repo)
     found: list[tuple[str, str]] = []
     for binary_id, test_name in raw_cases:
         if known_binaries is None or binary_id in known_binaries:
@@ -129,8 +154,13 @@ def commands(repo: Path, raw: Iterable[str], skipped: list[str]) -> list[list[st
     if files := bun_files(repo, lines, skipped):
         found.append(["bun", "test", *files])
     if rust_cases := nextest_cases(repo, lines, skipped):
+        _known, nested_manifest = _nextest_known_binaries(repo)
         expr = build_filterset([NextestCase(binary_id=bid, test_name=name) for bid, name in rust_cases])
-        found.append(["cargo", "nextest", "run", "-E", expr])
+        cmd = ["cargo", "nextest", "run"]
+        if nested_manifest is not None:
+            cmd.extend(["--manifest-path", nested_manifest])
+        cmd.extend(["--workspace", "-E", expr])
+        found.append(cmd)
     if any(lake._FAILED.match(line) or lake._ERROR.match(line) or lake._SUMMARY.match(line) for line in lines):
         if modules := lake.targets(repo, None, lines, skipped):
             found.append(["lake", "build", *(f"+{module}" for module in modules)])

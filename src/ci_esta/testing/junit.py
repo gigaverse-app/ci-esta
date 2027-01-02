@@ -51,7 +51,7 @@ def junit_report_identity(path: Path) -> MeasurementIdentity | None:
     Every suite must carry the same identity. Downloading or copying a report
     preserves this property, so a reporting-only rerun cannot refresh its origin.
     """
-    root = _parse_junit(path)
+    root = parse_junit(path)
     if root is None:
         return None
     identities = []
@@ -109,24 +109,21 @@ class PytestFailureCanaryPlan(BaseModel):
         return bool(self.selected_files)
 
 
-def _local_name(tag: str) -> str:
+def local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _is_terminal_failure(testcase: Element) -> bool:
-    """Return True for `<failure>`/`<error>` without `<flakyFailure>`/`<flakyError>`.
+def is_terminal_failure(testcase: Element) -> bool:
+    """Return True when a JUnit `<testcase>` has a terminal `<failure>` or `<error>`.
 
-    `cargo-nextest >= 0.9.131` with `flaky-fail-status = "failure"` marks flaky passes
-    with `<flakyFailure>`/`<flakyError>` alongside `<failure>`; terminal rerun failures use
-    `<rerunFailure>`/`<rerunError>` instead.
+    `cargo-nextest` emits `<flakyFailure>`/`<flakyError>` without `<failure>` for flaky passes
+    (`flaky-result = "pass"`), and emits `<failure>` alongside `<flakyFailure>` when configured
+    to fail on flakes (`flaky-result = "fail"`) or alongside `<rerunFailure>` on terminal retries.
     """
-    tags = {_local_name(child.tag) for child in testcase}
-    if tags & {"flakyFailure", "flakyError"}:
-        return False
-    return bool(tags & {"failure", "error"})
+    return any(local_name(child.tag) in {"failure", "error"} for child in testcase)
 
 
-def _parse_junit(path: Path) -> Element | None:
+def parse_junit(path: Path) -> Element | None:
     try:
         return ET.parse(path).getroot()
     except (DefusedXmlException, ET.ParseError, OSError):
@@ -155,8 +152,8 @@ def reported_deselections(paths: list[Path]) -> set[str]:
     """Read explicit lane hints only from successful shard reports, including without a checkout."""
     files: set[str] = set()
     for path in paths:
-        root = _parse_junit(path)
-        if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+        root = parse_junit(path)
+        if root is None or local_name(root.tag) not in {"testsuite", "testsuites"}:
             raise ValueError(f"missing or invalid JUnit report: {path}")
         if any(e.tag in {"failure", "error"} or e.get("errors", "0") != "0" or e.get("failures", "0") != "0"
                for e in root.iter()):
@@ -191,19 +188,19 @@ class JUnitCounts(BaseModel):
 def junit_counts(path: Path, clean_name: Callable[[str], str] = str) -> JUnitCounts | None:
     """Count the test cases, or return `None` when the report does not say. `clean_name` sees a whole name, before the cut."""
     try:
-        root = _parse_junit(path)
+        root = parse_junit(path)
     except (LookupError, ValueError):  # An encoding that the parser does not know.
         return None
-    if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+    if root is None or local_name(root.tag) not in {"testsuite", "testsuites"}:
         return None
     total = skipped = 0
     failed: list[str] = []
     for case in root.iter():
-        if _local_name(case.tag) != "testcase":
+        if local_name(case.tag) != "testcase":
             continue
         total += 1
-        results = {_local_name(child.tag) for child in case}
-        if _is_terminal_failure(case):
+        results = {local_name(child.tag) for child in case}
+        if is_terminal_failure(case):
             failed.append("::".join(filter(None, (case.get("classname"), case.get("name")))))
         elif "skipped" in results:
             skipped += 1
@@ -215,14 +212,14 @@ def junit_file_duration(path: Path) -> float | None:
     """
     Return the sum of top-level suite durations in one shard artifact.
     """
-    root = _parse_junit(path)
+    root = parse_junit(path)
     if root is None:
         return None
 
     suites = (
         [root]
-        if _local_name(root.tag) == "testsuite"
-        else [child for child in root if _local_name(child.tag) == "testsuite"]
+        if local_name(root.tag) == "testsuite"
+        else [child for child in root if local_name(child.tag) == "testsuite"]
     )
     durations: list[float] = []
     for suite in suites:
@@ -267,15 +264,15 @@ def learn_junit_timings(
     parts: dict[str, list[tuple[int, int]]] = {}
     whole: set[str] = set()
     for path in paths:
-        root = _parse_junit(path)
-        if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+        root = parse_junit(path)
+        if root is None or local_name(root.tag) not in {"testsuite", "testsuites"}:
             raise ValueError(f"missing or invalid JUnit report: {path}")
         reported = {file: part for suite in root.iter("testsuite") for file, part in _suite_parts(suite).items()}
         for file, part in reported.items():
             parts.setdefault(file, []).append(part)
         for element in root.iter():
-            if _local_name(element.tag) in {"testsuite", "testsuites"}:
-                if _local_name(element.tag) == "testsuite":
+            if local_name(element.tag) in {"testsuite", "testsuites"}:
+                if local_name(element.tag) == "testsuite":
                     for file in _suite_deselections(element):
                         if _is_current_test_file(file, working_directory):
                             durations.setdefault(file, 0.0)
@@ -286,11 +283,11 @@ def learn_junit_timings(
                         raise ValueError(f"invalid {attribute} count in {path}") from exc
                     if count != 0:
                         raise ValueError(f"unsuccessful JUnit report: {path}")
-            if _local_name(element.tag) != "testcase":
+            if local_name(element.tag) != "testcase":
                 continue
-            if _is_terminal_failure(element):
+            if is_terminal_failure(element):
                 raise ValueError(f"unsuccessful JUnit report: {path}")
-            if any(_local_name(child.tag) == "skipped" for child in element):
+            if any(local_name(child.tag) == "skipped" for child in element):
                 skipped += 1
                 continue
             try:
@@ -348,14 +345,14 @@ def plan_failure_canary(
     invalid_path_count = 0
     valid_report_count = 0
     for report_path in paths:
-        root = _parse_junit(report_path)
-        if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+        root = parse_junit(report_path)
+        if root is None or local_name(root.tag) not in {"testsuite", "testsuites"}:
             continue
         valid_report_count += 1
         for testcase in root.iter():
-            if _local_name(testcase.tag) != "testcase":
+            if local_name(testcase.tag) != "testcase":
                 continue
-            if not _is_terminal_failure(testcase):
+            if not is_terminal_failure(testcase):
                 continue
             terminal_failure_count += 1
             # Enforcement point: validate every dialect's resolved path centrally before

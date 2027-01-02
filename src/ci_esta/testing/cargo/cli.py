@@ -14,24 +14,15 @@ from pytest_selective.checkpoint import full_checkpoint_reason
 from ci_esta.github_outputs import append_outputs
 from ci_esta.testing.cargo.execution import run_cargo_tests
 from ci_esta.testing.cargo.models import CargoRunRequest
-from ci_esta.testing.cargo.nextest import load_timing_costs, parse_test_list, plan_nextest_shards
+from ci_esta.testing.cargo.nextest import ShardPlan, load_timing_costs, parse_test_list, plan_nextest_shards
 from ci_esta.testing.cargo.workspace import load_workspace
-from ci_esta.testing.native.selection import safe_path
-
-
-def _read_previous_failures(path: str) -> list[str]:
-    if not path or not Path(path).is_file():
-        return []
-    return [
-        line.strip()
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
-        if line.strip() and safe_path(line.strip())
-    ]
+from ci_esta.testing.native.selection import read_previous_failures
 
 
 def _request_from_env() -> CargoRunRequest:
     reason = full_checkpoint_reason(os.environ.get("CARGO_TEST_FULL") or "auto")
     shard_index_raw = (os.environ.get("CARGO_TEST_SHARD_INDEX") or "").strip()
+    shard_plan_raw = (os.environ.get("CARGO_TEST_SHARD_PLAN") or "").strip()
     extract_to_raw = (os.environ.get("CARGO_TEST_EXTRACT_TO") or "").strip()
     return CargoRunRequest(
         cwd=Path(os.environ.get("CARGO_TEST_CWD") or "."),
@@ -49,10 +40,11 @@ def _request_from_env() -> CargoRunRequest:
         cargo_args=json.loads(os.environ.get("CARGO_ARGS") or "[]"),
         shards=int(os.environ.get("CARGO_TEST_SHARDS") or "1"),
         shard_index=int(shard_index_raw) if shard_index_raw else None,
+        shard_plan=Path(shard_plan_raw) if shard_plan_raw else None,
         archive_file=os.environ.get("CARGO_TEST_ARCHIVE_FILE") or None,
         extract_to=Path(extract_to_raw) if extract_to_raw else None,
         timing_history=os.environ.get("CARGO_TEST_TIMING_HISTORY") or None,
-        previous_failures=_read_previous_failures(os.environ.get("CARGO_TEST_PREVIOUS_FAILURES") or ""),
+        previous_failures=read_previous_failures(os.environ.get("CARGO_TEST_PREVIOUS_FAILURES") or ""),
         stop_on_previous_failure=(os.environ.get("CARGO_TEST_STOP_ON_PREVIOUS_FAILURE") or "true") == "true",
         run_doctests=(os.environ.get("CARGO_TEST_DOCTESTS") or "false").lower() == "true",
         always_run_targets=json.loads(os.environ.get("CARGO_TEST_ALWAYS_RUN") or "[]"),
@@ -62,12 +54,13 @@ def _request_from_env() -> CargoRunRequest:
 def _cmd_plan_shards(args: argparse.Namespace) -> int:
     repo = args.repo.resolve()
     workspace = load_workspace(repo, manifest_path=args.manifest_path)
+    ws_root = workspace.workspace_root_path
     if args.list_json is not None:
         payload = args.list_json.read_text(encoding="utf-8")
     else:
         cmd = ["cargo", "nextest", "list", "--message-format", "json"]
         if args.archive_file:
-            cmd.extend(["--archive-file", str(Path(args.archive_file).resolve())])
+            cmd.extend(["--archive-file", str(Path(args.archive_file).resolve()), "--workspace-remap", str(ws_root)])
         else:
             if args.manifest_path != "Cargo.toml":
                 cmd.extend(["--manifest-path", str((repo / args.manifest_path).resolve())])
@@ -78,21 +71,40 @@ def _cmd_plan_shards(args: argparse.Namespace) -> int:
         payload = subprocess.run(cmd, cwd=repo, env=env, check=True, capture_output=True, text=True).stdout
     listed = parse_test_list(payload)
     costs = load_timing_costs(args.timing_history)
+    output_dir = args.output_dir.resolve()
     specs = plan_nextest_shards(
         listed.cases,
         workspace.binary_to_file,
         args.shards,
         costs,
-        output_dir=args.output_dir.resolve(),
+        output_dir=output_dir,
         inherits=args.profile,
-        repo=repo,
+        repo=ws_root,
     )
-    summary = [spec.model_dump(by_alias=True) for spec in specs]
-    plan_file = args.output_dir.resolve() / "shards.json"
-    plan_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    listed_binaries = set(listed.binaries)
+    listed_case_files = {
+        workspace.binary_to_file[case.binary_id]
+        for case in listed.cases
+        if case.binary_id in workspace.binary_to_file
+    }
+    empty_targets = sorted(
+        t.file
+        for t in workspace.test_targets
+        if t.binary_id in listed_binaries and t.file not in listed_case_files
+    )
+    plan = ShardPlan(
+        manifest_path=workspace.manifest_path,
+        profile=args.profile,
+        total_shards=len(specs),
+        listed_binaries=sorted(listed_binaries),
+        empty_targets=empty_targets,
+        shards=specs,
+    )
+    plan_file = output_dir / "shard-plan.json"
+    plan_file.write_text(plan.model_dump_json(by_alias=True, indent=2) + "\n", encoding="utf-8")
     matrix = [{"shard": spec.shard_index, "profile": spec.profile_name, "config": spec.config_path} for spec in specs]
     append_outputs(shards=json.dumps(matrix), **{"plan-file": str(plan_file)})
-    print(json.dumps(summary, indent=2))
+    print(plan.model_dump_json(by_alias=True, indent=2))
     return 0
 
 

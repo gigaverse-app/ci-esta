@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from ci_esta.testing.cargo_targets import CARGO_ENVIRONMENT_NAMES as CARGO_ENVIRONMENT_NAMES
 from ci_esta.testing.native.models import (
     BatchExecution,
     JsonContract,
@@ -29,15 +30,6 @@ __all__ = [
     "SelectionScope",
 ]
 
-CARGO_ENVIRONMENT_NAMES: tuple[str, ...] = (
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    ".cargo/config.toml",
-    ".cargo/config",
-    ".config/nextest.toml",
-)
 CARGO_ENVIRONMENT_FILES: list[str] = environment_patterns(CARGO_ENVIRONMENT_NAMES)
 
 
@@ -54,6 +46,7 @@ class CargoRunRequest(SelectionScope):
     cargo_args: list[str] = Field(default_factory=list)
     shards: int = Field(default=1, strict=True, ge=1)
     shard_index: int | None = Field(default=None, strict=True, ge=1)
+    shard_plan: Path | None = None
     archive_file: str | None = None
     extract_to: Path | None = None
     timing_history: str | None = None
@@ -64,7 +57,7 @@ class CargoRunRequest(SelectionScope):
 
     @model_validator(mode="after")
     def _validate_shards(self) -> CargoRunRequest:
-        if self.shard_index is not None and self.shard_index > self.shards:
+        if self.shard_plan is None and self.shard_index is not None and self.shard_index > self.shards:
             raise ValueError(f"shard_index ({self.shard_index}) must be <= shards ({self.shards})")
         return self
 
@@ -79,6 +72,8 @@ class CargoExecution(TestExecution):
     nextest_version: str
     selector_precision: Literal["module", "package", "full"] = "full"
     selected_packages: list[str] = Field(default_factory=list)
+    run_doctests: bool = False
+    nextest_exit_code: int = 0
     doctest_packages: list[str] = Field(default_factory=list)
     doctest_exit_code: int | None = None
     doctest_duration_ms: float | None = None

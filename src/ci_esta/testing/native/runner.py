@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,8 @@ class InputGraph:
     inputs: Mapping[str, set[str]]
     setup: Mapping[str, set[str]]
     source: str
+    #: Optional per-graph ignore predicate (e.g. precision-scoped in Cargo) overriding runner.can_ignore.
+    can_ignore: Callable[[str, set[str]], bool] | None = None
 
 
 class NativeRunner(Protocol):
@@ -95,6 +99,29 @@ class NativeRunner(Protocol):
         ...
 
 
+def repository_path(path: str | Path, repo: Path) -> str:
+    """Return the POSIX repository-relative form of `path` after resolving symlinks."""
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(repo)).replace("\\", "/")
+    return "." if rel == "." else rel.removeprefix("./")
+
+
+def resolve_executable(repo: Path, executable: str) -> str:
+    """Resolve `executable` on PATH or, for path-like values, relative to `repo` as an absolute path.
+
+    Preserves `.absolute()` (rather than `.resolve()`) so symlinked shims keep their `argv[0]` name.
+    """
+    if os.sep in executable or "/" in executable or (os.altsep and os.altsep in executable):
+        candidate = Path(executable)
+        target = candidate if candidate.is_absolute() else repo / candidate
+        resolved = shutil.which(str(target))
+        if resolved is not None:
+            return str(Path(resolved).absolute())
+    resolved = shutil.which(executable)
+    if resolved is None:
+        raise FileNotFoundError(f"{executable} is not installed")
+    return resolved
+
+
 def environment_patterns(names: Sequence[str]) -> list[str]:
     """Expand environment file names/relative paths to root-or-nested glob patterns."""
     return [
@@ -147,7 +174,7 @@ def finalize_graph(
         unit: _close_declarations(set(deps) | {unit}, declarations)
         for unit, deps in graph.setup.items()
     }
-    return InputGraph(inputs=closed_inputs, setup=closed_setup, source=graph.source)
+    return InputGraph(inputs=closed_inputs, setup=closed_setup, source=graph.source, can_ignore=graph.can_ignore)
 
 
 def unexplained_inputs(
@@ -157,6 +184,7 @@ def unexplained_inputs(
     can_ignore: Callable[[str, set[str]], bool],
 ) -> list[str]:
     """Changed inputs not modeled by `graph`, exempting declaration files and runner-ignored paths."""
+    ignore = graph.can_ignore if graph.can_ignore is not None else can_ignore
     modeled = (
         set().union(*graph.inputs.values(), *graph.setup.values())
         if (graph.inputs or graph.setup)
@@ -165,7 +193,7 @@ def unexplained_inputs(
     return sorted(
         path
         for path in changed - modeled
-        if not is_declaration(path) and not can_ignore(path, files)
+        if not is_declaration(path) and not ignore(path, files)
     )
 
 

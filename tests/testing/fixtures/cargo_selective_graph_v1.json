@@ -26,6 +26,7 @@
   ],
   "edges": {
     "package:git-cliff-core": ["git-cliff-core/Cargo.toml", "git-cliff-core/src/lib.rs"],
+    "package:git-cliff-shared": ["shared/Cargo.toml", "shared/src/lib.rs"],
     "git-cliff-core/src/lib.rs": ["git-cliff-core/src/embed.rs"]
   },
   "directory_inputs": {
@@ -38,6 +39,20 @@
       "kind": "embed",
       "scope": { "kind": "dir", "path": "config" },
       "reason": "RustEmbed folder ../config/"
+    },
+    {
+      "file": "git-cliff-core/src/embed.rs",
+      "line": 30,
+      "kind": "include_str",
+      "scope": { "kind": "file", "path": "templates/default.toml" },
+      "reason": "Static template path"
+    },
+    {
+      "file": "git-cliff-core/src/embed.rs",
+      "line": 40,
+      "kind": "macro",
+      "scope": { "kind": "package", "package": "git-cliff-shared" },
+      "reason": "Cross-package build input"
     }
   ]
 }
