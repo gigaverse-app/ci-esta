@@ -419,62 +419,21 @@ including a small gate-time cost.
         with:
           needs: ${{ toJSON(needs) }}   # every need must succeed; failed, cancelled or skipped jobs fail the gate
 ```
-- **Rust / Cargo workspace specifics.** When adopting CI-esta in a Cargo workspace:
-  - **Single source of truth for lanes:** Add `.github/ci-lanes.json` with `"extends": "workflow"` so
-    lane planning maps workflow jobs to Rust lanes cleanly (especially in repositories that also ship
-    Python packaging such as `pypi/pyproject.toml`). Pass `lanes-config: .github/ci-lanes.json` to
-    `resolve-lane-evidence` instead of duplicating inline `lane-input-paths` JSON in the workflow file
-    (inline path maps make the workflow graph treat those paths as inputs to the `plan` job, selecting
-    every lane unnecessarily, and can drift from `ci-lanes.json`).
-  - **Install `cargo-selective` and compose standard Rust actions:** Install `cargo-selective` (GitHub
-    Releases, `taiki-e/install-action@v2`, or `cargo-binstall`) in both `plan` and `test` jobs with
-    `selector: auto` (falls back safely to the offline package graph without mutating `Cargo.lock`).
-    Install `cargo-nextest` via `taiki-e/install-action@v2` (`tool: cargo-nextest`), and drop
-    unmaintained `actions-rs/cargo`.
-  - **Audit declarations (`.gv-dependencies.yaml`):** Run `ci-esta cargo-declarations --strict` to
-    verify directory manifests: one `.gv-dependencies.yaml` per directory (no crowded sidecars, never
-    blanket-exempt `.md`), `inputs: []` with a mandatory `reason` and no `kind:` for reviewed runtime
-    readers, and `kind: content` for real non-Rust/cross-language inputs (fixtures, snapshots,
-    `RustEmbed`, `//README.md`, `//npm/runtime/**`). Note that `cargo-declarations` reads `git ls-files`
-    tracked files, so `git add` new `.gv-dependencies.yaml` files before running it.
-  - **MSRV + `rust-toolchain.toml`:** If the repository tracks `rust-toolchain.toml`,
-    `dtolnay/rust-toolchain@1.x.y` alone is overridden by `rust-toolchain.toml` (and `@stable` overrides
-    it via `RUSTUP_TOOLCHAIN=stable`). Set `RUSTUP_TOOLCHAIN: 1.x.y` (or run `cargo +1.x.y ...`) on MSRV
-    jobs, and use `dtolnay/rust-toolchain@master` (no `toolchain:` override) or the pinned version on
-    default jobs. For repositories enforcing semver + GitHub Release checks on workflow actions (such as
-    `just`'s `action-versions`), use `actions-rust-lang/setup-rust-toolchain@v1`.
-  - **Quote `#` in YAML step names:** Always quote
-    `- name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"`;
-    an unquoted `#` starts a YAML comment and strips the PR number/SHA needed for ownership recovery.
-  - **Action output, observability & nextest JUnit contracts:** Always pass
-    `output: ${{ runner.temp }}/previous-failures.txt` to `actions/resolve-previous-failures`
-    (`test-files: nextest`) so no untracked file inside the checkout trips `require_committed_tree`.
-    Upload `ci-work-selection.json` as its own single-file artifact separate from `junit*.xml`, and pass
-    `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'` (exact keys `kind`
-    and `job_name`). Nextest resolves `[profile.<name>.junit] path` relative to
-    `<store.dir>/<profile-name>`. `run-cargo-tests` writes a merged temporary `--config-file` preserving
-    `.config/nextest.toml` verbatim (`[store]`, `[test-groups]`, `[[profile.*.overrides]]`) plus
-    `[profile.ci-esta-*]` inheriting `profile` and intersecting any project `default-filter`
-    (`(<inherited>) & (<filterset>)`) without hitting nextest exit `96`. Under `cargo-nextest 0.9.155`
-    `flaky-result`: `"pass"` emits `<flakyFailure>` without `<failure>` (`failures="0"`, timing-learnable),
-    while `"fail"` exits `100` with `<failure type="flaky failure"/>` (`failures="1"`, canary failure and
-    rejected from timing learning).
-  - **Archive-consumer shards & `Swatinem/rust-cache@v2`:** Pass `shard-plan: .../shard-plan.json` +
-    `shard-index:` so shards share one partition, and scope `previous-failures` to shard `1` only. Pass
-    `extract-to: ${{ github.workspace }}` on `run-cargo-tests` archive-consumer shard jobs when tests
-    bake compile-time `env!("CARGO_BIN_EXE_*")` or `insta` `env!("CARGO_MANIFEST_DIR")` paths (or use
-    runtime `NEXTEST_BIN_EXE_*`), and skip `Swatinem/rust-cache@v2` on those shard jobs so `target/`
-    stays clean and shards skip redundant cache downloads. Keep `CARGO_*` env vars at workflow level for
-    consistent cache keys and avoid overriding `.cargo/config.toml` `[target]` flags via `RUSTFLAGS`.
-  - **Doctests, `test = false` crates, nextest `test-groups` & `build.rs`:** `cargo-nextest` skips
-    doctests and `test = false` targets (such as `napi/*` or `tasks/*`): set `doctests: 'true'` on
-    `run-cargo-tests` and keep a separate `check` lane (`cargo check --all-features --all-targets --locked`)
-    that still skips on docs-only PRs. Put CI filters in `.config/nextest.toml` `[profile.ci]`,
-    serialize in-place fixture-mutating tests with `[test-groups]` (`max-threads = 1`), and emit
-    `println!("cargo::rerun-if-changed=build.rs");` in file-independent `build.rs` scripts.
-  - **Gate resilience & fail-open lane guards:** Use `if: ${{ !cancelled() }}` on `validation-gate`
-    (matching the gate template and `assert_no_cancel_immune_jobs` under `cancel-in-progress: true`),
-    paired with fail-open lane guards (`!cancelled() && (needs.plan.result != 'success' || fromJSON(needs.plan.outputs.lanes || '{}').<lane> != false)`).
+- **Rust / Cargo workspaces.** Follow
+  [Rust / Cargo test selection](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection.md)
+  for the full quickstart, toolchain/MSRV rules, nextest JUnit/sharding setup, and `cargo-selective`
+  checksummed GitHub Release download. In particular:
+  - Pass `lanes-config: .github/ci-lanes.json` (with explicit `global_inputs` and closed per-lane `inputs`,
+    not bare `{"extends": "workflow"}`) to `resolve-lane-evidence`, and guard lanes fail-open with
+    `toJSON(fromJSON(needs.plan.outputs.lanes || '{}').<lane>) != 'false'` (bare `!= false` skips when
+    GitHub coerces `null` to `0`). Keep `if: ${{ !cancelled() }}` on `validation-gate`.
+  - Stage new `.gv-dependencies.yaml` manifests with `git add` before running `ci-esta cargo-declarations --strict`.
+  - Quote `- name: "PR evidence #${{ ... }}"` in YAML, pass `output: ${{ runner.temp }}/previous-failures.txt`
+    to `resolve-previous-failures`, upload `ci-work-selection.json` separately from `junit*.xml`, and pass
+    `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'`.
+  - On archive-backed shard jobs, pass `shard-plan:`, `shard-index:`, `extract-to: ${{ github.workspace }}`
+    (for compile-time `CARGO_BIN_EXE_*`/`CARGO_MANIFEST_DIR`), scope `previous-failures` to shard `1` only,
+    and skip `Swatinem/rust-cache@v2`. Keep a separate `check` lane for `test = false` targets.
 - **Same-head control.** When the change is the workflow layout itself, add a `workflow_dispatch` input that
   reproduces the old layout (for example `entries-per-runner: '1'`), so step 6 can compare both on one commit.
 - **Reporting observer**, outside the gate. Save as `.github/workflows/observe-ci.yml` (`.yaml` if the

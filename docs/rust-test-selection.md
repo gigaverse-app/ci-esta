@@ -40,8 +40,16 @@ dependencies in the Rust repository.
 
 ## Quickstart workflow
 
-> **Note:** Repositories pinning a `rust-toolchain.toml` file should use `dtolnay/rust-toolchain@master`
-> without an explicit `toolchain:` override so the pinned toolchain is respected.
+> **Toolchain note:** `dtolnay/rust-toolchain@<version>` (for example `@1.101.0`) and `@stable` run
+> `rustup default`, which a repository's `rust-toolchain.toml` overrides. `@master` requires an
+> explicit `with: toolchain:` input and fails without one. On MSRV jobs in repositories that track
+> `rust-toolchain.toml`, set `RUSTUP_TOOLCHAIN: 1.x.y` (or run `cargo +1.x.y ...`). For repositories
+> enforcing semver + GitHub Release checks on workflow actions (such as `just`'s `action-versions`),
+> use `actions-rust-lang/setup-rust-toolchain@v1`.
+
+`cargo-selective` is currently distributed as an x86\_64 Linux tarball on
+[GitHub Releases](https://github.com/aviadr1/cargo-selective/releases/tag/v0.1.0) (not yet on
+crates.io). Verify the release archive's SHA-256 checksum when installing it in CI:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -50,7 +58,19 @@ dependencies in the Rust repository.
 - uses: dtolnay/rust-toolchain@stable
 - uses: taiki-e/install-action@v2
   with:
-    tool: cargo-nextest, cargo-selective
+    tool: cargo-nextest
+- name: Install cargo-selective v0.1.0
+  shell: bash
+  run: |
+    set -euo pipefail
+    tmp_dir=$(mktemp -d)
+    curl -fsSL -o "$tmp_dir/cargo-selective.tar.gz" \
+      "https://github.com/aviadr1/cargo-selective/releases/download/v0.1.0/cargo-selective-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+    echo "eefdef929125012b4691a02b83156a65a7029ec39e5a32b5319bfab380c049fd  $tmp_dir/cargo-selective.tar.gz" | sha256sum -c -
+    tar -xzf "$tmp_dir/cargo-selective.tar.gz" -C "$tmp_dir"
+    install -Dm755 "$(find "$tmp_dir" -type f -name cargo-selective | head -n 1)" "$HOME/.local/bin/cargo-selective"
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    rm -rf "$tmp_dir"
 - uses: Swatinem/rust-cache@v2
 - id: prev
   uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
@@ -61,6 +81,7 @@ dependencies in the Rust repository.
 - id: cargo
   uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
   with:
+    profile: ci
     previous-failures: ${{ steps.prev.outputs.failures-file }}
     doctests: 'true'
 - if: always()
@@ -76,6 +97,68 @@ dependencies in the Rust repository.
     path: ${{ runner.temp }}/cargo-test-selection/ci-work-selection.json
     if-no-files-found: ignore
 ```
+
+## Adoption checklist and pitfalls
+
+- **Single source of truth for lanes (`lanes-config`):** When using `resolve-lane-evidence` with
+  `lanes-config: .github/ci-lanes.json` (instead of duplicating inline `lane-input-paths` JSON in
+  the workflow file, which causes the workflow graph to treat those paths as inputs to `plan` and
+  can drift), define explicit `global_inputs` and closed per-lane `inputs` (required by
+  `parse_lanes_config`; omitting `lanes` or `global_inputs` fails closed with no evidence reuse):
+
+  ```json
+  {
+    "extends": "workflow",
+    "global_inputs": [
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml",
+      ".cargo/**",
+      ".config/nextest.toml",
+      ".github/ci-lanes.json",
+      ".github/workflows/ci.yml"
+    ],
+    "lanes": {
+      "check": {
+        "inputs": ["crates/**", "src/**"]
+      },
+      "rust": {
+        "inputs": ["crates/**", "src/**", "tests/**"]
+      }
+    }
+  }
+  ```
+
+- **Fail-open lane guards and gate condition:** GitHub Actions coerces both `null` and `false` to
+  `0`, so `fromJSON(needs.plan.outputs.lanes || '{}').rust != false` evaluates to `false` and
+  **skips** the job when a lane key is missing. Always compare the serialized JSON string:
+  `if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}`.
+  Use `if: ${{ !cancelled() }}` on `validation-gate` (matching `assert_no_cancel_immune_jobs` under
+  `cancel-in-progress: true`).
+- **Audit declarations with `ci-esta cargo-declarations --strict`:** Put one `.gv-dependencies.yaml`
+  per directory (no crowded sidecars, never blanket-exempt `.md`), declare real non-Rust or
+  cross-language inputs (fixtures, snapshots, `RustEmbed`, `//README.md`, `//npm/runtime/**`) with
+  `kind: content`, and declare reviewed runtime/TempDir readers with `inputs: []`, a mandatory
+  `reason:`, and no `kind:`. Because `cargo-declarations` reads `git ls-files`, `git add` new
+  manifests before running it. See [dependency declarations](dependency-declarations.md#start-with-the-audit).
+- **Quote `#` in YAML step names:** Always quote
+  `- name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"`;
+  an unquoted `#` starts a YAML comment and strips the PR number and head SHA needed for ownership
+  recovery.
+- **Action outputs, observability, and nextest JUnit paths:** Always pass
+  `output: ${{ runner.temp }}/previous-failures.txt` to `resolve-previous-failures` (the default
+  relative path creates an untracked file in the checkout and trips `require_committed_tree`). Upload
+  `ci-work-selection.json` as its own single-file artifact separate from `junit*.xml`, and pass
+  `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'`. Pass `profile: ci`
+  on `run-cargo-tests` when relying on `[profile.ci]` filters in `.config/nextest.toml`. Nextest
+  resolves `[profile.<name>.junit] path` relative to `<store.dir>/<profile-name>` (default
+  `<target-dir>/nextest/<profile-name>/junit.xml`).
+- **Doctests, `test = false` crates, `[test-groups]`, and `build.rs`:** `cargo-nextest` does not run
+  doctests and does not compile `test = false` targets (such as `napi/*` or `tasks/*`). Enable
+  `doctests: 'true'` on `run-cargo-tests` and keep a separate `check` lane
+  (`cargo check --all-features --all-targets --locked`) that still skips on docs-only PRs. Serialize
+  in-place fixture-mutating tests with `.config/nextest.toml` `[test-groups]` (`max-threads = 1`),
+  and emit `println!("cargo::rerun-if-changed=build.rs");` in file-independent `build.rs` scripts.
 
 ## Duration-balanced sharding
 
@@ -98,11 +181,22 @@ every shard verifies its exact pre-planned cases without re-partitioning:
 
 In each matrix shard job (after downloading the `cargo-shards` artifact into `${{ runner.temp }}/cargo-shards`):
 
+- Pass `extract-to: ${{ github.workspace }}` when tests bake compile-time `env!("CARGO_BIN_EXE_*")`
+  or `insta` `env!("CARGO_MANIFEST_DIR")` paths (nextest archives only set runtime
+  `NEXTEST_BIN_EXE_*`).
+- Restore and save `Swatinem/rust-cache@v2` only on the build/archive job—skip it on archive-consumer
+  shard jobs so `target/` stays clean and shards skip redundant cache downloads. Keep `CARGO_*` env
+  vars at workflow level for consistent cache keys and avoid overriding `.cargo/config.toml`
+  `[target]` flags via `RUSTFLAGS`.
+- Scope `previous-failures` to shard `1` only (`matrix.shard == 1 && steps.prev.outputs.failures-file || ''`).
+
 ```yaml
 - uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
   with:
     full: 'true'
     archive-file: nextest-archive.tar.zst
+    extract-to: ${{ github.workspace }}
     shard-plan: ${{ runner.temp }}/cargo-shards/shard-plan.json
     shard-index: ${{ matrix.shard }}
+    previous-failures: ${{ matrix.shard == 1 && steps.prev.outputs.failures-file || '' }}
 ```

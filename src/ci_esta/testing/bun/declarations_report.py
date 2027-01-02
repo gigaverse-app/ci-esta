@@ -6,10 +6,7 @@ from pathlib import Path
 from ci_esta.git import tracked_files
 from ci_esta.testing.bun.discovery import test_files
 from ci_esta.testing.bun.graph import audit_declarations, test_preloads
-from ci_esta.testing.native.declarations import GUIDE, emit_declaration_audit
-from ci_esta.testing.native.declarations import render_declaration_audit as render
-
-__all__ = ["GUIDE", "render", "report"]
+from ci_esta.testing.native.declarations import emit_declaration_audit
 
 
 def report(repo: Path, roots: list[str], bun: str, as_json: bool, strict: bool = False) -> int:

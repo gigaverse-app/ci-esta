@@ -10,14 +10,14 @@ from pathlib import Path
 import pytest
 
 from ci_esta.cli import main as cli_main
-from ci_esta.testing.cargo import graph as cargo_graph_mod
+from ci_esta.testing.cargo import declarations_report as cargo_decl_mod
+from ci_esta.testing.cargo.declarations_report import audit_cargo_declarations
 from ci_esta.testing.cargo.graph import (
     CargoGraph,
     GraphGenerator,
     GraphTarget,
     UnresolvedDependency,
     UnresolvedScope,
-    audit_cargo_declarations,
     close_cargo_graph,
 )
 from ci_esta.testing.cargo.workspace import CargoPackage, CargoTarget, CargoWorkspace
@@ -40,11 +40,12 @@ def _setup_audit_repo(tmp_path: Path) -> tuple[Path, CargoWorkspace, CargoGraph]
     write(repo, "crates/core/src/reviewed.rs", "pub fn load_tmp() {}\n")
     write(repo, "crates/core/src/embed.rs", "pub fn embedded() {}\n")
     write(repo, "crates/core/src/unreached_any.rs", "pub fn dead() {}\n")
-    write(repo, "crates/tools/src/unused.rs", "pub fn helper() {}\n")
+    write(repo, "crates/core/src/unused.rs", "pub fn helper() {}\n")
     write(repo, "scripts/check.ts", "export const ok = true;\n")
     write(repo, "config/default.toml", "k = 1\n")
 
-    # Two sidecars in crates/core/src/ (crowded), plus an unreached .rs reader and a non-.rs declaration.
+    # Two sidecars in crates/core/src/ (crowded), an unreached .rs reader inside the workspace,
+    # and a non-.rs declaration owned by another language adapter.
     write(
         repo,
         "crates/core/src/reviewed.rs.gv-dependency.yaml",
@@ -57,7 +58,7 @@ def _setup_audit_repo(tmp_path: Path) -> tuple[Path, CargoWorkspace, CargoGraph]
     )
     write(
         repo,
-        "crates/tools/src/unused.rs.gv-dependency.yaml",
+        "crates/core/src/unused.rs.gv-dependency.yaml",
         "dependencies:\n  - inputs: []\n    reason: Unused helper\n",
     )
     write(
@@ -97,8 +98,11 @@ def _setup_audit_repo(tmp_path: Path) -> tuple[Path, CargoWorkspace, CargoGraph]
         file_to_target={"crates/core/src/lib.rs": lib_target},
     )
     graph = CargoGraph(
+        schema_version="cargo-selective/graph/v1",
         generator=GraphGenerator(name="cargo-selective", version="0.1.0"),
         precision="module",
+        workspace_root=".",
+        global_inputs=["Cargo.toml", "Cargo.lock"],
         targets=[
             GraphTarget(
                 file="crates/core/src/lib.rs",
@@ -118,6 +122,7 @@ def _setup_audit_repo(tmp_path: Path) -> tuple[Path, CargoWorkspace, CargoGraph]
                 "crates/core/src/embed.rs",
             ]
         },
+        directory_inputs={},
         unresolved=[
             UnresolvedDependency(
                 file="crates/core/src/reader.rs",
@@ -155,29 +160,47 @@ def _setup_audit_repo(tmp_path: Path) -> tuple[Path, CargoWorkspace, CargoGraph]
 def test_audit_cargo_declarations_reports_undeclared_unreached_and_crowded(tmp_path: Path, monkeypatch):
     repo, workspace, graph = _setup_audit_repo(tmp_path)
     tool = _make_fake_tool(tmp_path / "cargo-selective", graph.model_dump_json())
-    monkeypatch.setattr(cargo_graph_mod, "load_workspace", lambda *_a, **_kw: workspace)
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: workspace)
 
-    audit = audit_cargo_declarations(repo, cargo_selective=str(tool))
-    assert audit.undeclared == ["crates/core/src/reader.rs"]
+    result = audit_cargo_declarations(repo, cargo_selective=str(tool))
+    assert result.audit.undeclared == ["crates/core/src/reader.rs"]
+    assert result.undeclared_details == {
+        "crates/core/src/reader.rs": ["crates/core/src/reader.rs:42: fs::read_to_string()"]
+    }
     # Non-Rust declarations (`scripts/check.ts`) are ignored; only unreached `.rs` readers are flagged.
-    assert audit.unreached == ["crates/tools/src/unused.rs"]
-    assert audit.crowded == {
+    assert result.audit.unreached == ["crates/core/src/unused.rs"]
+    assert result.audit.crowded == {
         "crates/core/src": [
             "crates/core/src/embed.rs.gv-dependency.yaml",
             "crates/core/src/reviewed.rs.gv-dependency.yaml",
+            "crates/core/src/unused.rs.gv-dependency.yaml",
         ]
     }
 
 
+@pytest.mark.parametrize("omitted_field", ["edges", "unresolved"])
+def test_audit_cargo_declarations_fails_closed_when_wire_fields_omitted(
+    tmp_path: Path, monkeypatch, capsys, omitted_field: str
+):
+    repo, workspace, graph = _setup_audit_repo(tmp_path)
+    payload = graph.model_dump()
+    del payload[omitted_field]
+    tool = _make_fake_tool(tmp_path / f"cargo-selective-no-{omitted_field}", json.dumps(payload))
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: workspace)
+
+    with pytest.raises(ValueError, match=omitted_field):
+        audit_cargo_declarations(repo, cargo_selective=str(tool))
+
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--strict"]) == 1
+    assert omitted_field in capsys.readouterr().err
+
+
 def test_audit_cargo_declarations_requires_module_precision_and_tool(tmp_path: Path, monkeypatch):
     repo, workspace, graph = _setup_audit_repo(tmp_path)
-    monkeypatch.setattr(cargo_graph_mod, "load_workspace", lambda *_a, **_kw: workspace)
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: workspace)
 
     with pytest.raises(ValueError, match="not installed"):
         audit_cargo_declarations(repo, cargo_selective="no-such-cargo-selective")
-
-    with pytest.raises(ValueError, match="module precision"):
-        audit_cargo_declarations(repo, selector="package")
 
     pkg_graph = graph.model_copy(update={"precision": "package"})
     pkg_tool = _make_fake_tool(tmp_path / "cargo-selective-pkg", pkg_graph.model_dump_json())
@@ -188,7 +211,7 @@ def test_audit_cargo_declarations_requires_module_precision_and_tool(tmp_path: P
 def test_cargo_declarations_cli_exit_codes_json_and_human_details(tmp_path: Path, monkeypatch, capsys):
     repo, workspace, graph = _setup_audit_repo(tmp_path)
     tool = _make_fake_tool(tmp_path / "cargo-selective", graph.model_dump_json())
-    monkeypatch.setattr(cargo_graph_mod, "load_workspace", lambda *_a, **_kw: workspace)
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: workspace)
 
     # 1. Undeclared reader present -> exit 2 (matches bun-declarations); JSON matches DeclarationAudit;
     # human output shows file:line:reason detail.
@@ -196,11 +219,12 @@ def test_cargo_declarations_cli_exit_codes_json_and_human_details(tmp_path: Path
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "undeclared": ["crates/core/src/reader.rs"],
-        "unreached": ["crates/tools/src/unused.rs"],
+        "unreached": ["crates/core/src/unused.rs"],
         "crowded": {
             "crates/core/src": [
                 "crates/core/src/embed.rs.gv-dependency.yaml",
                 "crates/core/src/reviewed.rs.gv-dependency.yaml",
+                "crates/core/src/unused.rs.gv-dependency.yaml",
             ]
         },
     }
@@ -208,8 +232,8 @@ def test_cargo_declarations_cli_exit_codes_json_and_human_details(tmp_path: Path
     assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--strict"]) == 2
     human = capsys.readouterr().out
     assert "crates/core/src/reader.rs:42: fs::read_to_string()" in human
-    assert "crates/tools/src/unused.rs" in human
-    assert "crates/core/src/ (2 sidecars)" in human
+    assert "crates/core/src/unused.rs" in human
+    assert "crates/core/src/ (3 sidecars)" in human
 
     # 2. Declare the remaining reader as a reviewed inputs: [] sidecar; unreached & crowded remain.
     # Default exits 0; --strict exits 1!
@@ -229,7 +253,7 @@ def test_cargo_declarations_cli_exit_codes_json_and_human_details(tmp_path: Path
         "crates/core/src/reader.rs.gv-dependency.yaml",
         "crates/core/src/reviewed.rs.gv-dependency.yaml",
         "crates/core/src/embed.rs.gv-dependency.yaml",
-        "crates/tools/src/unused.rs.gv-dependency.yaml",
+        "crates/core/src/unused.rs.gv-dependency.yaml",
     ):
         (repo / old).unlink()
     write(
@@ -251,6 +275,123 @@ def test_cargo_declarations_cli_exit_codes_json_and_human_details(tmp_path: Path
     # 4. Missing cargo-selective fails closed with exit 1 and actionable stderr.
     assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", "no-such-bin", "--strict"]) == 1
     assert "not installed" in capsys.readouterr().err
+
+
+def test_cargo_declarations_preserves_cargo_stderr_on_malformed_manifest(tmp_path: Path, monkeypatch, capsys):
+    repo, _, graph = _setup_audit_repo(tmp_path)
+    tool = _make_fake_tool(tmp_path / "cargo-selective", graph.model_dump_json())
+
+    def _bad_manifest(*_a, **_kw):
+        raise subprocess.CalledProcessError(
+            101,
+            ["cargo", "metadata"],
+            stderr="error: failed to parse manifest at `Cargo.toml`\nCaused by:\n  expected `=`\n",
+        )
+
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", _bad_manifest)
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--strict"]) == 1
+    err = capsys.readouterr().err
+    assert "failed to parse manifest" in err
+    assert "returned non-zero exit status" not in err
+
+
+def test_two_workspace_repo_scopes_unreached_and_crowded_to_audited_workspace(tmp_path: Path, monkeypatch):
+    repo = tmp_path / "multi-ws"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name in ("a", "b"):
+        write(repo, f"{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(repo, f"{name}/src/lib.rs", "pub fn f() {}\n")
+        write(
+            repo,
+            f"{name}/src/.gv-dependencies.yaml",
+            "dependencies:\n  - readers: [lib.rs]\n    inputs: []\n    reason: Reviewed runtime reader\n",
+        )
+    commit(repo)
+
+    def _ws_and_graph(name: str) -> tuple[CargoWorkspace, CargoGraph]:
+        target = CargoTarget(
+            file=f"{name}/src/lib.rs",
+            package=name,
+            kind="lib",
+            name=name,
+            binary_id=name,
+            test=True,
+            doctest=True,
+            package_root=name,
+        )
+        ws = CargoWorkspace(
+            repo=repo.resolve(),
+            manifest_path=f"{name}/Cargo.toml",
+            workspace_root=name,
+            target_directory=repo.resolve() / name / "target",
+            packages={name: CargoPackage(name=name, package_root=name, manifest_path=f"{name}/Cargo.toml")},
+            workspace_members=(name,),
+            targets=(target,),
+            test_targets=(target,),
+            doctest_targets=(target,),
+            binary_to_file={name: f"{name}/src/lib.rs"},
+            file_to_target={f"{name}/src/lib.rs": target},
+        )
+        g = CargoGraph(
+            schema_version="cargo-selective/graph/v1",
+            generator=GraphGenerator(name="cargo-selective", version="0.1.0"),
+            precision="module",
+            workspace_root=name,
+            global_inputs=[f"{name}/Cargo.toml"],
+            targets=[
+                GraphTarget(
+                    file=f"{name}/src/lib.rs",
+                    package=name,
+                    kind="lib",
+                    name=name,
+                    binary_id=name,
+                    test=True,
+                    doctest=True,
+                    inputs=[f"{name}/Cargo.toml", f"{name}/src/lib.rs"],
+                )
+            ],
+            edges={f"{name}/src/lib.rs": []},
+            directory_inputs={},
+            unresolved=[
+                UnresolvedDependency(
+                    file=f"{name}/src/lib.rs",
+                    line=1,
+                    kind="fs_read",
+                    scope=UnresolvedScope(kind="any"),
+                    reason="fs::read_to_string()",
+                )
+            ],
+        )
+        return ws, g
+
+    ws_a, graph_a = _ws_and_graph("a")
+    ws_b, graph_b = _ws_and_graph("b")
+    tool_a = _make_fake_tool(tmp_path / "cs-a", graph_a.model_dump_json())
+    tool_b = _make_fake_tool(tmp_path / "cs-b", graph_b.model_dump_json())
+
+    monkeypatch.setattr(
+        cargo_decl_mod,
+        "load_workspace",
+        lambda _r, *, manifest_path="Cargo.toml": ws_a if manifest_path == "a/Cargo.toml" else ws_b,
+    )
+
+    # Auditing workspace `a` must NOT flag `b/src/lib.rs` as unreached (and vice versa).
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--manifest-path", "a/Cargo.toml", "--cargo-selective", str(tool_a), "--strict"]) == 0
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--manifest-path", "b/Cargo.toml", "--cargo-selective", str(tool_b), "--strict"]) == 0
+
+    # An unreached declaration inside workspace `a` IS caught when auditing `a`, and NOT when auditing `b`.
+    write(repo, "a/src/dead.rs", "pub fn dead() {}\n")
+    write(
+        repo,
+        "a/src/.gv-dependencies.yaml",
+        "dependencies:\n"
+        "  - readers: [lib.rs, dead.rs]\n"
+        "    inputs: []\n"
+        "    reason: Reviewed runtime readers\n",
+    )
+    commit(repo)
+    assert audit_cargo_declarations(repo, manifest_path="a/Cargo.toml", cargo_selective=str(tool_a)).audit.unreached == ["a/src/dead.rs"]
+    assert audit_cargo_declarations(repo, manifest_path="b/Cargo.toml", cargo_selective=str(tool_b)).audit.unreached == []
 
 
 def test_typed_scopes_survive_declarations_and_doctest_only_targets_are_audited(tmp_path: Path, monkeypatch):
@@ -297,8 +438,15 @@ def test_typed_scopes_survive_declarations_and_doctest_only_targets_are_audited(
         manifest_path=workspace.manifest_path,
         workspace_root=workspace.workspace_root,
         target_directory=workspace.target_directory,
-        packages=workspace.packages,
-        workspace_members=workspace.workspace_members,
+        packages={
+            **workspace.packages,
+            "doclib": CargoPackage(
+                name="doclib",
+                package_root="crates/doclib",
+                manifest_path="crates/doclib/Cargo.toml",
+            ),
+        },
+        workspace_members=(*workspace.workspace_members, "doclib"),
         targets=(*workspace.targets, doc_ws_target),
         test_targets=workspace.test_targets,
         doctest_targets=(*workspace.doctest_targets, doc_ws_target),
@@ -352,7 +500,7 @@ def test_typed_scopes_survive_declarations_and_doctest_only_targets_are_audited(
     # Doctest-only target (`test=False, doctest=True`) seeds audit: its undeclared reader is caught
     # and its declared reader is NOT falsely reported as unreached.
     tool = _make_fake_tool(tmp_path / "cargo-selective-doc", doc_graph.model_dump_json())
-    monkeypatch.setattr(cargo_graph_mod, "load_workspace", lambda *_a, **_kw: doc_workspace)
-    audit = audit_cargo_declarations(repo, cargo_selective=str(tool))
-    assert "crates/doclib/src/doc_reader.rs" in audit.undeclared
-    assert "crates/doclib/src/doc_reviewed.rs" not in audit.unreached
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: doc_workspace)
+    result = audit_cargo_declarations(repo, cargo_selective=str(tool))
+    assert "crates/doclib/src/doc_reader.rs" in result.audit.undeclared
+    assert "crates/doclib/src/doc_reviewed.rs" not in result.audit.unreached

@@ -51,10 +51,12 @@ def _add_declaration_parser(
 
 
 def _run_declaration_report(command: str, run_report: Callable[[], int]) -> int:
+    from ci_esta.testing.native.runner import failure
+
     try:
         return run_report()
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"ci-esta {command}: {error}", file=sys.stderr)
+        print(f"ci-esta {command}: {failure(error)}", file=sys.stderr)
         return 1
 
 

@@ -13,15 +13,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
-from selective_deps import crowded_sidecars, file_of
+from selective_deps import file_of
 
 from ci_esta.git import tracked_files
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES, CARGO_ENVIRONMENT_NAMES
 from ci_esta.testing.cargo.workspace import CargoWorkspace, TargetKind, load_workspace
 from ci_esta.testing.cargo_targets import discover_cargo_manifests
-from ci_esta.testing.dependencies import declared_edges
 from ci_esta.testing.native.lanes import native_lane_reasons
-from ci_esta.testing.native.models import DeclarationAudit
 from ci_esta.testing.native.runner import (
     InputGraph,
     environment_patterns,
@@ -114,15 +112,15 @@ class CargoGraph(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    schema_version: Literal["cargo-selective/graph/v1"] = "cargo-selective/graph/v1"
+    schema_version: Literal["cargo-selective/graph/v1"]
     generator: GraphGenerator
     precision: Literal["module", "package"]
-    workspace_root: str = "."
-    global_inputs: list[str] = Field(default_factory=list)
-    targets: list[GraphTarget] = Field(default_factory=list)
-    edges: dict[str, list[str]] = Field(default_factory=dict)
-    directory_inputs: dict[str, list[str]] = Field(default_factory=dict)
-    unresolved: list[UnresolvedDependency] = Field(default_factory=list)
+    workspace_root: str
+    global_inputs: list[str]
+    targets: list[GraphTarget]
+    edges: dict[str, list[str]]
+    directory_inputs: dict[str, list[str]]
+    unresolved: list[UnresolvedDependency]
 
 
 def _files_under_dir(directory: str, files: set[str]) -> set[str]:
@@ -416,12 +414,14 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         )
 
     return CargoGraph(
+        schema_version="cargo-selective/graph/v1",
         generator=GraphGenerator(name="ci-esta", version=CI_ESTA_VERSION),
         precision="package",
         workspace_root=workspace.workspace_root,
         global_inputs=list(CARGO_ENVIRONMENT_NAMES),
         targets=graph_targets,
         edges=edges,
+        directory_inputs={},
         unresolved=unresolved,
     )
 
@@ -508,7 +508,7 @@ def _cargo_can_ignore(
     return _ignore
 
 
-def _build_graph_adjacency(
+def build_graph_adjacency(
     cargo_graph: CargoGraph,
     files: set[str],
     declarations: Mapping[str, set[str]],
@@ -537,7 +537,7 @@ def _build_graph_adjacency(
     return adj, undeclared_any
 
 
-def _reachable_nodes(seeds: Iterable[str], adj: Mapping[str, set[str]]) -> set[str]:
+def reachable_nodes(seeds: Iterable[str], adj: Mapping[str, set[str]]) -> set[str]:
     seen = set(seeds)
     queue = list(seen)
     while queue:
@@ -558,7 +558,7 @@ def close_cargo_graph(
     extra_ignored: frozenset[str] = frozenset(),
 ) -> InputGraph:
     """Expand `directory_inputs`, resolve `unresolved` scopes/declarations, and compute closure."""
-    adj, undeclared_any = _build_graph_adjacency(cargo_graph, files, declarations)
+    adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
 
     targets_by_file = {t.file: t for t in cargo_graph.targets if t.test or t.doctest}
     inputs: dict[str, set[str]] = {}
@@ -567,7 +567,7 @@ def close_cargo_graph(
         target = targets_by_file.get(test)
         if target is None:
             continue
-        seen = _reachable_nodes((test, *target.inputs), adj)
+        seen = reachable_nodes((test, *target.inputs), adj)
         reached_undeclared.update(seen & undeclared_any)
         inputs[test] = {file_of(node) for node in seen if not node.startswith("package:")}
 
@@ -592,87 +592,6 @@ def close_cargo_graph(
         source=source,
         can_ignore=_cargo_can_ignore(cargo_graph.precision, env_patterns, extra_ignored),
     )
-
-
-def _format_unresolved(item: UnresolvedDependency) -> str:
-    detail = item.reason or item.kind
-    return f"{item.file}:{item.line}: {detail}" if item.line is not None else f"{item.file}: {detail}"
-
-
-def _inspect_cargo_declarations(
-    repo: Path,
-    *,
-    manifest_path: str = "Cargo.toml",
-    selector: Literal["auto", "package", "module"] = "auto",
-    cargo_selective: str = "cargo-selective",
-) -> tuple[DeclarationAudit, dict[str, list[str]]]:
-    if selector == "package":
-        raise ValueError(
-            "Declaration auditing requires module precision from cargo-selective "
-            "(selector='package' cannot detect unresolved file reads)"
-        )
-    try:
-        resolve_executable(repo, cargo_selective)
-    except FileNotFoundError as exc:
-        raise ValueError(
-            f"{cargo_selective} is not installed; install cargo-selective or pass "
-            "--cargo-selective PATH to audit Cargo dependency declarations"
-        ) from exc
-    files = set(tracked_files(repo))
-    workspace = load_workspace(repo, manifest_path=manifest_path)
-    cargo_graph, _ = load_graph(repo, workspace, files, selector="module", cargo_selective=cargo_selective)
-    if cargo_graph.precision != "module":
-        raise ValueError(
-            f"Declaration auditing requires module precision from {cargo_selective}, got {cargo_graph.precision!r}"
-        )
-    declarations = declared_edges(repo, files)
-    adj, undeclared_any = _build_graph_adjacency(cargo_graph, files, declarations)
-    seeds = {
-        node
-        for target in cargo_graph.targets
-        if target.test or target.doctest
-        for node in (target.file, *target.inputs)
-    }
-    reached = _reachable_nodes(seeds, adj)
-
-    undeclared = sorted(reached & undeclared_any)
-    undeclared_set = set(undeclared)
-    details_by_file: dict[str, list[UnresolvedDependency]] = {}
-    for item in cargo_graph.unresolved:
-        if item.scope.kind == "any" and item.file in undeclared_set:
-            details_by_file.setdefault(item.file, []).append(item)
-    undeclared_details = {
-        path: list(
-            dict.fromkeys(
-                _format_unresolved(item)
-                for item in sorted(items, key=lambda u: (u.line if u.line is not None else -1, u.reason, u.kind))
-            )
-        )
-        for path, items in details_by_file.items()
-    }
-    audit = DeclarationAudit(
-        undeclared=undeclared,
-        unreached=sorted(reader for reader in declarations if reader.endswith(".rs") and reader not in reached),
-        crowded=crowded_sidecars(files),
-    )
-    return audit, undeclared_details
-
-
-def audit_cargo_declarations(
-    repo: Path,
-    *,
-    manifest_path: str = "Cargo.toml",
-    selector: Literal["auto", "package", "module"] = "auto",
-    cargo_selective: str = "cargo-selective",
-) -> DeclarationAudit:
-    """List Cargo readers to declare, declared `.rs` readers no test reaches, and sidecars to merge."""
-    audit, _ = _inspect_cargo_declarations(
-        repo,
-        manifest_path=manifest_path,
-        selector=selector,
-        cargo_selective=cargo_selective,
-    )
-    return audit
 
 
 def _looks_like_rust_target(path: str) -> bool:

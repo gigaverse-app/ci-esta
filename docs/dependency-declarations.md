@@ -40,14 +40,17 @@ unobserved external state, so retain full checkpoints and execution evidence.
 
 ## Start with the audit
 
-From the repository root, after `bun install`:
+From the repository root, run the language audit command (`bun install` for Bun; `cargo-selective` on `PATH`
+for Cargo, after `git add`-ing any new `.gv-dependencies.yaml` manifests):
 
 ```bash
 ci-esta bun-declarations --root packages --root apps/web
+ci-esta cargo-declarations --manifest-path Cargo.toml
 ```
 
-Use the roots your test lanes cover (omit `--root` for every tracked test). One run
-lists everything at once:
+For Bun, use the roots your test lanes cover (omit `--root` for every tracked test). For Cargo, omit
+`--manifest-path` for a root `Cargo.toml` or pass each workspace's manifest path in multi-workspace
+repositories. One run lists everything at once:
 
 | Section | Meaning | What to do |
 | --- | --- | --- |
@@ -58,12 +61,17 @@ lists everything at once:
 It exits 2 while any reader is undeclared and prints *Declarations are complete* when
 nothing is left. Run it again before opening the pull request.
 
-Add it to a CI job that has Bun dependencies installed, with `--strict` so declarations
+Add it to a CI job that has the language toolchain installed, with `--strict` so declarations
 no test reaches and directories of sidecars also fail (exit 1):
 
 ```yaml
 - name: Dependency declarations are complete and grouped
   run: ci-esta bun-declarations --strict --root packages --root apps/web
+```
+
+```yaml
+- name: Cargo dependency declarations are complete and grouped
+  run: ci-esta cargo-declarations --strict
 ```
 
 ## Which files need a declaration
