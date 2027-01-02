@@ -1,6 +1,6 @@
 site_name: CI-esta
-site_description: Measure GitHub Actions critical paths, cache Python environments,
-  and verify CI improvements.
+site_description: Make GitHub Actions faster and cheaper. Run only the tests a change affects in Python,
+  Rust and Bun, reuse jobs that already passed, and see what slows each run.
 site_url: !ENV [READTHEDOCS_CANONICAL_URL, "https://ci-esta.readthedocs.io/en/latest/"]
 repo_url: https://github.com/gigaverse-app/ci-esta
 repo_name: gigaverse-app/ci-esta
@@ -41,6 +41,8 @@ theme:
       icon: material/weather-sunny
       name: Switch to light mode
   features:
+  - navigation.tabs
+  - navigation.sections
   - navigation.top
   - search.suggest
   - search.highlight
@@ -52,6 +54,7 @@ hooks:
 markdown_extensions:
 - admonition
 - attr_list
+- md_in_html
 - tables
 - pymdownx.details
 - pymdownx.tasklist:
@@ -131,6 +134,7 @@ extra:
   - RELEASING.md
 nav:
 - Home: index.md
+- How it works: how-it-works.md
 - Getting started:
   - Set it up with a coding agent: agent-setup.md
   - Quickstart: docs/quickstart.md
@@ -189,6 +193,7 @@ nav:
   - Bytecode before parallel test shards: docs/benchmarks/2026-11-17-shard-bytecode.md
   - How Lean contributors can get useful feedback sooner: lean-preflight-case-study.md
   - "Mathematical engineering: after the proof is true": mathematical-engineering.md
+- FAQ: faq.md
 - Contributing:
   - Development setup: CONTRIBUTING.md
   - Releasing: RELEASING.md

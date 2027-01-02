@@ -24,7 +24,9 @@ as the limit so every runnable failed file can be returned.
 | A fix that does not touch the failed test lets selection skip it | The failed files run on every push until a run passes them |
 | The PR report lists files | The PR report leads with *now pass* or *still fail* |
 
-It works for pytest and Bun, from the JUnit reports both runners write.
+It works for pytest, Bun and `cargo-nextest`, from the JUnit reports they write. For Rust, the
+workflow from [`ci-esta init cargo`](rust-test-selection.md#quickstart-workflow) already passes the
+list to its test job.
 
 ## Bun with `run-bun-tests`
 

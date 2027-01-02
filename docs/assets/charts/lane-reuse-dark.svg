@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="362" viewBox="0 0 720 362" role="img" aria-label="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): Checks run again 3m 48s, Passing PR reused 49s; CI-esta PR #423, next push (same pull request): First run 3m 55s, Passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): Pull request 4m 25s, Passing PR reused 58s." font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="719" height="361" rx="10" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="38" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="start">A check that already passed does not run again</text>
+<text x="24" y="61" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Time to the validation gate</text>
+<text x="696" y="61" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Saved</text>
+<text x="24" y="98" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">dry-lint, push to main</text>
+<text x="696" y="98" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">before and after adoption</text>
+<text x="24" y="123" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Checks run again</text>
+<path d="M216 110h269.6a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-269.6z" fill="#6e7681"/>
+<text x="497.6" y="123" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">3m 48s</text>
+<text x="24" y="147" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Passing PR reused</text>
+<path d="M216 134h54.8a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-54.8z" fill="#2bb8a3"/>
+<text x="282.8" y="147" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">49s</text>
+<text x="696" y="147" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−79%</text>
+<text x="24" y="188" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">CI-esta PR #423, next push</text>
+<text x="696" y="188" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">same pull request</text>
+<text x="24" y="213" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">First run</text>
+<path d="M216 200h278.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-278.0z" fill="#6e7681"/>
+<text x="506" y="213" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">3m 55s</text>
+<text x="24" y="237" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Passing lanes reused</text>
+<path d="M216 224h90.8a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-90.8z" fill="#2bb8a3"/>
+<text x="318.8" y="237" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">1m 19s</text>
+<text x="696" y="237" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−66%</text>
+<text x="24" y="278" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">CI-esta PR #432, after the merge</text>
+<text x="696" y="278" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">pull request, then main</text>
+<text x="24" y="303" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Pull request</text>
+<path d="M216 290h314.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-314.0z" fill="#6e7681"/>
+<text x="542" y="303" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">4m 25s</text>
+<text x="24" y="327" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Passing PR reused</text>
+<path d="M216 314h65.6a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-65.6z" fill="#2bb8a3"/>
+<text x="293.6" y="327" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">58s</text>
+<text x="696" y="327" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−78%</text>
+</svg>

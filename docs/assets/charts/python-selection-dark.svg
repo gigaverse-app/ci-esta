@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="452" viewBox="0 0 720 452" role="img" aria-label="Python: run the tests the change can reach. Runner-seconds for two runs of the same commit. One MongoDB test (pytest-obligation): Every test 1,602 s, Affected tests 93 s; Package README (pytest-obligation): Every test 1,691 s, Affected tests 57 s; README (pytest-selective): Every test 627 s, Affected tests 48 s; One library test (due): Every test 747 s, Affected tests 388 s." font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="719" height="451" rx="10" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="38" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="start">Python: run the tests the change can reach</text>
+<text x="24" y="61" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Runner-seconds for two runs of the same commit</text>
+<text x="696" y="61" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Saved</text>
+<text x="24" y="98" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">One MongoDB test</text>
+<text x="696" y="98" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">pytest-obligation</text>
+<text x="24" y="123" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Every test</text>
+<path d="M216 110h297.3a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-297.3z" fill="#6e7681"/>
+<text x="525.263" y="123" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">1,602 s</text>
+<text x="24" y="147" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Affected tests</text>
+<path d="M216 134h13.5a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-13.5z" fill="#2bb8a3"/>
+<text x="241.489" y="147" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">93 s</text>
+<text x="696" y="147" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−94%</text>
+<text x="24" y="188" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">Package README</text>
+<text x="696" y="188" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">pytest-obligation</text>
+<text x="24" y="213" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Every test</text>
+<path d="M216 200h314.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-314.0z" fill="#6e7681"/>
+<text x="542" y="213" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">1,691 s</text>
+<text x="24" y="237" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Affected tests</text>
+<path d="M216 224h6.7a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-6.7z" fill="#2bb8a3"/>
+<text x="234.719" y="237" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">57 s</text>
+<text x="696" y="237" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−97%</text>
+<text x="24" y="278" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">README</text>
+<text x="696" y="278" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">pytest-selective</text>
+<text x="24" y="303" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Every test</text>
+<path d="M216 290h113.9a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-113.9z" fill="#6e7681"/>
+<text x="341.91" y="303" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">627 s</text>
+<text x="24" y="327" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Affected tests</text>
+<path d="M216 314h5.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-5.0z" fill="#2bb8a3"/>
+<text x="233.027" y="327" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">48 s</text>
+<text x="696" y="327" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−92%</text>
+<text x="24" y="368" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">One library test</text>
+<text x="696" y="368" font-size="13" font-weight="400" fill="#9198a1" text-anchor="end">due</text>
+<text x="24" y="393" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Every test</text>
+<path d="M216 380h136.5a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-136.5z" fill="#6e7681"/>
+<text x="364.477" y="393" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">747 s</text>
+<text x="24" y="417" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Affected tests</text>
+<path d="M216 404h69.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-69.0z" fill="#2bb8a3"/>
+<text x="296.965" y="417" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">388 s</text>
+<text x="696" y="417" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="end">−48%</text>
+</svg>

@@ -11,13 +11,22 @@ For earlier browser-workflow and Django monorepo studies, see [When CI can be 10
 
 ## Summary of measured outcomes
 
+<!-- chart:lane-reuse -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/charts/lane-reuse-dark.svg"><img alt="A check that already passed does not run again. Time to the validation gate. dry-lint, push to main (before and after adoption): Checks run again 3m 48s, Passing PR reused 49s; CI-esta PR #423, next push (same pull request): First run 3m 55s, Passing lanes reused 1m 19s; CI-esta PR #432, after the merge (pull request, then main): Pull request 4m 25s, Passing PR reused 58s." src="assets/charts/lane-reuse-light.svg" width="720"></picture>
+<!-- /chart -->
+
+<details markdown="1">
+<summary>Every repository, with what changed and the limits of each number</summary>
+
 | Repository | What changed | Before | After | Scope and limits |
 | --- | --- | ---: | ---: | --- |
 | Anonymized full-stack monorepo (TypeScript + Python + Docker) | Per-lane `lanes-config`, native Postgres, fixed Docker BuildKit cache + `docker-stage-key@v1`, `reuse-after-merge` | `5m 3s` full-Docker PR (`4m 0s` app PR) | **`1m 15s`** app PR · **`2m 27s`** full-Docker PR (**-51%**) · **`36s`** post-merge `main` | End-to-end PR / `main` wall clock; all 5 lanes reused in `0s` on post-merge `main` |
 | [`gigaverse-app/dry-lint`](https://github.com/gigaverse-app/dry-lint/pull/259) | Added `resolve-lane-evidence@v1` (`reuse-after-merge: 'true'`), completion receipts, and job timeouts in `ci.yml` | `4m 20s` PR (`3m 48s` prior `main` push; `398s`–`554s` runner time) | **`49s`** to gate on post-merge `main` (**`59s`** runner time, `4` rounded min) | 5 reusable lanes rested; `dry-lint on itself` and workflow lint still ran on `main` |
 | [`gigaverse-app/ci-esta`](https://github.com/gigaverse-app/ci-esta/pull/423) (dogfooding) | Same-PR and post-merge evidence reuse across 4 heavy lanes + `check-repo --strict` | `3m 55s`–`4m 25s` full PR (`632s`–`739s` runner time, `16`–`19` rounded min) | **`1m 19s`** same-PR reuse (`102s` runner time) · **`58s`–`1m 04s`** post-merge `main` (`52s`–`58s` runner time) | 4 of 4 heavy lanes rested; 14-day `doctor` waste down to **2.6%** (`465s` of `17,758s`) |
 | [`gigaverse-app/pytest-selective`](https://github.com/gigaverse-app/pytest-selective/pull/204) | Whole-lane routing + explicit gate fallback + PR `concurrency` cancellation | `16m 30s` full PR (`22` rounded min, `12` jobs); `211s` docs-only full control | **`3m 20s`** selective `main` push (`5` rounded min, **-79.8%** runner time); **`26s`** docs-only PR (**-87.7%**) | Unaffected matrices skipped; 14-day `doctor` waste at **7.0%** (`1,628s` of `23,236s`) |
-| **Rust trio** (`git-cliff`, `just`, 69-crate `oxc`) · [Full Rust case study](benchmarks/2027-01-02-rust-ci-acceleration.md) | `cargo-selective v0.2.0` + `ci-esta`, scoped `cargo check`, `.gv-dependencies.yaml` reader controls, lane reuse | Same-workflow full: `452s` (`git-cliff`), `136s` (`just`), `513s` (`oxc`) · Adjusted pre-adoption (cold Rust): `698s`, `131s`, `345–420s` | Docs: **`54s`** (`git-cliff`, **-88.1%** / **-92.3%** adj.), **`52s`** (`just`, **-61.8%** / **-60.3%**), **`54s`** (`oxc`, **-89.5%** / **-84.3–87.1%**) · Warm code: **`189s`** (`git-cliff`, **-58.2%** / **-72.9%**), **`273s`** (`oxc`, **-46.8%** / **-20.9–35.0%**) | Combined `cargo-selective` + `ci-esta`; full `oxc` & `git-cliff` test runs were Rust-cold while code PRs were warm; adjusted `git-cliff` `698s` includes `61s` `Check` & Tarpaulin coverage |
+| **Rust trio** (`git-cliff`, `just`, 69-crate `oxc`) · [Full Rust case study](benchmarks/2027-01-02-rust-ci-acceleration.md) | `cargo-selective v0.2.0` + `ci-esta` (measured on `main`; on `@v1` since `v1.58.0`), scoped `cargo check`, `.gv-dependencies.yaml` reader controls, lane reuse | Same-workflow full: `452s` (`git-cliff`), `136s` (`just`), `513s` (`oxc`) · Adjusted pre-adoption (Rust checks and tests cold): `698s`, `131s`, `345–420s` | Docs: **`54s`** (`git-cliff`, **-88.1%** / **-92.3%** adj.), **`52s`** (`just`, **-61.8%** / **-60.3%**), **`54s`** (`oxc`, **-89.5%** / **-84.3–87.1%**) · Warm code: **`189s`** (`git-cliff`, **-58.2%** / **-72.9%**), **`273s`** (`oxc`, **-46.8%** / **-20.9–35.0%**) | Combined `cargo-selective` + `ci-esta`; full `oxc` & `git-cliff` test runs were Rust-cold while code PRs were warm; adjusted `git-cliff` `698s` includes `61s` `Check` & Tarpaulin coverage |
+
+</details>
 
 ---
 

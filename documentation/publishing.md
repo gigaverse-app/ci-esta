@@ -29,8 +29,35 @@ Older tags without the configuration cannot build this site.
 Verify a successful build, the homepage, search, a guide, a cross-project link,
 `sitemap.xml`, and the page's canonical URL after publishing. The canonical base
 comes from `READTHEDOCS_CANONICAL_URL`; local builds fall back to the public site.
-Material generates page titles, descriptions, canonical links and a sitemap.
-The override adds Open Graph and social summary metadata without analytics.
+Material generates descriptions, canonical links and a sitemap. The override in
+`documentation/overrides/main.html` adds page titles and Open Graph and Twitter
+metadata without analytics. `documentation/structured_data.py` adds JSON-LD built
+from the page itself: `SoftwareApplication` on the homepage, `TechArticle` and
+`BreadcrumbList` on other pages, and `FAQPage` on a page with `faq: true`.
+Headings on that page that end in "?" become its questions.
+
+## One public address
+
+Read the Docs is the only public copy of this site:
+`https://ci-esta.readthedocs.io/en/latest/`. Do not also publish it to GitHub
+Pages. A second copy would compete with this one in search results. The
+Documentation workflow builds the site to check it and does not deploy it.
+
+`documentation/robots.txt` replaces the file that Read the Docs would generate at
+the root of the domain. Keep its `Disallow: /en/stable/` line while that version is
+active but hidden, because it holds another copy of every page. When `stable`
+becomes the default version, change this file, `CANONICAL_SITE` in
+`documentation/hooks.py` and the Search Console property together.
+
+## Files for AI assistants
+
+- `llms.txt` is a curated index, edited in `documentation/llms.txt`. Add a page
+  there when it answers a question that people ask an assistant.
+- `llms-full.txt` holds every page. The build writes it, so it is not in Git.
+- Each page is also published as Markdown: `docs/quickstart/` has `docs/quickstart.md`.
+
+`check_site.py` fails if a link in `llms.txt` is broken, or if the text or any link
+target in `llms-full.txt` differs from the pages.
 
 ## Search measurement
 
@@ -39,8 +66,11 @@ The maintainer's Google Search Console URL-prefix property is
 is in `documentation/overrides/main.html`; keep it present after verification.
 This tag is intended to be public and does not authenticate application requests.
 
-After deploying the tag, verify ownership in Search Console and submit
-`https://ci-esta.readthedocs.io/en/latest/sitemap.xml`. Inspect indexing,
+After deploying the tag, verify ownership in Search Console. Then open
+**Indexing > Sitemaps**, enter `sitemap.xml` and select **Submit**. That submits
+`https://ci-esta.readthedocs.io/en/latest/sitemap.xml`, which `robots.txt` also
+lists. To ask for a new page to be indexed sooner, paste its address into **URL
+Inspection** and select **Request indexing**. Inspect indexing,
 impressions, clicks, and tutorial landing pages over time. Property verification
 and sitemap submission do not guarantee that Google indexes or ranks a page.
 No search ranking or traffic improvement has been measured by this publishing change.
@@ -74,6 +104,32 @@ linked example or reporter, capture its real output, and keep the caption clear
 about local rendering and simulated data. Do not manufacture passing results or
 turn a sample screenshot into a current coverage/performance claim. Keep raw run
 logs and JSON outside the source tree; PR validation records own that evidence.
+
+### Charts
+
+`documentation/charts.py` draws each chart from a Markdown table that publishes its
+numbers, in a light and a dark version. To change a number, edit the table, then run:
+
+```bash
+python documentation/charts.py
+```
+
+This rewrites the SVG files, their alt text and every embedded copy, including the
+ones in `README.md`. The site build and `check_site.py` both fail when any of them
+differs from its table.
+
+They do not read prose. When a number changes, also search the README, homepage and
+FAQ for sentences that repeat it, such as "24× faster". Nor do they notice a chart
+that was removed from one page while another page still shows it.
+
+To show a chart on another page, add
+`<!-- chart:NAME -->` and `<!-- /chart -->` on two lines and run the script.
+
+### Mermaid diagrams
+
+Give every diagram an `accTitle` and an `accDescr` that describes the same flow in
+words, because screen readers cannot follow the arrows. `check_site.py` fails if
+either is missing.
 
 ## Canonical branding
 

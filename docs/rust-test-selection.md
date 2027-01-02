@@ -1,3 +1,7 @@
+---
+description: Run only the Rust tests, checks and Clippy packages a change can affect in GitHub Actions, with cargo-selective and cargo-nextest. Includes setup and measured runs.
+---
+
 # Rust / Cargo test selection
 
 `ci-esta` supports first-class Cargo and `cargo-nextest` test selection, failed-first canary runs,
@@ -47,6 +51,44 @@ the [Rust CI acceleration case study](benchmarks/2027-01-02-rust-ci-acceleration
   invocations; when a crate's doctests rely on features enabled only by another workspace member,
   pass the required feature flags via `cargo-args` (for example `["--all-features"]`) so both steps
   compile with the same feature set, and use `sccache` to speed up repeated per-crate builds.
+
+## Measured on three forks
+
+<!-- chart:rust-ci -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/charts/rust-ci-dark.svg"><img alt="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no Rust cache): Every job and test 513 s, One source file 273 s, Documentation edit 54 s; git-cliff, 2 crates (full run: no Rust cache for tests): Every job and test 452 s, One source file 189 s, Documentation edit 54 s; just, 3 packages (full run: warm Rust cache): Every job and test 136 s, Documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving." src="assets/charts/rust-ci-light.svg" width="720"></picture>
+<!-- /chart -->
+
+An edit to documentation started no Rust build or test job. An edit to one source file compiled
+and tested only the crates it reaches.
+
+<details markdown="1">
+<summary>Runs, cache state and limits behind the chart</summary>
+
+Runner-seconds add up the duration of every job that ran, including planning, the gate and the
+report. Each number is one GitHub Actions run, and links to it.
+
+| Fork | Size | Every job and test | Rust cache in that run | Documentation edit | One source file |
+| --- | --- | ---: | --- | ---: | ---: |
+| [`oxc`](https://github.com/aviadr1/oxc) | 69 crates | [513 s](https://github.com/aviadr1/oxc/actions/runs/53301037843) | No Rust cache | [54 s](https://github.com/aviadr1/oxc/actions/runs/53301049158) | [273 s](https://github.com/aviadr1/oxc/actions/runs/53301806992) |
+| [`git-cliff`](https://github.com/aviadr1/git-cliff) | 2 crates | [452 s](https://github.com/aviadr1/git-cliff/actions/runs/53300605606) | No Rust cache for tests | [54 s](https://github.com/aviadr1/git-cliff/actions/runs/53300633855) | [189 s](https://github.com/aviadr1/git-cliff/actions/runs/53301038543) |
+| [`just`](https://github.com/aviadr1/just) | 3 packages | [136 s](https://github.com/aviadr1/just/actions/runs/53299962577) | Warm Rust cache | [52 s](https://github.com/aviadr1/just/actions/runs/53300135906) | Not measured |
+
+- **These are observed comparisons.** Selection is not the only difference between the runs.
+- **Rust cache:** the `just` full run restored all four of its Rust caches. The `oxc` full run had
+  none, and the `git-cliff` full run had none for its two test jobs. Against a warm full run, those
+  two would save less.
+- **`just`:** the four Rust jobs that the documentation edit skipped took 95 s of the 136 s. The
+  other jobs changed too: planning took 25 s instead of 16 s, `Forbidden words` took 12 s instead
+  of 21 s, and the report added 12 s.
+- **`git-cliff`:** its `Links` job took 8 s instead of 101 s, because the fork checks only the
+  files that changed. That is 93 s of the 398 s difference, and it is not Rust work.
+- **Source-file runs** edited `crates/oxc_minifier/src/lib.rs` and `git-cliff/src/logger.rs`, and
+  restored warm caches.
+- The full runs are pushes to the default branch (`master` in `just`, `main` in the others), which
+  do not run the `CI report` job. The pull request runs include its 10 to 13 seconds.
+- These are single runs on forks, not averages, and runner-seconds are not billed minutes.
+
+</details>
 
 ## Quickstart workflow
 

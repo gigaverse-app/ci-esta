@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="429" viewBox="0 0 720 429" role="img" aria-label="Rust: CI time follows the size of the change. Runner-seconds per run, same workflow in each fork. oxc, 69 crates (full run: no Rust cache): Every job and test 513 s, One source file 273 s, Documentation edit 54 s; git-cliff, 2 crates (full run: no Rust cache for tests): Every job and test 452 s, One source file 189 s, Documentation edit 54 s; just, 3 packages (full run: warm Rust cache): Every job and test 136 s, Documentation edit 52 s. Source-file runs restored a warm Rust cache, so caching explains part of their saving." font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="719" height="428" rx="10" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="24" y="38" font-size="19" font-weight="600" fill="#1f2328" text-anchor="start">Rust: CI time follows the size of the change</text>
+<text x="24" y="61" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Runner-seconds per run, same workflow in each fork</text>
+<text x="696" y="61" font-size="14" font-weight="400" fill="#59636e" text-anchor="end">Saved</text>
+<text x="24" y="98" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">oxc, 69 crates</text>
+<text x="696" y="98" font-size="13" font-weight="400" fill="#59636e" text-anchor="end">full run: no Rust cache</text>
+<text x="24" y="123" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Every job and test</text>
+<path d="M216 110h314.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-314.0z" fill="#7d8590"/>
+<text x="542" y="123" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">513 s</text>
+<text x="24" y="147" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">One source file</text>
+<path d="M216 134h165.2a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-165.2z" fill="#00796b"/>
+<text x="393.228" y="147" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">273 s</text>
+<text x="696" y="147" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">−47%</text>
+<text x="24" y="171" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Documentation edit</text>
+<path d="M216 158h29.5a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-29.5z" fill="#00796b"/>
+<text x="257.474" y="171" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">54 s</text>
+<text x="696" y="171" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">−89%</text>
+<text x="24" y="212" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">git-cliff, 2 crates</text>
+<text x="696" y="212" font-size="13" font-weight="400" fill="#59636e" text-anchor="end">full run: no Rust cache for tests</text>
+<text x="24" y="237" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Every job and test</text>
+<path d="M216 224h276.2a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-276.2z" fill="#7d8590"/>
+<text x="504.187" y="237" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">452 s</text>
+<text x="24" y="261" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">One source file</text>
+<path d="M216 248h113.2a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-113.2z" fill="#00796b"/>
+<text x="341.158" y="261" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">189 s</text>
+<text x="696" y="261" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">−58%</text>
+<text x="24" y="285" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Documentation edit</text>
+<path d="M216 272h29.5a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-29.5z" fill="#00796b"/>
+<text x="257.474" y="285" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">54 s</text>
+<text x="696" y="285" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">−88%</text>
+<text x="24" y="326" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">just, 3 packages</text>
+<text x="696" y="326" font-size="13" font-weight="400" fill="#59636e" text-anchor="end">full run: warm Rust cache</text>
+<text x="24" y="351" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Every job and test</text>
+<path d="M216 338h80.3a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-80.3z" fill="#7d8590"/>
+<text x="308.304" y="351" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">136 s</text>
+<text x="24" y="375" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Documentation edit</text>
+<path d="M216 362h28.2a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-28.2z" fill="#00796b"/>
+<text x="256.234" y="375" font-size="14" font-weight="600" fill="#1f2328" text-anchor="start">52 s</text>
+<text x="696" y="375" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">−62%</text>
+<text x="24" y="408" font-size="13" font-weight="400" fill="#59636e" text-anchor="start">Source-file runs restored a warm Rust cache, so caching explains part of their saving.</text>
+</svg>
