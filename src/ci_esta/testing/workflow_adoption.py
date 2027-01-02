@@ -15,7 +15,7 @@ from ci_esta.testing.workflow_policy import (
 from ci_esta.workflow_contracts import (
     is_ci_esta_action,
     normalize_uses_target,
-    resolve_static_input_text,
+    parse_static_json_map,
 )
 from ci_esta.workflow_graph import job_needs, lane_references, matrix_combinations, prerequisites
 from ci_esta.yaml_io import safe_load_yaml
@@ -212,13 +212,11 @@ def _check_reuse_coverage(workflow_env: dict, jobs: dict, planner: str) -> None:
 
 
 def _json_input(value: object, environment: dict, job_id: str, name: str) -> dict:
-    text, _ = resolve_static_input_text(value, environment)
-    try:
-        parsed = json.loads(text or "")
-    except ValueError as error:
-        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks") from error
-    if not isinstance(parsed, dict):
+    parsed, _, error = parse_static_json_map(value, environment, name)
+    if error and "expected a JSON object" in error:
         raise ValueError(f"{job_id}: {name} must be a JSON object")
+    if parsed is None:
+        raise ValueError(f"{job_id}: {name} must be literal JSON or ${{{{ env.NAME }}}} for coverage checks")
     return parsed
 
 
