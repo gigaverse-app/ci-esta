@@ -117,7 +117,8 @@ def run_bun_tests(request: RunRequest) -> BunExecution:
     if previous:
         first = _execute_batch(request, 0, previous, False, plan.base, kind="previous-failures")
         executions.append(first)
-        outcome = "failed" if first.exit_code else "passed"
+        covered = first.executed_files is not None and set(previous).issubset(first.executed_files)
+        outcome = "failed" if (first.exit_code or not covered) else "passed"
         if first.exit_code and request.stop_on_previous_failure:
             outcome = "stopped"
             print(f"Previously failing files still fail; skipping the remaining batches "

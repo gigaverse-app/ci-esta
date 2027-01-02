@@ -275,7 +275,7 @@ def _resolve_bun_executable(repo: Path, bun: str) -> str:
         target = candidate if candidate.is_absolute() else repo / candidate
         resolved = shutil.which(str(target))
         if resolved is not None:
-            return str(Path(resolved).resolve())
+            return str(Path(resolved).absolute())
     resolved = shutil.which(bun)
     if resolved is None:
         raise FileNotFoundError(f"{bun} is not installed")

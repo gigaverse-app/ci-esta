@@ -303,13 +303,24 @@ def test_bun_runner_resolves_repo_relative_executable_from_another_cwd(tmp_path:
 
     monkeypatch.chdir(other)
     resolved_abs = bun_graph._resolve_bun_executable(repo, "./bin/bun")
-    assert Path(resolved_abs) == fake_bun.resolve()
+    assert Path(resolved_abs) == fake_bun.absolute()
     assert os.access(resolved_abs, os.X_OK)
+
+    # Symlinked bun shims keep their shim path (argv[0] preserved) instead of dereferencing.
+    target_bin = tmp_path / "real-runtime"
+    target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target_bin.chmod(target_bin.stat().st_mode | stat.S_IXUSR)
+    shim = repo / "bin/bun-shim"
+    shim.symlink_to(target_bin)
+    resolved_shim = bun_graph._resolve_bun_executable(repo, "./bin/bun-shim")
+    assert Path(resolved_shim) == shim.absolute()
+    assert Path(resolved_shim).name == "bun-shim"
+    shim.unlink()
 
     # Also prove relative cwd=Path("repo") resolves to an absolute executable and succeeds end-to-end.
     monkeypatch.chdir(tmp_path)
     resolved_rel = bun_graph._resolve_bun_executable(Path("repo"), "./bin/bun")
-    assert Path(resolved_rel).is_absolute() and Path(resolved_rel) == fake_bun.resolve()
+    assert Path(resolved_rel).is_absolute() and Path(resolved_rel) == fake_bun.absolute()
     if real_bun:
         for checkout in (Path("repo"), repo):
             plan = bun_selection.plan_affected_tests(
@@ -317,6 +328,47 @@ def test_bun_runner_resolves_repo_relative_executable_from_another_cwd(tmp_path:
             )
             assert plan.mode == "scoped", plan.reason
             assert plan.selected_files == ["src/a.test.ts"]
+
+
+def test_run_bun_tests_writes_incomplete_evidence_when_previous_failure_timings_missing(tmp_path: Path):
+    from ci_esta.testing.bun.execution import run_bun_tests
+
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, "src/a.test.ts", "export const a = 1;\n")
+    write(repo, "src/b.test.ts", "export const b = 2;\n")
+    base = commit(repo)
+    write(repo, "src/a.test.ts", "export const a = 2;\n")
+    commit(repo)
+
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        '{"schema_version":"ci-esta/bun-inventory/v1","files":["src/a.test.ts","src/b.test.ts"],"alwaysRunFiles":[]}',
+        encoding="utf-8",
+    )
+    # Fake bun prints version 1.4.2 and exits 0 without populating timings (simulating silent incomplete run).
+    fake_bun = tmp_path / "fake-bun"
+    fake_bun.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.2"; exit 0; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    fake_bun.chmod(fake_bun.stat().st_mode | stat.S_IXUSR)
+    out = tmp_path / "out"
+    result = run_bun_tests(
+        bun_models.RunRequest(
+            cwd=repo,
+            base=base,
+            full=True,
+            bun=str(fake_bun),
+            inventory_file=str(inventory),
+            output_directory=out,
+            previous_failures=["src/b.test.ts"],
+        )
+    )
+    assert result.exit_code == 1
+    assert result.complete is False
+    assert result.previous_failures_outcome == "failed"
+    assert (out / "execution-selection.json").is_file()
 
 
 def test_admit_failed_tests_promotes_none_and_preserves_full():
