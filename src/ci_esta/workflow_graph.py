@@ -61,12 +61,16 @@ INPUT_EXPRESSION = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 COMMAND_INPUT = re.compile(r"(?:^|-)(?:command|run|script)s?$")
 #: Actions that run the repository's Bun tests from an inventory they discover.
 BUN_TEST_ACTIONS = re.compile(r"/actions/run-bun-tests@")
-#: Commands that build, check, install or publish the repository's own package.
-PACKAGE_COMMANDS = re.compile(
-    r"\buv build\b|\bpython3? -m build\b|\bpip wheel\b|\b(?:hatch|poetry|pdm|flit) build\b"
+#: Commands that build, check, install or publish the repository's own package, keyed by ecosystem.
+PYTHON_PACKAGE_COMMANDS = re.compile(
+    r"\buv build\b|\bpython3? -m build\b|\bpip wheel\b|\b(?:hatch|poetry|pdm|flit|maturin) build\b"
     r"|\btwine (?:check|upload)\b|\bpip install (?:-e )?\.(?:\[|\s|$)|pypa/gh-action-pypi-publish"
-    r"|\b(?:npm|pnpm|yarn) (?:pack|publish)\b|\bbun (?:pm pack|publish)\b"
 )
+NODE_PACKAGE_COMMANDS = re.compile(r"\b(?:npm|pnpm|yarn) (?:pack|publish)\b|\bbun (?:pm pack|publish)\b")
+PACKAGE_COMMANDS: dict[str, re.Pattern[str]] = {
+    "python": PYTHON_PACKAGE_COMMANDS,
+    "node": NODE_PACKAGE_COMMANDS,
+}
 
 
 def lane_references(text: str, planner: str | None = None) -> set[str]:
@@ -80,14 +84,19 @@ class Job:
 
     lanes: set[str] = field(default_factory=set)
     inputs: set[str] = field(default_factory=set)
-    #: The job builds, checks, installs or publishes the package, so the package's inputs are its inputs too.
-    packages: bool = False
+    #: Package ecosystems (`"python"`, `"node"`) the job builds, checks, installs or publishes.
+    package_kinds: set[str] = field(default_factory=set)
     #: The lanes the job-level condition reads; a step's own condition gates only that step.
     job_lanes: set[str] = field(default_factory=set)
     #: Python modules the job runs (`python -m X`, a console script), directly or through its local actions.
     modules: set[str] = field(default_factory=set)
     #: Raw inputs that select the job without contributing their own dependency edges.
     content_inputs: set[str] = field(default_factory=set)
+
+    @property
+    def packages(self) -> bool:
+        """Whether the job builds, checks, installs or publishes any repository package."""
+        return bool(self.package_kinds)
 
 
 def strings(value: Any) -> list[str]:
@@ -336,7 +345,6 @@ class WorkflowGraph:
     def describe(self, document: dict[str, Any], job: Any, seen: set[str] | None = None) -> Job:
         texts = strings(job)
         lanes = {lane for text in texts for lane in lane_references(text)}
-        packages = any(PACKAGE_COMMANDS.search(text) for text in texts)
         # A run's paths belong to its working directory, never to a same-named root file.
         # Keep non-command settings (env, action inputs) in the repository's coordinate system.
         metadata = dict(job) if isinstance(job, dict) else {}
@@ -376,11 +384,15 @@ class WorkflowGraph:
         content_inputs |= contents
         condition = job.get("if") if isinstance(job, dict) else None
         job_lanes = lane_references(str(condition)) if condition is not None else set()
+        package_texts = [*(line for line in commands if not line.lstrip().startswith("#")), *strings(metadata)]
+        package_kinds = {
+            kind for kind, pattern in PACKAGE_COMMANDS.items() if any(pattern.search(text) for text in package_texts)
+        }
         commands += [*strings(metadata), *(text for path in sorted(inputs) for text in self.action_texts.get(path, []))]
         return Job(
             lanes=lanes,
             inputs=inputs,
-            packages=packages,
+            package_kinds=package_kinds,
             job_lanes=job_lanes & lanes or lanes,
             modules=self.modules(commands),
             content_inputs=content_inputs,
@@ -565,9 +577,14 @@ class WorkflowGraph:
         jobs = [self.describe(document, job, seen) for job in document["jobs"].values()]
         return set().union(*(job.inputs for job in jobs)), set().union(*(job.content_inputs for job in jobs))
 
-    def package_lanes(self) -> set[str]:
-        """Lanes gating a job that builds the package, by its job-level condition; a planner job is not one."""
-        return {lane for job in self.jobs.values() if job.packages and ALL not in job.lanes for lane in job.job_lanes}
+    def package_lanes(self, kind: str | None = None) -> set[str]:
+        """Lanes gating a job that builds the package (optionally filtered by ecosystem); a planner job is not one."""
+        return {
+            lane
+            for job in self.jobs.values()
+            if (kind in job.package_kinds if kind is not None else job.packages) and ALL not in job.lanes
+            for lane in job.job_lanes
+        }
 
     def lanes_of_workflow(self, path: str) -> set[str]:
         return {lane for (workflow, _), job in self.jobs.items() if workflow == path for lane in job.lanes}
