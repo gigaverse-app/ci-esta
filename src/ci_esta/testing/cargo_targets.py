@@ -34,6 +34,12 @@ _CARGO_PRE_FLAG = (
     r"|-[qv]+\s+)"
 )
 _CARGO_PREFIX = rf"cargo\s+{_CARGO_TOOLCHAIN}(?:{_CARGO_PRE_FLAG})*"
+#: Classify after checking CARGO_TEST_COMMAND so aliases that run tests retain their test semantics.
+CARGO_SUBCOMMAND = re.compile(rf"(?:^|[\s;&|(]){_CARGO_PREFIX}([\w][\w-]*)")
+CARGO_NO_SOURCE = frozenset({
+    "install", "binstall", "uninstall", "fetch", "login", "logout", "metadata", "clean", "version", "help",
+})
+CARGO_COMPILE = frozenset({"check", "clippy", "doc", "build", "fmt", "rustc", "rustdoc"})
 #: Plain `cargo test` invocations (excluding `--doc`, which nextest does not replace).
 CARGO_TEST = re.compile(rf"\b{_CARGO_PREFIX}test\b(?![^;&|\n]*--doc(?:\s|$))")
 #: `cargo nextest` invocations.

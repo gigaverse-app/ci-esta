@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pytest_selective.ci import LanePlan
 
+from ci_esta.testing.cargo.packages import WorkPlan
 from ci_esta.testing.lane_inference import EXTENDS, ResolvedLanes, resolve
 
 
@@ -21,9 +22,12 @@ def cell(values: list[str], limit: int = 4) -> str:
 
 def render(resolved: ResolvedLanes, plan: LanePlan | None = None) -> str:
     """A Markdown table: one row per lane, with its roots, jobs, origin and, given a plan, the decision."""
+    packages = plan.cargo_packages if isinstance(plan, WorkPlan) else {}
     header = ["Lane", "Tests (roots)", "Jobs it gates", "Defined by"]
     if plan is not None:
         header = ["Lane", "Runs", "Why", *header[1:]]
+    if packages:
+        header.append("Cargo packages")
     rows = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
     for name, lane in resolved.config.lanes.items():
         jobs = [job.split("#", 1)[1] if "#" in job else job for job in resolved.jobs.get(name, [])]
@@ -31,6 +35,8 @@ def render(resolved: ResolvedLanes, plan: LanePlan | None = None) -> str:
         if plan is not None:
             runs = "✅ runs" if plan.lanes.get(name) else "⏭️ skipped"
             facts = [runs, cell(plan.lane_reasons.get(name, []), 3), *facts]
+        if packages:
+            facts.append(f"`{packages[name]}`" if name in packages else "–")
         rows.append(f"| `{name}` | " + " | ".join(facts) + " |")
     lines = rows
     if plan is not None:
@@ -95,7 +101,7 @@ def report(args: argparse.Namespace) -> int:
     if args.json:
         payload = resolved.model_dump(mode="json")
         if plan is not None:
-            payload["plan"] = plan.model_dump(mode="json")
+            payload["plan"] = {**plan.model_dump(mode="json"), "cargo_packages": plan.cargo_packages}
         print(json.dumps(payload, indent=2))
     else:
         print(render(resolved, plan), end="")

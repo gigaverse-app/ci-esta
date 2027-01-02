@@ -28,6 +28,9 @@ inputs:
     description: Upload the lane plan under this name for CI-esta's report. Empty skips the upload.
     default: test-lane-selection
 outputs:
+  cargo-packages:
+    description: JSON mapping selected cargo-check lanes to Cargo package flags. Fall back to --workspace if absent.
+    value: ${{ steps.plan.outputs.cargo-packages }}
   selection-base:
     description: Exact commit used to select work. Empty on a full checkpoint or full-suite fallback. An empty base requires full file selection.
     value: ${{ steps.plan.outputs.selection-base }}

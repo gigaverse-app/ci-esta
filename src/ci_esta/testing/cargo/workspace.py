@@ -37,7 +37,10 @@ class CargoPackage(JsonContract):
     manifest_path: str
     normal_deps: tuple[str, ...] = ()
     dev_deps: tuple[str, ...] = ()
+    # Build dependencies also remain normal edges for transitive package selection.
+    build_deps: tuple[str, ...] = ()
     build_script: str | None = None
+    proc_macro: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,14 @@ class CargoWorkspace:
     @property
     def workspace_root_path(self) -> Path:
         return (self.repo / self.workspace_root).resolve()
+
+
+class AmbiguousCargoTargets(ValueError):
+    """Metadata is usable for full package coverage but cannot identify individual tests."""
+
+    def __init__(self, details: str, workspace: CargoWorkspace):
+        super().__init__(f"Multiple Cargo test targets share the same source file: {details}")
+        self.workspace = workspace
 
 
 def _load_external_path_package(
@@ -96,8 +107,9 @@ def _load_external_path_package(
         raise ValueError(f"Could not resolve external Cargo package metadata at {manifest}")
 
     pkg_name = str(raw_pkg["name"])
-    _, build_script = extract_package_targets(repo, raw_pkg, pkg_root=pkg_root, allow_outside=True)
+    targets, build_script = extract_package_targets(repo, raw_pkg, pkg_root=pkg_root, allow_outside=True)
     normal_deps: set[str] = set()
+    build_deps: set[str] = set()
     for dep in raw_pkg.get("dependencies") or ():
         if not isinstance(dep, dict) or not isinstance(dep.get("path"), str):
             continue
@@ -112,6 +124,8 @@ def _load_external_path_package(
         )
         if dep_pkg is not None:
             normal_deps.add(dep_pkg.name)
+            if dep.get("kind") == "build":
+                build_deps.add(dep_pkg.name)
 
     node_name = pkg_name
     existing_by_name = packages_by_name.get(pkg_name)
@@ -124,7 +138,8 @@ def _load_external_path_package(
         package_root=pkg_root,
         manifest_path=f"{pkg_root}/Cargo.toml" if pkg_root != "." else "Cargo.toml",
         normal_deps=tuple(sorted(normal_deps)),
-        dev_deps=(),
+        build_deps=tuple(sorted(build_deps)),
+        proc_macro=any(t.kind == "proc-macro" for t in targets),
         build_script=build_script,
     )
     packages_by_root[pkg_root] = pkg
@@ -144,6 +159,7 @@ def _collect_member_dependencies(
         current = packages_by_name[pkg_name]
         normal_deps: set[str] = set()
         dev_deps: set[str] = set()
+        build_deps: set[str] = set()
         for dep in raw_pkg.get("dependencies") or ():
             if not isinstance(dep, dict) or not isinstance(dep.get("path"), str):
                 continue
@@ -160,8 +176,14 @@ def _collect_member_dependencies(
                 dev_deps.add(dep_pkg.name)
             else:
                 normal_deps.add(dep_pkg.name)
+                if dep.get("kind") == "build":
+                    build_deps.add(dep_pkg.name)
         updated = current.model_copy(
-            update={"normal_deps": tuple(sorted(normal_deps)), "dev_deps": tuple(sorted(dev_deps))}
+            update={
+                "normal_deps": tuple(sorted(normal_deps)),
+                "dev_deps": tuple(sorted(dev_deps)),
+                "build_deps": tuple(sorted(build_deps)),
+            }
         )
         packages_by_name[pkg_name] = updated
         packages_by_root[current.package_root] = updated
@@ -282,7 +304,7 @@ def _collect_patch_dependencies(
     """Attach in-repo `[patch.*]`, `[replace]`, and `.cargo/config*` `paths` crates to every workspace member.
 
     `cargo metadata --no-deps` cannot show which registry crate pulls a patched crate in, so
-    over-approximating each in-repo patched crate as a normal dependency of every workspace member
+    over-approximating each in-repo patched crate as both a normal and build dependency of every member
     (except itself) is the only sound package-level answer.
     """
     candidate_dirs: list[Path] = []
@@ -317,8 +339,11 @@ def _collect_patch_dependencies(
             for patch_root, pkg in patch_packages.items()
             if patch_root != current.package_root
         }
-        if extra - set(current.normal_deps):
-            updated = current.model_copy(update={"normal_deps": tuple(sorted(set(current.normal_deps) | extra))})
+        if extra:
+            updated = current.model_copy(update={
+                "normal_deps": tuple(sorted(set(current.normal_deps) | extra)),
+                "build_deps": tuple(sorted(set(current.build_deps) | extra)),
+            })
             packages_by_name[member_name] = updated
             packages_by_root[current.package_root] = updated
 
@@ -354,6 +379,7 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
             name=str(raw_pkg["name"]),
             package_root=pkg_root,
             manifest_path=rel_manifest,
+            proc_macro=any(t.kind == "proc-macro" for t in targets),
             build_script=build_script,
         )
         packages_by_name[pkg.name] = pkg
@@ -376,12 +402,8 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
             collisions.setdefault(target.file, [file_to_target[target.file].binary_id]).append(target.binary_id)
         else:
             file_to_target[target.file] = target
-    if collisions:
-        details = "; ".join(f"{path} ({', '.join(ids)})" for path, ids in sorted(collisions.items()))
-        raise ValueError(f"Multiple Cargo test targets share the same source file: {details}")
-
     binary_to_file = {target.binary_id: target.file for target in sorted_targets}
-    return CargoWorkspace(
+    workspace = CargoWorkspace(
         repo=resolved_repo,
         manifest_path=posixpath.normpath(manifest_path.replace("\\", "/")),
         workspace_root=ws_root,
@@ -392,5 +414,9 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
         test_targets=test_targets,
         doctest_targets=doctest_targets,
         binary_to_file=binary_to_file,
-        file_to_target=file_to_target,
+        file_to_target={} if collisions else file_to_target,
     )
+    if collisions:
+        details = "; ".join(f"{path} ({', '.join(ids)})" for path, ids in sorted(collisions.items()))
+        raise AmbiguousCargoTargets(details, workspace)
+    return workspace

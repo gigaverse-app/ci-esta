@@ -10,10 +10,12 @@ from selective_deps import crowded_sidecars
 
 from ci_esta.git import tracked_files
 from ci_esta.testing.cargo.graph import (
+    CargoUnits,
     UnresolvedDependency,
-    build_graph_adjacency,
     load_graph,
     reachable_nodes,
+    resolve_cargo_readers,
+    target_seeds,
 )
 from ci_esta.testing.cargo.workspace import CargoWorkspace, load_workspace
 from ci_esta.testing.dependencies import declared_edges
@@ -56,8 +58,9 @@ def audit_cargo_declarations(
     *,
     manifest_path: str = "Cargo.toml",
     cargo_selective: str = "cargo-selective",
+    units: CargoUnits = "tests",
 ) -> CargoDeclarationAudit:
-    """List Cargo readers to declare, declared `.rs` readers no test reaches, and sidecars to merge."""
+    """List Cargo readers to declare, declared `.rs` readers no target reaches, and sidecars to merge."""
     try:
         resolve_executable(repo, cargo_selective)
     except FileNotFoundError as exc:
@@ -67,22 +70,24 @@ def audit_cargo_declarations(
         ) from exc
     files = set(tracked_files(repo))
     workspace = load_workspace(repo, manifest_path=manifest_path)
-    cargo_graph, _ = load_graph(repo, workspace, files, selector="module", cargo_selective=cargo_selective)
+    cargo_graph, _ = load_graph(
+        repo, workspace, files, selector="module", cargo_selective=cargo_selective, units=units
+    )
     if cargo_graph.precision != "module":
         raise ValueError(
             f"Declaration auditing requires module precision from {cargo_selective}, got {cargo_graph.precision!r}"
         )
     declarations = declared_edges(repo, files)
-    adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
-    seeds = {
-        node
-        for target in cargo_graph.targets
-        if target.test or target.doctest
-        for node in (target.file, *target.inputs)
-    }
-    reached = reachable_nodes(seeds, adj)
+    # Even a tests-only audit must keep declarations needed by compile-only targets.
+    cargo_graph, adj, undeclared_any = resolve_cargo_readers(cargo_graph, files, declarations, workspace, units)
 
-    undeclared = sorted(reached & undeclared_any)
+    def reached_by(scope: CargoUnits) -> set[str]:
+        seeds = target_seeds(cargo_graph, workspace, scope)
+        return reachable_nodes((node for inputs in seeds.values() for node in inputs), adj)
+
+    reached = reached_by("all")
+    readers = reached if units == "all" else reached_by("tests")
+    undeclared = sorted(readers & undeclared_any)
     undeclared_set = set(undeclared)
     details_by_file: dict[str, list[UnresolvedDependency]] = {}
     for item in cargo_graph.unresolved:
@@ -116,6 +121,7 @@ def report(
     cargo_selective: str = "cargo-selective",
     as_json: bool = False,
     strict: bool = False,
+    units: CargoUnits = "tests",
 ) -> int:
     """Exit 2 while a reachable reader is undeclared: selection cannot narrow until it is.
 
@@ -125,6 +131,7 @@ def report(
         repo,
         manifest_path=manifest_path,
         cargo_selective=cargo_selective,
+        units=units,
     )
     return emit_declaration_audit(
         result.audit,
