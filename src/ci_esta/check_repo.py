@@ -438,7 +438,9 @@ def _check_lanes_configs(
     if "lanes-config-invalid" in ignored:
         return findings, checked_configs
 
-    references: list[tuple[str, str, dict[object, object], dict[str, object]]] = []
+    references: list[
+        tuple[str, str, dict[object, object], dict[str, object], str | None, bool, str | None, bool]
+    ] = []
     for _path, rel, document in parsed_workflows:
         for job_id, _job, step, env_map in iter_resolve_lane_evidence_steps(document, include_disabled=True):
             inputs = step.get("with")
@@ -448,7 +450,9 @@ def _check_lanes_configs(
             override_text, override_dynamic = resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
             if (config_text is None or config_dynamic) and (override_text is None or override_dynamic):
                 continue
-            references.append((rel, job_id, inputs, env_map))
+            references.append(
+                (rel, job_id, inputs, env_map, config_text, config_dynamic, override_text, override_dynamic)
+            )
 
     if not references:
         return findings, checked_configs
@@ -456,8 +460,7 @@ def _check_lanes_configs(
     per_lane = load_per_lane_inputs()
     seen_configs: set[str] = set()
 
-    for rel, job_id, inputs, env_map in references:
-        config_text, config_dynamic = resolve_static_input_text(inputs.get("lanes-config"), env_map)
+    for rel, job_id, inputs, env_map, config_text, config_dynamic, override_text, overrides_dynamic in references:
         parsed_config = None
         normalized_path: str | None = None
         evidence_files = [rel]
@@ -511,7 +514,6 @@ def _check_lanes_configs(
 
         # Validate optional literal `lane-input-paths` overrides alongside or instead of `lanes-config`.
         overrides: dict[str, tuple[str, ...]] | None = None
-        override_text, overrides_dynamic = resolve_static_input_text(inputs.get("lane-input-paths"), env_map)
         if override_text is not None and not overrides_dynamic:
             try:
                 parsed_overrides = per_lane.parse_lane_input_paths(override_text)

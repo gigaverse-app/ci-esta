@@ -784,3 +784,57 @@ def test_check_repo_strict_enforces_reuse_after_merge_starves_cache(tmp_path: Pa
 
     # `--ignore reuse-after-merge-starves-cache` suppresses cleanly.
     assert check_repo(tmp_path, strict=True, ignore={"reuse-after-merge-starves-cache"}).ok
+
+
+def test_load_repo_lanes_config_handles_relative_and_symlinked_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`load_repo_lanes_config` resolves `root` before containment checks while still blocking symlinked configs."""
+    from ci_esta.workflow_contracts import load_repo_lanes_config
+
+    real_root = tmp_path / "real_repo"
+    _write(
+        real_root,
+        ".github/ci-lanes.json",
+        json.dumps({"global_inputs": [".github/ci-lanes.json"], "lanes": {"tests": {"inputs": ["src/**"]}}}),
+    )
+
+    # Relative Path(".") must succeed when cwd is the repo root.
+    monkeypatch.chdir(real_root)
+    rel_path, parsed_rel, err_kind, err_msg = load_repo_lanes_config(Path("."), ".github/ci-lanes.json")
+    assert (rel_path, err_kind, err_msg) == (".github/ci-lanes.json", None, None)
+    assert parsed_rel is not None
+
+    # Symlinked root directory pointing to real_root must also succeed.
+    symlink_root = tmp_path / "linked_repo"
+    symlink_root.symlink_to(real_root, target_is_directory=True)
+    sym_path, parsed_sym, sym_kind, sym_msg = load_repo_lanes_config(symlink_root, ".github/ci-lanes.json")
+    assert (sym_path, sym_kind, sym_msg) == (".github/ci-lanes.json", None, None)
+    assert parsed_sym is not None
+
+    # Negative control: a symlinked lanes-config file inside the repo is still rejected.
+    target = _write(real_root, "outside-target.json", '{"global_inputs":[],"lanes":{}}')
+    linked_cfg = real_root / ".github/linked-lanes.json"
+    linked_cfg.symlink_to(target)
+    bad_path, bad_parsed, bad_kind, bad_msg = load_repo_lanes_config(symlink_root, ".github/linked-lanes.json")
+    assert bad_path == ".github/linked-lanes.json"
+    assert bad_parsed is None
+    assert bad_kind == "file"
+    assert bad_msg is not None and "symlink" in bad_msg
+
+
+def test_workflow_contracts_imports_resources_lazily() -> None:
+    """Importing `ci_esta.workflow_contracts` does not eagerly import `ci_esta.resources`."""
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, ci_esta.workflow_contracts; assert 'ci_esta.resources' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

@@ -1,12 +1,39 @@
 // Observations only. The strict reuse/v1 wire format and admission logic are independent.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-function writeRecord(context, core, decisions, measurements, jobCompletions) {
+const MAX_EXECUTION_CONTEXT_LENGTH = 4000;
+
+function lanesSuffix(lanesJson) {
+  return crypto.createHash('sha256').update(String(lanesJson)).digest('hex').slice(0, 12);
+}
+
+function boundExecutionContext(executionContext, maxLength = MAX_EXECUTION_CONTEXT_LENGTH) {
+  const value = String(executionContext ?? '');
+  if (value.length <= maxLength) return value;
+  const sha256_16 = crypto.createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16);
+  const marker = ` ... [truncated; len=${value.length}, sha256=${sha256_16}]`;
+  const prefixLength = Math.max(0, maxLength - marker.length);
+  let prefix = value.slice(0, prefixLength);
+  if (prefix.length > 0) {
+    const lastCode = prefix.charCodeAt(prefix.length - 1);
+    if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
+      prefix = prefix.slice(0, -1);
+    }
+  }
+  return `${prefix}${marker}`.slice(0, maxLength);
+}
+
+function writeRecord(context, core, decisions, measurements, jobCompletions, lanesJson = process.env.EVIDENCE_LANES) {
   const repository = `${context.repo.owner}/${context.repo.repo}`;
   const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
   const workflow = process.env.GITHUB_WORKFLOW.replace(/[^a-zA-Z0-9_.-]+/g, '-');
-  const name = `ci-esta-lanes-${workflow}-${attempt}`;
+  const rawLanes = lanesJson || JSON.stringify(
+    Object.fromEntries(Object.entries(decisions).map(([key, decision]) => [key, decision.job])),
+  );
+  const suffix = lanesSuffix(rawLanes);
+  const name = `ci-esta-lanes-${workflow}-${suffix}-${attempt}`;
   const directory = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'ci-esta-lanes-'));
   const file = path.join(directory, 'lanes.json');
   const lanes = Object.entries(decisions).map(([key, decision]) => {
@@ -38,4 +65,4 @@ function writeRecord(context, core, decisions, measurements, jobCompletions) {
   core.setOutput('lanes-path', file);
 }
 
-module.exports = {writeRecord};
+module.exports = {writeRecord, lanesSuffix, boundExecutionContext, MAX_EXECUTION_CONTEXT_LENGTH};

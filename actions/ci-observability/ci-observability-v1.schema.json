@@ -2785,7 +2785,17 @@
     },
     "measurements": {
       "items": {
-        "anyOf": [
+        "discriminator": {
+          "mapping": {
+            "ci-esta/cache-operation/v1": "#/$defs/CacheOperationMeasurement",
+            "ci-esta/cache/v1": "#/$defs/CacheMeasurement",
+            "ci-esta/image/v1": "#/$defs/ImageReuseMeasurement",
+            "ci-esta/reuse/v1": "#/$defs/ReuseMeasurement",
+            "ci-esta/shards/v1": "#/$defs/ShardPoolMeasurement"
+          },
+          "propertyName": "schema_version"
+        },
+        "oneOf": [
           {
             "$ref": "#/$defs/ReuseMeasurement"
           },

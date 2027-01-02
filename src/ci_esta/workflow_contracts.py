@@ -14,8 +14,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Literal
 
-from ci_esta.resources import load_per_lane_inputs, validate_input_paths
-
 CI_ESTA_REPO = "gigaverse-app/ci-esta"
 _ENV_REFERENCE = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 
@@ -257,6 +255,8 @@ def parse_static_input_paths(
         if text is None:
             return (), is_dynamic, None
         source = text
+    from ci_esta.resources import validate_input_paths
+
     try:
         validated = validate_input_paths(source, label="input-paths")
     except ValueError as error:
@@ -271,15 +271,18 @@ def load_repo_lanes_config(
 
     Returns ``(normalized_path, parsed_config, error_kind, error_message)``.
     """
+    from ci_esta.resources import load_per_lane_inputs
+
     per_lane = load_per_lane_inputs()
     try:
         normalized_path = per_lane.validate_config_path(config_text)
     except ValueError as error:
         return None, None, "invalid_path", str(error)
 
-    config_file = root / normalized_path
+    resolved_root = root.resolve()
+    config_file = resolved_root / normalized_path
     resolved_file = config_file.resolve()
-    if config_file.is_symlink() or not resolved_file.is_relative_to(root) or not config_file.is_file():
+    if config_file.is_symlink() or not resolved_file.is_relative_to(resolved_root) or not config_file.is_file():
         reason = (
             "must be a regular file, not a symlink"
             if config_file.is_symlink()

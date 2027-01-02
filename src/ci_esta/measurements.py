@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, model_validator
 
@@ -210,6 +210,7 @@ def format_operation_marker(marker: OperationMarker) -> str:
     return f"{OPERATION_MARKER_PREFIX}{marker.model_dump_json(exclude_none=True)}"
 
 
-ExecutionMeasurement = (
-    ReuseMeasurement | ShardPoolMeasurement | CacheMeasurement | ImageReuseMeasurement | CacheOperationMeasurement
-)
+ExecutionMeasurement = Annotated[
+    ReuseMeasurement | ShardPoolMeasurement | CacheMeasurement | ImageReuseMeasurement | CacheOperationMeasurement,
+    Field(discriminator="schema_version"),
+]

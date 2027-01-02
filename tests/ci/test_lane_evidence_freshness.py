@@ -1236,10 +1236,77 @@ def test_post_merge_push_reports_specific_merged_pr_skip_reason(tmp_path: Path, 
 
 @pytest.mark.parametrize(("reuse", "code"), [("false", "reuse_disabled"), ("true", "no_lanes_selected")])
 def test_early_exit_publishes_decision_without_issuing_receipt(reuse, code):
+    import hashlib
+
     result = _run_action(workspace=None, event_name="pull_request", sha="a" * 40, allow_reuse=reuse,
                          selection_keys=["tests"], selection={"tests": False},
                          selection_report={"lanes": {"tests": False}, "reason": "no affected files"})
+    expected_suffix = hashlib.sha256(json.dumps(LANES).encode("utf-8")).hexdigest()[:12]
     assert not result["reads"] and "measurement" not in result
-    assert result["outputs"]["lanes-name"] == "ci-esta-lanes-Unit-tests-1"
+    assert result["outputs"]["lanes-name"] == f"ci-esta-lanes-Unit-tests-{expected_suffix}-1"
     assert {lane["reason_code"] for lane in result["record"]["lanes"]} == {code}
     assert [lane["key"] for lane in result["record"]["lanes"]] == list(LANES)
+
+
+def test_two_resolve_lane_evidence_calls_in_one_workflow_emit_distinct_lane_artifacts_that_merge(tmp_path: Path) -> None:
+    """Two resolve-lane-evidence steps in one run produce distinct suffixed lane artifacts merged by read_lane_record."""
+    from datetime import datetime, timezone
+
+    from ci_esta.ci_observability.github import GitHubActionsClient
+    from ci_esta.ci_observability.lane_decisions import read_lane_record
+    from ci_esta.ci_observability.models import GitHubJobV1, GitHubRunV1
+    from tests.ci_observability.builders import artifact
+
+    repo, _base_sha, head_sha = _init_repo(tmp_path)
+    first = _run_action(
+        workspace=repo,
+        event_name="pull_request",
+        sha=head_sha,
+        lanes={"tests": "Test suite"},
+        allow_reuse="false",
+    )
+    second = _run_action(
+        workspace=repo,
+        event_name="pull_request",
+        sha=head_sha,
+        lanes={"contracts": "Runtime contracts"},
+        allow_reuse="false",
+    )
+
+    first_name = first["outputs"]["lanes-name"]
+    second_name = second["outputs"]["lanes-name"]
+    assert first_name != second_name
+    assert first_name.startswith("ci-esta-lanes-Unit-tests-") and first_name.endswith("-1")
+    assert second_name.startswith("ci-esta-lanes-Unit-tests-") and second_name.endswith("-1")
+
+    now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    run = GitHubRunV1(id=9999, name="Unit tests", run_attempt=1, head_sha=head_sha, created_at=now, status="completed", workflow_id=55)
+    jobs = [
+        GitHubJobV1(id=1, name="Evidence plan", run_attempt=1, status="completed", conclusion="success"),
+        GitHubJobV1(id=2, name="Test suite", run_attempt=1, status="completed", conclusion="success"),
+        GitHubJobV1(id=3, name="Runtime contracts", run_attempt=1, status="completed", conclusion="success"),
+    ]
+    payloads = {
+        11: json.dumps(first["record"]).encode("utf-8"),
+        12: json.dumps(second["record"]).encode("utf-8"),
+    }
+
+    class FakeClient(GitHubActionsClient):
+        def __init__(self) -> None:
+            self._repository = "o/r"
+
+        def artifact_snapshot(self, run_id: int):
+            return [
+                artifact(11, run_id).model_copy(update={"name": first_name}),
+                artifact(12, run_id).model_copy(update={"name": second_name}),
+            ]
+
+        def read_single_file_artifact(self, artifact_id: int) -> bytes:
+            return payloads[artifact_id]
+
+    merged = read_lane_record(FakeClient(), run, jobs, [])
+    assert merged is not None
+    assert [(lane.key, lane.job_name) for lane in merged.lanes] == [
+        ("tests", "Test suite"),
+        ("contracts", "Runtime contracts"),
+    ]

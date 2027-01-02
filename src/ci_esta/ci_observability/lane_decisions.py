@@ -1,13 +1,14 @@
 """Explanations from the planner. Only verified reuse measurements establish proof."""
 
 import re
+from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeVar
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from ci_esta.ci_observability.job_names import job_family
-from ci_esta.measurements import ReuseMeasurement
+from ci_esta.measurements import ReusedLane, ReuseMeasurement
 
 if TYPE_CHECKING:
     from ci_esta.ci_observability.github import GitHubActionsClient
@@ -75,59 +76,119 @@ def lane_jobs(name: str, jobs: Sequence[Job]) -> list[Job]:
         job for job in jobs if job.conclusion == "skipped" and name.startswith(f"{job.name} / ")]
 
 
+def _verify_lane(
+    lane: LaneDecision,
+    *,
+    repository: str,
+    run: "GitHubRunV1",
+    jobs: list["GitHubJobV1"],
+    known_jobs: set[str],
+    proof: list[ReusedLane],
+) -> LaneDecision | None:
+    # While planning, future jobs may not yet appear in GitHub's list.
+    if run.status == "completed" and job_family(lane.job_name) not in known_jobs and not lane_jobs(lane.job_name, jobs):
+        return None
+    related = [p for p in proof if p.lane == lane.key or job_family(p.job) == job_family(lane.job_name)]
+    if not lane.source:
+        return lane if not related else None
+    source = lane.source
+    base = f"https://github.com/{repository}/actions/runs/{source.run_id}"
+    if not related or any(
+        p.lane != lane.key or job_family(p.job) != job_family(lane.job_name)
+        or (p.source_run_id, p.source_attempt) != (source.run_id, source.run_attempt)
+        for p in related
+    ):
+        return None
+    urls = {f"{base}/job/{p.source_job_id}" for p in related}
+    if source.job_url not in {base, *urls}:
+        return None
+    seconds = related[0].source_seconds if len(related) == 1 else None
+    return lane.model_copy(update={
+        "source": source.model_copy(update={
+            "duration_seconds": seconds,
+            "timing_reason": None if seconds is not None else source.timing_reason or "duration_unverified",
+        })
+    })
+
+
 def read_lane_record(
     client: "GitHubActionsClient", run: "GitHubRunV1", jobs: list["GitHubJobV1"],
     measurements: list["ExecutionMeasurement"],
 ) -> LaneRecord | None:
     """Use the run artifact snapshot. A malformed explanation never invalidates a receipt."""
     workflow = re.sub(r"[^a-zA-Z0-9_.-]+", "-", run.name)
-    name = f"ci-esta-lanes-{workflow}-{run.run_attempt}"
+    name_pattern = re.compile(rf"^ci-esta-lanes-{re.escape(workflow)}(?:-[0-9a-f]{{12}})?-{run.run_attempt}$")
     try:
-        matches = [a for a in client.artifact_snapshot(run.id)
-                   if a.name == name and a.from_same_repository and a.workflow_run and a.workflow_run.id == run.id]
-        if len(matches) != 1:
+        matches = sorted(
+            (
+                a for a in client.artifact_snapshot(run.id)
+                if name_pattern.fullmatch(a.name)
+                and a.from_same_repository
+                and a.workflow_run
+                and a.workflow_run.id == run.id
+            ),
+            key=lambda a: (a.id, a.name),
+        )
+        if not matches or len({a.name for a in matches}) != len(matches):
             return None
-        record = LaneRecord.model_validate_json(client.read_single_file_artifact(matches[0].id))
-        if (record.repository, record.run_id, record.run_attempt, record.head_sha) != (
-            client.repository, run.id, run.run_attempt, run.head_sha
-        ):
-            return None
-        planners = [j for j in jobs if j.name == record.planner_job and j.run_attempt == run.run_attempt]
-        if len(planners) != 1 or planners[0].conclusion != "success":
-            return None
-        proof = [lane for item in measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
-        known_jobs = {job_family(job.name) for job in jobs if job.run_attempt == run.run_attempt}
-        accepted = []
-        for lane in record.lanes:
-            # While planning, future jobs may not yet appear in GitHub's list.
-            if run.status == "completed" and job_family(lane.job_name) not in known_jobs and not lane_jobs(lane.job_name, jobs):
+
+        valid_records: list[LaneRecord] = []
+        for item in matches:
+            try:
+                record = LaneRecord.model_validate_json(client.read_single_file_artifact(item.id))
+            except Exception as error:
+                print(f"::warning::Lane explanation {item.name} unavailable ({type(error).__name__})")
                 continue
-            related = [p for p in proof if p.lane == lane.key or job_family(p.job) == job_family(lane.job_name)]
-            if not lane.source:
-                if not related:
-                    accepted.append(lane)
-                continue
-            source = lane.source
-            base = f"https://github.com/{client.repository}/actions/runs/{source.run_id}"
-            if not related or any(
-                p.lane != lane.key or job_family(p.job) != job_family(lane.job_name)
-                or (p.source_run_id, p.source_attempt) != (source.run_id, source.run_attempt)
-                for p in related
+            if (record.repository, record.run_id, record.run_attempt, record.head_sha) != (
+                client.repository, run.id, run.run_attempt, run.head_sha
             ):
                 continue
-            urls = {f"{base}/job/{p.source_job_id}" for p in related}
-            if source.job_url not in {base, *urls}:
+            planners = [j for j in jobs if j.name == record.planner_job and j.run_attempt == run.run_attempt]
+            if len(planners) != 1 or planners[0].conclusion != "success":
                 continue
-            seconds = related[0].source_seconds if len(related) == 1 else None
-            accepted.append(lane.model_copy(update={
-                "source": source.model_copy(update={
-                    "duration_seconds": seconds,
-                    "timing_reason": None if seconds is not None else source.timing_reason or "duration_unverified",
-                })
-            }))
-        if not accepted and (record.lanes or proof):
+            valid_records.append(record)
+
+        if not valid_records:
             return None
-        return record.model_copy(update={"lanes": accepted})
+
+        key_counts = Counter(lane.key for record in valid_records for lane in record.lanes)
+        colliding_keys = {key for key, count in key_counts.items() if count > 1}
+        if colliding_keys:
+            print(
+                "::warning::Dropped colliding duplicate lane key(s) across lane explanation artifacts: "
+                f"{', '.join(sorted(colliding_keys))}"
+            )
+
+        proof = [lane for item in measurements if isinstance(item, ReuseMeasurement) for lane in item.lanes]
+        known_jobs = {job_family(job.name) for job in jobs if job.run_attempt == run.run_attempt}
+        had_declared_lanes = any(record.lanes for record in valid_records)
+        accepted: list[LaneDecision] = []
+        for record in valid_records:
+            for lane in record.lanes:
+                if lane.key in colliding_keys:
+                    continue
+                verified = _verify_lane(
+                    lane,
+                    repository=client.repository,
+                    run=run,
+                    jobs=jobs,
+                    known_jobs=known_jobs,
+                    proof=proof,
+                )
+                if verified is not None:
+                    accepted.append(verified)
+
+        if not accepted and (had_declared_lanes or proof):
+            return None
+        return LaneRecord(
+            schema=LANES_EXTENSION,
+            repository=client.repository,
+            run_id=run.id,
+            run_attempt=run.run_attempt,
+            head_sha=run.head_sha,
+            planner_job=valid_records[0].planner_job,
+            lanes=accepted,
+        )
     except Exception as error:
         print(f"::warning::Lane explanations unavailable ({type(error).__name__})")
         return None
