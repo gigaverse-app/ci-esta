@@ -7,6 +7,20 @@ explicitly declared a conditional lane unnecessary. A missing lane, string
 `"false"`, failed planner or unexpectedly skipped metadata job is not permission
 to skip work.
 
+```mermaid
+flowchart TD
+  accTitle: How the validation gate judges each job
+  accDescr: A job that succeeded is accepted. A job that failed, was cancelled or has no result is rejected. A skipped job is accepted only when a successful plan marked all of its lanes false, or when an accepted release-only waiver names it. The gate passes only if it accepts every job.
+  job{"Result of<br/>each job"}
+  job -->|"success"| ok["Accepted"]
+  job -->|"failed, cancelled<br/>or missing"| no["Rejected"]
+  job -->|"skipped"| planned{"Did a successful plan or<br/>release waiver allow it?"}
+  planned -->|"yes"| ok
+  planned -->|"no"| no
+  ok --> pass["Gate passes if<br/>every job is accepted"]
+  no --> fail["Gate fails"]
+```
+
 ```yaml
 validation-gate:
   name: Validation gate

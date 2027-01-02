@@ -201,6 +201,8 @@ with their own recorded identities. This avoids a moving meaning of "last".
 
 ```mermaid
 stateDiagram-v2
+    accTitle: States of a pull request's timing evidence
+    accDescr: An open pull request keeps working until it closes. Closing without a merge discards it. A merge seals its final head. Missing gates or invalid evidence make it ineligible. Otherwise it waits for the producer, is validated, and is published once. Repeated events change nothing.
     [*] --> Working
     Working --> Working: push / run / retry / report
     Working --> Discarded: closed without merge

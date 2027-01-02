@@ -21,7 +21,7 @@ SOURCE_URIS: dict[str, str] = {}
 ASSET_VERSIONS: dict[str, str] = {}
 # Each page's Markdown with its links rewritten for the site, published beside the page as `<page>.md`.
 RAW_PAGES: dict[str, str] = {}
-NAV_PAGES: list = []
+PAGES: list = []
 CHART = re.compile(r'<!-- chart:[\w-]+ -->\n<picture><source [^>]*srcset="([^"]+)">'
                    r'<img alt="([^"]*)" src="([^"]+)"[^>]*></picture>\n<!-- /chart -->')
 DARK_IMAGE = re.compile(r"\n!\[[^\]]*\]\([^)]*#only-dark\)(?:\{[^}]*\})?")
@@ -78,7 +78,8 @@ def on_page_markdown(markdown, page, config, files):
             paragraph = paragraph.strip()
             if paragraph and paragraph[0].isalpha():
                 summary = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", paragraph)
-                summary = re.sub(r"[`*_]", "", summary)
+                # Material writes this into an HTML attribute unescaped, where a double quote would end it.
+                summary = re.sub(r"[`*_]", "", summary).replace('"', "'")
                 page.meta["description"] = shorten(summary, 180, placeholder="…")
                 break
 
@@ -123,9 +124,9 @@ def on_page_context(context, page, config, nav):
 
 
 def llms_full(config):
-    """Every page in navigation order, as one Markdown file with absolute links."""
+    """Every page, in navigation order, as one Markdown file with absolute links."""
     parts = [f"# {config.site_name}: full documentation\n\n> {config.site_description}\n"]
-    for page in NAV_PAGES:
+    for page in PAGES:
         url = config.site_url + page.file.src_uri
 
         def absolute(link, url=url):
@@ -137,7 +138,8 @@ def llms_full(config):
 
 
 def on_nav(nav, config, files):
-    NAV_PAGES[:] = nav.pages
+    listed = nav.pages
+    PAGES[:] = listed + [file.page for file in files.documentation_pages() if file.page not in listed]
     return nav
 
 

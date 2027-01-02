@@ -9,6 +9,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+import charts
+import structured_data
+
 
 class Metadata(HTMLParser):
     def __init__(self):
@@ -18,9 +21,21 @@ class Metadata(HTMLParser):
         self.social = []
         self.social_images = []
         self.icons = []
+        self.properties = {}
+        self.title = ""
+        self.json_ld = []
+        self.images_without_alt = []
+        self._inside = ""
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
+        self._inside = "title" if tag == "title" and not self.title else ""
+        if tag == "script" and values.get("type") == "application/ld+json":
+            self._inside = "json_ld"
+        if tag == "meta" and (name := values.get("property") or values.get("name")):
+            self.properties[name] = values.get("content", "")
+        if tag == "img" and not values.get("alt"):
+            self.images_without_alt.append(values.get("src", ""))
         if tag == "link" and values.get("rel") == "canonical":
             self.canonical.append(values.get("href", ""))
         if tag == "meta" and values.get("name") == "description":
@@ -31,6 +46,15 @@ class Metadata(HTMLParser):
             self.social_images.append(values.get("content", ""))
         if tag == "meta" and values.get("property") == "og:url":
             self.social.append(values.get("content", ""))
+
+    def handle_data(self, data):
+        if self._inside == "title":
+            self.title += data
+        elif self._inside == "json_ld":
+            self.json_ld.append(data)
+
+    def handle_endtag(self, tag):
+        self._inside = ""
 
 
 # A CI-esta reference in instructions or examples names a release (`v1`, `v1.8.0`), a commit SHA or a placeholder;
@@ -53,15 +77,79 @@ def unreleased_references(root):
     return found
 
 
+def check_structured_data(page, metadata, text, site_url):
+    """Each JSON-LD block must parse, and say what the page says."""
+    documents = {}
+    for block in metadata.json_ld:
+        document = json.loads(block)
+        assert document["@context"] == "https://schema.org", f"{page}: unknown JSON-LD context"
+        documents[document["@type"]] = document
+    canonical = metadata.canonical[0]
+    if canonical == site_url:
+        assert documents.keys() == {"SoftwareApplication"}, f"{page}: unexpected JSON-LD {sorted(documents)}"
+        assert documents["SoftwareApplication"]["url"] == canonical
+        return
+    asked = structured_data.questions(text.partition("</article>")[0]) if page.parent.name == "faq" else {}
+    assert documents.keys() == {"TechArticle", "BreadcrumbList"} | ({"FAQPage"} if asked else set()), (
+        f"{page}: unexpected JSON-LD {sorted(documents)}"
+    )
+    article, trail = documents["TechArticle"], documents["BreadcrumbList"]["itemListElement"]
+    assert article["url"] == canonical and article["description"] == metadata.description[0], f"{page}: stale JSON-LD"
+    assert [item["position"] for item in trail] == list(range(1, len(trail) + 1)), f"{page}: breadcrumb order"
+    assert trail[0]["item"] == site_url and trail[-1]["item"] == canonical, f"{page}: breadcrumb ends"
+    if asked:
+        published = {item["name"]: item["acceptedAnswer"]["text"] for item in documents["FAQPage"]["mainEntity"]}
+        assert published == asked and all(published.values()), f"{page}: FAQ data differs from the page"
+
+
+def check_diagrams(page, markdown):
+    for diagram in re.findall(r"^```mermaid\n(.*?)^```", markdown, flags=re.M | re.S):
+        for label in ("accTitle", "accDescr"):
+            assert re.search(rf"^\s*{label}\s*:\s*\S", diagram, flags=re.M), f"{page}: Mermaid diagram without {label}"
+
+
+def check_llms_full(site, canonical_urls):
+    """llms-full.txt must hold every page, word for word, with links that work outside the page."""
+    def words(markdown):
+        markdown = re.sub(r"\A---\n.*?\n---\n", "", markdown, flags=re.S)
+        return re.sub(r"(\]\()[^\s)]+", r"\1", re.sub(r"<(style|svg|script)\b.*?</\1>\n?", "", markdown, flags=re.S)).strip()
+
+    text = (site / "llms-full.txt").read_text(encoding="utf-8")
+    sections = dict(re.findall(r"\n---\n\nSource: (\S+)\n\n(.*?)(?=\n---\n\nSource: |\Z)", text, flags=re.S))
+    assert sections.keys() == canonical_urls, f"llms-full.txt pages differ: {sorted(sections.keys() ^ canonical_urls)}"
+    base = min(canonical_urls, key=len)
+    for url, body in sections.items():
+        raw = (site / f"{url[len(base):].strip('/') or 'index'}.md").read_text(encoding="utf-8")
+        assert words(body) == words(raw), f"llms-full.txt differs from {url}"
+        prose = re.sub(r"^```.*?^```", "", body, flags=re.M | re.S)
+        relative = [link for link in re.findall(r"\]\(([^)\s]+)", prose) if not urlsplit(link).scheme]
+        assert not relative, f"llms-full.txt has relative links from {url}: {relative}"
+
+
+def check_robots(site, base):
+    robots = (site / "robots.txt").read_text(encoding="utf-8").splitlines()
+    assert "Disallow: /en/stable/" in robots, "robots.txt exposes the hidden copy of the site"
+    assert not any(line in ("Disallow: /", "Disallow: /en/latest/") for line in robots), "robots.txt hides the site"
+    # The file names the public site, whatever address this build is for.
+    assert "Sitemap: https://ci-esta.readthedocs.io/en/latest/sitemap.xml" in robots, "robots.txt has no sitemap"
+
+
 def main():
+    outdated = charts.stale()
+    assert not outdated, "Run python documentation/charts.py to update: " + ", ".join(outdated)
     root = Path(__file__).resolve().parents[1]
     site = root / "site"
     canonical_urls = set()
+    titles = {}
+    home = Metadata()
+    home.feed((site / "index.html").read_text(encoding="utf-8"))
+    base = home.canonical[0]
     pages = list(site.rglob("index.html"))
     assert pages, "Build the site before validating it"
     for page in pages:
         metadata = Metadata()
-        metadata.feed(page.read_text(encoding="utf-8"))
+        text = page.read_text(encoding="utf-8")
+        metadata.feed(text)
         assert len(metadata.canonical) == 1, f"{page}: expected one canonical URL"
         canonical = metadata.canonical[0]
         parsed = urlsplit(canonical)
@@ -70,6 +158,14 @@ def main():
         canonical_urls.add(canonical)
         assert metadata.description and metadata.description[0].strip(), f"{page}: missing description"
         assert metadata.social == [canonical], f"{page}: inconsistent social URL"
+        check_structured_data(page, metadata, text, base)
+        assert metadata.title not in titles, f"{page}: same title as {titles.get(metadata.title)}"
+        titles[metadata.title] = page
+        for name in ("title", "description", "image"):
+            shared = metadata.properties.get(f"og:{name}")
+            assert shared and shared == metadata.properties.get(f"twitter:{name}"), f"{page}: og:{name} and twitter:{name}"
+        assert metadata.properties["og:description"] == metadata.description[0], f"{page}: inconsistent description"
+        assert not metadata.images_without_alt, f"{page}: images without alt text {metadata.images_without_alt}"
         assert len(metadata.social_images) == 1, f"{page}: missing social image"
         image_url = urlsplit(metadata.social_images[0])
         assert image_url.scheme == "https" and image_url.netloc == parsed.netloc
@@ -104,10 +200,9 @@ def main():
     llms = (site / "llms.txt").read_text(encoding="utf-8")
     assert llms.startswith("# CI-esta\n") and "\n> " in llms and "\n## Optional\n" in llms, "malformed llms.txt"
     assert "agent-setup.md" in llms, "llms.txt does not point at the agent setup"
+    check_llms_full(site, canonical_urls)
+    check_robots(site, base)
     # Links into this site must resolve in this build; the home page's canonical URL is the site's base.
-    home = Metadata()
-    home.feed((site / "index.html").read_text(encoding="utf-8"))
-    base = home.canonical[0]
     # Agents fetch these links as written, so a `.md` path that only exists in the repository is a 404 for them.
     for source, text in (("llms.txt", llms), ("agent-setup.md", raw.read_text(encoding="utf-8"))):
         for link in re.findall(r"\]\((https://\S+?)\)", text):
@@ -124,7 +219,9 @@ def main():
         if page.parent.name in ("404", "search"):
             continue
         assert raw_page.is_file(), f"{page.relative_to(site)}: missing raw Markdown {raw_page.relative_to(site)}"
-        prose = re.sub(r"^```.*?^```", "", raw_page.read_text(encoding="utf-8"), flags=re.M | re.S)
+        markdown = raw_page.read_text(encoding="utf-8")
+        check_diagrams(raw_page.relative_to(site), markdown)
+        prose = re.sub(r"^```.*?^```", "", markdown, flags=re.M | re.S)
         for link in re.findall(r"\]\(([^)\s]+)", prose):
             parsed_link = urlsplit(link)
             if parsed_link.scheme or parsed_link.netloc or not parsed_link.path:
@@ -135,7 +232,8 @@ def main():
             )
     unreleased = unreleased_references(root)
     assert not unreleased, "Use a released CI-esta ref (@v1), not a branch:\n" + "\n".join(unreleased)
-    print(f"Validated {len(pages)} pages: canonical, descriptions, social metadata, sitemap, search, agent files, refs")
+    print(f"Validated {len(pages)} pages: canonical, descriptions, social metadata, structured data, "
+          "charts, diagrams, sitemap, robots, search, agent files, refs")
 
 
 if __name__ == "__main__":

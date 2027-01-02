@@ -206,6 +206,21 @@ requirements) keeps its existing setup steps; `astral-sh/setup-uv` with
 
 ## Choose the next improvement from the report
 
+```mermaid
+flowchart TD
+  accTitle: Choose the next CI improvement
+  accDescr: Start from the report. If installing dependencies takes the time, cache the environment. If unaffected jobs run, select lanes. If the same code runs twice, reuse passing jobs. If one shard is slowest, balance shards. Measure again after each change.
+  report["Read the report"] --> slow{"What takes the time?"}
+  slow -->|"installing dependencies"| cache["Cache the environment"]
+  slow -->|"jobs the change cannot affect"| lanes["Select lanes and tests"]
+  slow -->|"the same code again"| reuse["Reuse passing jobs"]
+  slow -->|"one slow shard"| shards["Balance shards"]
+  cache --> again["Measure again"]
+  lanes --> again
+  reuse --> again
+  shards --> again
+```
+
 - Unaffected tests start services: [select complete lanes](https://github.com/gigaverse-app/pytest-selective/blob/main/docs/ci.md#select-whole-ci-lanes).
 - Identical declared work already passed: [reuse completion evidence](evidence-reuse.md), including independently passing jobs from partly failed workflows.
 - One shard dominates: [copy the complete shard example](../examples/pytest-shards/README.md). Choose runner capacity separately from process count.
