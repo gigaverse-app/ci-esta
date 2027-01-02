@@ -195,7 +195,7 @@ structured decision and logs one summary line per lane without extra API calls:
   (such as `expired_candidates`, `receipt_mismatch`, `contradicted_pr_evidence`,
   `contradicted_default_branch`, `revoked_by_older_rerun`, `unverified_pr_ownership`,
   `fork_pull_request`, `non_branch_push`, `rerun_attempt`, `api_limit_exceeded`,
-  `rate_limited`, `job_inspection_limit`, or `inputs_mismatch_local`). Runs whose
+  `permission_denied`, `rate_limited`, `job_inspection_limit`, or `inputs_mismatch_local`). Runs whose
   jobs were not fetched (for example expired candidates) are explicitly marked
   uninspected rather than claiming a receipt or ownership mismatch.
 

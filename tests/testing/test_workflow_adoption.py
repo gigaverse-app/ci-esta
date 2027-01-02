@@ -415,3 +415,14 @@ def test_check_workflow_rejects_implicit_success_behind_skip_tolerant_ancestor(t
     document["jobs"]["unit"]["if"] = "${{ !cancelled() && fromJSON(needs.select-tests.outputs.lanes).unit }}"
     workflow.write_text(yaml.safe_dump(document, sort_keys=False))
     assert "contracts passed" in check(workflow, lane_file)
+
+
+def test_check_workflow_rejects_resolve_lane_evidence_missing_checks_read(tmp_path):
+    """INVARIANT: check-workflow rejects resolve-lane-evidence jobs whose explicit permissions omit checks: read."""
+    workflow = reuse_workflow(["ubuntu-latest", "windows-latest"], ALL_KEYS)
+    workflow["permissions"] = {"actions": "read", "contents": "read"}
+    with pytest.raises(ValueError, match=r"select-tests \(missing: checks: read\)"):
+        check_reuse(tmp_path, workflow)
+
+    workflow["permissions"]["checks"] = "read"
+    check_reuse(tmp_path, workflow)

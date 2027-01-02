@@ -1,4 +1,5 @@
 const {evidenceSearch} = require('../resolve-incremental-pr-base/search.cjs');
+const {classifyApiError} = require('./decisions.cjs');
 const {execFileSync} = require('node:child_process');
 const path = require('node:path');
 
@@ -52,8 +53,18 @@ async function mergedPullRequest({github, context, sha, branch, attempt, core, e
     }
     return report('unmerged_pr', `associated PR for ${shortSha} is not merged`);
   } catch (error) {
-    core.warning(`Merged PR evidence unavailable: ${error.message}; execute fresh validation.`);
-    return report('merged_pr_api_error', `merged PR lookup failed (${error.message})`);
+    const code = classifyApiError(error, 'merged_pr_api_error');
+    core.warning(
+      code === 'permission_denied'
+        ? `Merged PR evidence permission denied (${error.message}); grant 'pull-requests: read' and 'actions: read'. Execute fresh validation.`
+        : `Merged PR evidence unavailable: ${error.message}; execute fresh validation.`,
+    );
+    return report(
+      code,
+      code === 'permission_denied'
+        ? `merged PR lookup permission denied (grant 'pull-requests: read' and 'actions: read'): ${error.message}`
+        : `merged PR lookup failed (${error.message})`,
+    );
   }
 }
 

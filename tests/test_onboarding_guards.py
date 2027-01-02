@@ -31,8 +31,16 @@ def _reuse_after_merge_workflow(
     workflow_permissions: object = "OMIT",
     job_permissions: object = "OMIT",
     reuse_after_merge: object = "true",
+    allow_reuse: object = "OMIT",
     uses: str = "gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1",
 ) -> dict:
+    evidence_with: dict = {
+        "lanes": '{"tests":"Tests"}',
+        "input-paths": '["src","tests"]',
+        "reuse-after-merge": reuse_after_merge,
+    }
+    if allow_reuse != "OMIT":
+        evidence_with["allow-reuse"] = allow_reuse
     plan_job: dict = {
         "runs-on": "ubuntu-latest",
         "outputs": {"receipt": "${{ steps.evidence.outputs.receipt }}"},
@@ -45,11 +53,7 @@ def _reuse_after_merge_workflow(
             {
                 "id": "evidence",
                 "uses": uses,
-                "with": {
-                    "lanes": '{"tests":"Tests"}',
-                    "input-paths": '["src","tests"]',
-                    "reuse-after-merge": reuse_after_merge,
-                },
+                "with": evidence_with,
             },
         ],
     }
@@ -96,19 +100,31 @@ def _reuse_after_merge_workflow(
     ("workflow_permissions", "job_permissions", "expected_missing"),
     [
         # Shared example: job-level explicit permissions missing pull-requests (403 on commits/{sha}/pulls)
-        ("OMIT", {"actions": "read", "contents": "read"}, ["pull-requests: read"]),
+        ("OMIT", {"actions": "read", "checks": "read", "contents": "read"}, ["pull-requests: read"]),
+        # Workflow-level explicit permissions missing checks: read (403 on checks.listForRef)
+        ({"actions": "read", "contents": "read", "pull-requests": "read"}, "OMIT", ["checks: read"]),
         # Workflow-level explicit permissions missing pull-requests
-        ({"actions": "read", "contents": "read"}, "OMIT", ["pull-requests: read"]),
+        ({"actions": "read", "checks": "read", "contents": "read"}, "OMIT", ["pull-requests: read"]),
         # Workflow-level explicit permissions missing actions
-        ({"pull-requests": "read", "contents": "read"}, "OMIT", ["actions: read"]),
+        ({"checks": "read", "pull-requests": "read", "contents": "read"}, "OMIT", ["actions: read"]),
         # Job-level permissions completely replace workflow-level permissions
-        ({"actions": "read", "pull-requests": "read"}, {"actions": "read", "contents": "read"}, ["pull-requests: read"]),
+        (
+            {"actions": "read", "checks": "read", "pull-requests": "read"},
+            {"actions": "read", "checks": "read", "contents": "read"},
+            ["pull-requests: read"],
+        ),
+        (
+            {"actions": "read", "checks": "read", "pull-requests": "read"},
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+            ["checks: read"],
+        ),
         # Workflow permissions: {} denies all scopes
-        ({}, "OMIT", ["actions: read", "pull-requests: read"]),
+        ({}, "OMIT", ["actions: read", "checks: read", "pull-requests: read"]),
         # Job permissions: {} overrides workflow read-all
-        ("read-all", {}, ["actions: read", "pull-requests: read"]),
+        ("read-all", {}, ["actions: read", "checks: read", "pull-requests: read"]),
         # Explicit 'none' does not satisfy read
-        ("OMIT", {"actions": "read", "pull-requests": "none"}, ["pull-requests: read"]),
+        ("OMIT", {"actions": "read", "checks": "read", "pull-requests": "none"}, ["pull-requests: read"]),
+        ("OMIT", {"actions": "read", "checks": "none", "pull-requests": "read"}, ["checks: read"]),
     ],
 )
 def test_reuse_after_merge_flags_missing_explicit_permissions(
@@ -117,7 +133,7 @@ def test_reuse_after_merge_flags_missing_explicit_permissions(
     job_permissions: object,
     expected_missing: list[str],
 ) -> None:
-    """INVARIANT: reuse-after-merge: 'true' with explicit permissions omitting actions/pull-requests is flagged."""
+    """INVARIANT: reuse-after-merge: 'true' with explicit permissions omitting actions/checks/pull-requests is flagged."""
     doc = _reuse_after_merge_workflow(
         workflow_permissions=workflow_permissions,
         job_permissions=job_permissions,
@@ -131,28 +147,66 @@ def test_reuse_after_merge_flags_missing_explicit_permissions(
     for scope in expected_missing:
         assert scope in matches[0].advice
 
-    with pytest.raises(ValueError, match="reuse-after-merge: 'true' is missing required permissions"):
+    with pytest.raises(ValueError, match="resolve-lane-evidence is missing required permissions"):
         check(workflow, None, tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("workflow_permissions", "job_permissions", "reuse_after_merge"),
+    ("workflow_permissions", "job_permissions", "expected_missing"),
     [
-        # Control: job-level grants both
-        ("OMIT", {"actions": "read", "contents": "read", "pull-requests": "read"}, "true"),
-        # Control: workflow-level grants both with no job override
-        ({"actions": "read", "pull-requests": "read"}, "OMIT", "true"),
+        # PR-only resolve-lane-evidence omitting checks: read
+        ({"actions": "read", "contents": "read"}, "OMIT", ["checks: read"]),
+        # PR-only resolve-lane-evidence omitting actions: read and checks: read
+        ({"contents": "read"}, "OMIT", ["actions: read", "checks: read"]),
+        # Job-level permissions override drops checks: read
+        ({"actions": "read", "checks": "read"}, {"actions": "read", "contents": "read"}, ["checks: read"]),
+    ],
+)
+def test_resolve_lane_evidence_without_after_merge_flags_missing_actions_or_checks_read(
+    tmp_path: Path,
+    workflow_permissions: object,
+    job_permissions: object,
+    expected_missing: list[str],
+) -> None:
+    """INVARIANT: any active resolve-lane-evidence job with explicit permissions needs actions: read and checks: read."""
+    doc = _reuse_after_merge_workflow(
+        workflow_permissions=workflow_permissions,
+        job_permissions=job_permissions,
+        reuse_after_merge="false",
+    )
+    workflow = _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
+
+    report = inspect_adoption(tmp_path)
+    matches = [item for item in report.suggestions if item.id == "resolve-lane-evidence-permissions"]
+    assert len(matches) == 1
+    assert "pull-requests: read" not in matches[0].advice
+    for scope in expected_missing:
+        assert scope in matches[0].advice
+
+    with pytest.raises(ValueError, match="resolve-lane-evidence is missing required permissions"):
+        check(workflow, None, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("workflow_permissions", "job_permissions", "reuse_after_merge", "allow_reuse"),
+    [
+        # Control: job-level grants all three
+        ("OMIT", {"actions": "read", "checks": "read", "contents": "read", "pull-requests": "read"}, "true", "OMIT"),
+        # Control: workflow-level grants all three with no job override
+        ({"actions": "read", "checks": "read", "pull-requests": "read"}, "OMIT", "true", "OMIT"),
         # Control: write satisfies read
-        ("OMIT", {"actions": "write", "pull-requests": "write"}, "true"),
-        # Control: job-level grants both even when workflow has permissions: {}
-        ({}, {"actions": "read", "pull-requests": "read"}, "true"),
-        # Control: read-all and write-all satisfy both
-        ("read-all", "OMIT", "true"),
-        ("write-all", "OMIT", "true"),
+        ("OMIT", {"actions": "write", "checks": "write", "pull-requests": "write"}, "true", "OMIT"),
+        # Control: job-level grants all three even when workflow has permissions: {}
+        ({}, {"actions": "read", "checks": "read", "pull-requests": "read"}, "true", "OMIT"),
+        # Control: read-all and write-all satisfy all scopes
+        ("read-all", "OMIT", "true", "OMIT"),
+        ("write-all", "OMIT", "true", "OMIT"),
         # Control: both omitted -> default GitHub token permissions apply
-        ("OMIT", "OMIT", "true"),
-        # Control: reuse-after-merge disabled -> restricted permissions are fine
-        ({"contents": "read"}, "OMIT", "false"),
+        ("OMIT", "OMIT", "true", "OMIT"),
+        # Control: reuse-after-merge disabled needs actions+checks, not pull-requests
+        ({"actions": "read", "checks": "read", "contents": "read"}, "OMIT", "false", "OMIT"),
+        # Control: allow-reuse: 'false' makes zero API calls so restricted permissions are fine
+        ({"contents": "read"}, "OMIT", "false", "false"),
     ],
 )
 def test_reuse_after_merge_accepts_valid_or_default_permissions(
@@ -160,22 +214,26 @@ def test_reuse_after_merge_accepts_valid_or_default_permissions(
     workflow_permissions: object,
     job_permissions: object,
     reuse_after_merge: object,
+    allow_reuse: object,
 ) -> None:
     doc = _reuse_after_merge_workflow(
         workflow_permissions=workflow_permissions,
         job_permissions=job_permissions,
         reuse_after_merge=reuse_after_merge,
+        allow_reuse=allow_reuse,
     )
     workflow = _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
 
     report = inspect_adoption(tmp_path)
-    assert "reuse-after-merge-permissions" not in {item.id for item in report.suggestions}
+    suggestion_ids = {item.id for item in report.suggestions}
+    assert "reuse-after-merge-permissions" not in suggestion_ids
+    assert "resolve-lane-evidence-permissions" not in suggestion_ids
     assert "every job reaches the gate" in check(workflow, None, tmp_path)
 
 
 def test_reuse_after_merge_boolean_true_is_also_checked(tmp_path: Path) -> None:
     doc = _reuse_after_merge_workflow(
-        job_permissions={"actions": "read", "contents": "read"},
+        job_permissions={"actions": "read", "checks": "read", "contents": "read"},
         reuse_after_merge=True,
     )
     workflow = _write(tmp_path, ".github/workflows/ci.yml", yaml.safe_dump(doc, sort_keys=False))
@@ -187,12 +245,12 @@ def test_reuse_after_merge_boolean_true_is_also_checked(tmp_path: Path) -> None:
 
 def test_reuse_after_merge_flags_only_offending_job_when_multiple_jobs_call_action(tmp_path: Path) -> None:
     doc = _reuse_after_merge_workflow(
-        workflow_permissions={"actions": "read", "pull-requests": "read"},
+        workflow_permissions={"actions": "read", "checks": "read", "pull-requests": "read"},
         job_permissions="OMIT",
     )
     doc["jobs"]["bad-plan"] = {
         "runs-on": "ubuntu-latest",
-        "permissions": {"actions": "read", "contents": "read"},
+        "permissions": {"actions": "read", "checks": "read", "contents": "read"},
         "steps": [
             {
                 "uses": "gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1",
@@ -567,6 +625,7 @@ name: CI
 on: [pull_request, push]
 permissions:
   actions: read
+  checks: read
   contents: read
   pull-requests: read
 jobs:

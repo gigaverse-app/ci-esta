@@ -50,6 +50,7 @@ PROG = "ci-esta check-repo"
 #: Broken wiring adoption suggestion IDs that always fail `check-repo`.
 BLOCKING_ADOPTION_IDS: frozenset[str] = frozenset(
     {
+        "resolve-lane-evidence-permissions",
         "reuse-after-merge-permissions",
         "sticky-permissions",
         "sticky-concurrency",

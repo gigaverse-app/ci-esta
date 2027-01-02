@@ -209,6 +209,7 @@ def _render_evidence_reuse(lanes: dict[str, str]) -> str:
     lines = [
         "permissions:",
         "  actions: read",
+        "  checks: read",
         "  contents: read",
         "  pull-requests: read",
         "",

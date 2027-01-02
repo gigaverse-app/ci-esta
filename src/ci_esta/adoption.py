@@ -63,7 +63,8 @@ JUDGES_RESULTS = re.compile(r"needs\.(?:\*|[\w-]+)\.result|toJSON\(\s*needs\s*\)
 # Planners whose output decides which entries share a runner; a matrix read from one is already packed.
 PACKING_ACTIONS = ("gigaverse-app/ci-esta/actions/plan-runner-pools", "gigaverse-app/ci-esta/actions/plan-pytest-shards")
 SHA_REF = re.compile(r"@[0-9a-f]{40}$")
-_REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS = {"actions": "read", "pull-requests": "read"}
+_RESOLVE_LANE_EVIDENCE_REQUIRED_PERMISSIONS = {"actions": "read", "checks": "read"}
+_REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS = {"actions": "read", "checks": "read", "pull-requests": "read"}
 _STICKY_REQUIRED_PERMISSIONS = {"pull-requests": "write", "actions": "read", "contents": "read"}
 _ADMISSION_GUARD_TOKENS = (".outputs.reused", ".outputs.lanes", ".outputs.admitted-lanes", ".outputs.matrix")
 # A matrix expression in runs-on (e.g. `${{ matrix.os }}`) targets distinct runners and cannot be packed onto one.
@@ -71,42 +72,81 @@ _MATRIX_RUNS_ON = re.compile(r"\$\{\{[^}]*\bmatrix(?:\.|\[)", re.IGNORECASE)
 _PYTHON_SELECTION_TRIGGERS = frozenset({"pull_request", "push"})
 
 
-def find_reuse_after_merge_permission_gaps(workflow: dict[object, object]) -> list[tuple[str, list[str]]]:
-    """Return ``(job_id, missing_scopes)`` for jobs calling ``resolve-lane-evidence`` with
-    ``reuse-after-merge: 'true'`` whose explicit ``permissions:`` omit ``actions: read`` or
-    ``pull-requests: read``.
+@dataclass(frozen=True)
+class EvidencePermissionGap:
+    """Missing read scopes on a job calling ``resolve-lane-evidence`` with explicit ``permissions:``."""
+
+    job_id: str
+    missing: list[str]
+    uses_after_merge: bool
+
+
+def find_resolve_lane_evidence_permission_gaps(workflow: dict[object, object]) -> list[EvidencePermissionGap]:
+    """Return permission gaps for jobs calling ``resolve-lane-evidence`` whose explicit ``permissions:``
+    omit ``actions: read`` or ``checks: read`` (plus ``pull-requests: read`` when ``reuse-after-merge: 'true'``
+    or ``reuse-version-only-release: 'true'``).
+
+    Steps with static ``allow-reuse: 'false'`` make no GitHub API calls and are skipped.
     """
     raw_jobs = workflow.get("jobs")
     if not isinstance(raw_jobs, dict):
         return []
-    gaps: list[tuple[str, list[str]]] = []
+    gaps: list[EvidencePermissionGap] = []
     for job_id, job in raw_jobs.items():
         if not isinstance(job, dict):
             continue
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
-        uses_after_merge = any(
-            isinstance(step, dict)
-            and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
-            and isinstance(step.get("with"), dict)
-            and str(step["with"].get("reuse-after-merge", "")).strip().lower() == "true"
+        active_steps = [
+            step
             for step in steps
-        )
-        if not uses_after_merge:
+            if isinstance(step, dict)
+            and is_ci_esta_action(step.get("uses"), "resolve-lane-evidence")
+            and not (
+                isinstance(step.get("with"), dict)
+                and str(step["with"].get("allow-reuse", "")).strip().lower() == "false"
+            )
+        ]
+        if not active_steps:
             continue
+        uses_after_merge = any(
+            isinstance(step.get("with"), dict)
+            and (
+                str(step["with"].get("reuse-after-merge", "")).strip().lower() == "true"
+                or str(step["with"].get("reuse-version-only-release", "")).strip().lower() == "true"
+            )
+            for step in active_steps
+        )
+        required = (
+            _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS
+            if uses_after_merge
+            else _RESOLVE_LANE_EVIDENCE_REQUIRED_PERMISSIONS
+        )
         missing = [
             scope
             for scope, _ in missing_job_permissions(
                 workflow,
                 job,
-                _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS,
+                required,
                 default_grants_all=True,
             )
         ]
         if missing:
-            gaps.append((str(job_id), missing))
+            gaps.append(EvidencePermissionGap(job_id=str(job_id), missing=missing, uses_after_merge=uses_after_merge))
     return gaps
+
+
+def find_reuse_after_merge_permission_gaps(workflow: dict[object, object]) -> list[tuple[str, list[str]]]:
+    """Return ``(job_id, missing_scopes)`` for jobs calling ``resolve-lane-evidence`` with
+    ``reuse-after-merge: 'true'`` whose explicit ``permissions:`` omit required read scopes
+    (``actions: read``, ``checks: read``, or ``pull-requests: read``).
+    """
+    return [
+        (gap.job_id, gap.missing)
+        for gap in find_resolve_lane_evidence_permission_gaps(workflow)
+        if gap.uses_after_merge
+    ]
 
 
 def _service_descriptions(services: object) -> list[str]:
@@ -207,6 +247,9 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     ),
     "sticky-permissions": SuggestionMeta(
         "high", "Sticky PR reporter lacks required workflow permissions", "ci-esta init observer"
+    ),
+    "resolve-lane-evidence-permissions": SuggestionMeta(
+        "high", "resolve-lane-evidence lacks required read permissions", "ci-esta add evidence-reuse"
     ),
     "reuse-after-merge-permissions": SuggestionMeta(
         "high", "reuse-after-merge lacks required read permissions", "ci-esta add evidence-reuse"
@@ -497,20 +540,33 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
                         "`contents: read`, or set `post-sticky: 'false'`."
                     ),
                 ))
-    for job_id, missing in find_reuse_after_merge_permission_gaps(raw):
-        scopes = ", ".join(f"`{scope}: read`" for scope in missing)
-        provider_findings.append(Suggestion(
-            id="reuse-after-merge-permissions",
-            evidence=[source],
-            guide=REUSE_GUIDE,
-            advice=(
-                f"{source}: job '{job_id}' calls resolve-lane-evidence with `reuse-after-merge: 'true'` "
-                f"without {scopes} in its effective `permissions:` (job-level `permissions:` replaces "
-                "workflow-level `permissions:`). Without `pull-requests: read` and `actions: read`, "
-                "merged-PR discovery fails with 403 on `commits/{sha}/pulls` or workflow run lookups "
-                "and reruns every lane."
-            ),
-        ))
+    for gap in find_resolve_lane_evidence_permission_gaps(raw):
+        scopes = ", ".join(f"`{scope}: read`" for scope in gap.missing)
+        if gap.uses_after_merge:
+            provider_findings.append(Suggestion(
+                id="reuse-after-merge-permissions",
+                evidence=[source],
+                guide=REUSE_GUIDE,
+                advice=(
+                    f"{source}: job '{gap.job_id}' calls resolve-lane-evidence with `reuse-after-merge: 'true'` "
+                    f"without {scopes} in its effective `permissions:` (job-level `permissions:` replaces "
+                    "workflow-level `permissions:`). Grant `actions: read`, `checks: read`, and "
+                    "`pull-requests: read` — without them, workflow-run, `checks.listForRef`, or "
+                    "`commits/{sha}/pulls` discovery fails with 403 (`permission_denied`) and reruns every lane."
+                ),
+            ))
+        else:
+            provider_findings.append(Suggestion(
+                id="resolve-lane-evidence-permissions",
+                evidence=[source],
+                guide=REUSE_GUIDE,
+                advice=(
+                    f"{source}: job '{gap.job_id}' calls resolve-lane-evidence without {scopes} in its "
+                    "effective `permissions:` (job-level `permissions:` replaces workflow-level `permissions:`). "
+                    "Grant `actions: read` and `checks: read` — without them, workflow-run or "
+                    "`checks.listForRef` discovery fails with 403 (`permission_denied`) and reruns every lane."
+                ),
+            ))
     summary = WorkflowSummary(source=source, name=parsed.name or source, triggers=triggers, jobs=jobs)
     if summary.gates:
         reached = prerequisites({job.id: job.needs for job in jobs}, [gate.id for gate in summary.gates])
