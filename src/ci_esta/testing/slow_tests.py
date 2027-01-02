@@ -10,8 +10,10 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from ci_esta.testing.junit import BUN_SUFFIXES, PYTEST_SUFFIXES, _local_name, _parse_junit, _testcase_file_path
+from ci_esta.testing.junit import _local_name, _parse_junit
+from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.terminal_text import printable
+from ci_esta.testing.timing_history import owner
 
 MIN_SHARE = 0.01
 MIN_SECONDS = 1.0
@@ -113,7 +115,17 @@ def _counted_cases(path: Path, working_directory: Path, files: dict[tuple, str |
             left_out["untimed"] += 1
         else:
             if (source := (classname, case.get("file"))) not in files:  # the lookup touches the disk
-                files[source] = _testcase_file_path(case, working_directory, PYTEST_SUFFIXES + BUN_SUFFIXES)
+                # Resolve explicit non-Python file declarations (Bun) before dotted classname
+                # lookups (pytest) so a Bun describe block cannot collide with a Python module,
+                # while pytest inherited-class tests (whose `file` is `.py`) still resolve via pytest.
+                files[source] = next(
+                    (
+                        resolved
+                        for name in ("bun", "pytest")
+                        if (resolved := DIALECTS[name].test_file(case, working_directory)) is not None
+                    ),
+                    None,
+                )
             counted.append(((files[source], classname, name), seconds))
     return counted
 
@@ -188,7 +200,7 @@ def _review_setup(pytest_outputs: list[Path], limit: int) -> SetupReport:
     phases: defaultdict[str, list[tuple[str, str, float]]] = defaultdict(list)
     for ((node, phase), _), seconds in _averages(times for times, _ in outputs).items():
         if phase != "call" and round(seconds, 3) >= MIN_SETUP_SECONDS:
-            phases[node.partition("::")[0]].append((node, phase, seconds))
+            phases[owner(node)].append((node, phase, seconds))
     files = [_setup_time(file, costly) for file, costly in phases.items()]
     rows = sorted((file for file in files if file.repeated_seconds >= MIN_SECONDS),
                   key=lambda file: (-file.repeated_seconds, file.name))

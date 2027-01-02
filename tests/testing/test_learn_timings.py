@@ -10,6 +10,7 @@ import pytest
 
 from ci_esta.testing.cli import main
 from ci_esta.testing.junit import learn_junit_timings
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect
 from ci_esta.testing.timing_feedback import main as feedback
 
 
@@ -131,3 +132,57 @@ def test_action_glob_retains_source_reports_and_writes_summary(tmp_path, monkeyp
     assert json.loads(Path("durations.json").read_text()) == {"test_ok.py": 2}
     assert Path("junit-1.xml").exists()
     assert "Learned 1 test-file costs" in Path("summary.md").read_text()
+
+
+def test_learn_junit_timings_learns_bun_reports_with_bun_dialect(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/a.test.ts").write_text("", encoding="utf-8")
+    (tmp_path / "src/b.test.tsx").write_text("", encoding="utf-8")
+    # Also place a Python module matching a Bun describe block name to prove BunDialect ignores classname.
+    (tmp_path / "Cart.py").write_text("", encoding="utf-8")
+    report = tmp_path / "bun-junit.xml"
+    report.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="5" failures="0">
+  <testsuite name="src/a.test.ts" file="src/a.test.ts" tests="3" failures="0">
+    <testcase name="first" classname="Cart" time="0.4" file="src/a.test.ts" line="2" />
+    <testcase name="second" classname="Cart" time="0.6" file="src/a.test.ts" line="5" />
+    <testcase name="skip" classname="Cart" time="0.0" file="src/a.test.ts" line="9"><skipped /></testcase>
+  </testsuite>
+  <testsuite name="src/b.test.tsx" file="src/b.test.tsx" tests="2" failures="0">
+    <testcase name="renders" classname="" time="1.25" file="src/b.test.tsx" line="2" />
+    <testcase name="escapes" classname="" time="0.5" file="../outside.test.ts" line="3" />
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+
+    learned = learn_junit_timings([report], tmp_path, dialect=DIALECTS["bun"])
+
+    assert learned.durations == {"src/a.test.ts": pytest.approx(1.0), "src/b.test.tsx": pytest.approx(1.25)}
+    assert learned.skipped_cases == 1
+    assert learned.unmapped_cases == 1
+
+
+def test_learn_junit_timings_accepts_custom_report_dialect_and_enforces_path_safety(tmp_path):
+    # Real cargo-nextest reports omit `file` and put binary_id in `classname`.
+    binary_map = {"pkg::integration": "tests/integration.rs", "pkg::bad": "-option.rs"}
+    nextest_like = ReportDialect("nextest-like", (".rs",), lambda case, _repo: binary_map.get(case.get("classname", "")))
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/integration.rs").write_text("", encoding="utf-8")
+    (tmp_path / "-option.rs").write_text("", encoding="utf-8")
+    report = tmp_path / "nextest.xml"
+    report.write_text(
+        '<testsuites><testsuite name="pkg::integration" tests="2" failures="0">'
+        '<testcase name="mod::works" classname="pkg::integration" time="2.5" />'
+        '<testcase name="mod::bad" classname="pkg::bad" time="1.0" />'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+
+    learned = learn_junit_timings([report], tmp_path, dialect=nextest_like)
+
+    assert learned.durations == {"tests/integration.rs": pytest.approx(2.5)}
+    assert learned.unmapped_cases == 1

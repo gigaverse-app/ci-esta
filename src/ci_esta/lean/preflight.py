@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 
 from selective_deps import dependency_edges, file_of, is_declaration
 
-from ci_esta.git import git
+from ci_esta.git import committed_changes, git
 from ci_esta.lean.retry import components, declared_roots, spell
 
 DOCS = {
@@ -141,7 +141,7 @@ def plan(repo, base, head, lean, previous_failures=()):
     base, head = (
         git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip() for ref in (base, head)
     )
-    changed = names(git(repo, "diff", "--name-only", "--no-renames", "-z", base, head, "--"))
+    changed = {change.path for change in committed_changes(repo, base, head)}
     if not changed and not previous_failures:
         return {"mode": "none", "changed": sorted(changed), "modules": [], "retry_command": [], "command": []}
     with tempfile.TemporaryDirectory() as directory:

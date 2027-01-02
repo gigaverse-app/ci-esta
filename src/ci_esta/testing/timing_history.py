@@ -22,6 +22,11 @@ class Observation:
     stamp: str
 
 
+def owner(node: str) -> str:
+    """The complete test file that owns a recorded timing node."""
+    return node.split("::", 1)[0]
+
+
 def merge_observations(observations: dict[str, Observation], values: dict[str, float], stamp: str) -> int:
     """Update complete observed files, preserving unobserved files and newer stamps.
 
@@ -32,9 +37,9 @@ def merge_observations(observations: dict[str, Observation], values: dict[str, f
     existing: dict[str, list[str]] = {}
     incoming: dict[str, dict[str, float]] = {}
     for node in observations:
-        existing.setdefault(node.split("::", 1)[0], []).append(node)
+        existing.setdefault(owner(node), []).append(node)
     for node, seconds in values.items():
-        incoming.setdefault(node.split("::", 1)[0], {})[node] = seconds
+        incoming.setdefault(owner(node), {})[node] = seconds
     changed = 0
     for file, measured in incoming.items():
         previous = existing.get(file, [])
@@ -61,12 +66,12 @@ def load_observations(
     """
     loaded = {node: Observation(**value) for node, value in state.get("observations", {}).items()}
     removed: dict[str, str] = dict(state.get("removed_files", {}))
-    for file in {node.split("::", 1)[0] for node in loaded}:
+    for file in {owner(node) for node in loaded}:
         if file in tracked:
             removed.pop(file, None)
         else:
             removed.setdefault(file, now.isoformat())
     expired = {file for file, since in removed.items() if now - datetime.fromisoformat(since) > REMOVED_FILE_RETENTION}
-    observations = {node: value for node, value in loaded.items() if node.split("::", 1)[0] not in expired}
-    still_known = {node.split("::", 1)[0] for node in observations}
+    observations = {node: value for node, value in loaded.items() if owner(node) not in expired}
+    still_known = {owner(node) for node in observations}
     return observations, {file: since for file, since in removed.items() if file in still_known}

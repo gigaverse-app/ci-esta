@@ -598,3 +598,34 @@ def test_real_pytest_output_is_understood(checkout):
     assert reviewed.setup.complete is True
     assert reviewed.setup.whole_run.tests == 2
     assert reviewed.setup.whole_run.repeated_seconds >= 0.11
+
+
+def test_review_slow_tests_attributes_bun_case_to_ts_file_even_when_python_module_collides(checkout):
+    (checkout / "src").mkdir()
+    (checkout / "src/a.test.ts").write_text("", encoding="utf-8")
+    (checkout / "Cart.py").write_text("", encoding="utf-8")
+    (checkout / "tests").mkdir(exist_ok=True)
+    (checkout / "tests/test_inherited.py").write_text("", encoding="utf-8")
+
+    bun_report = checkout / "bun.xml"
+    bun_report.write_text(
+        '<testsuites><testsuite name="src/a.test.ts" tests="1" failures="0">'
+        '<testcase name="adds" classname="Cart" file="src/a.test.ts" time="2.0" />'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    reviewed_bun = review_slow_tests([bun_report], [])
+    assert [row.name for row in reviewed_bun.files.rows] == ["src/a.test.ts"]
+
+    # Control: pytest inherited-class case whose `file` points to site-packages `.py`
+    # still resolves to the in-workspace module named by `classname`.
+    py_report = checkout / "py.xml"
+    py_report.write_text(
+        '<testsuites><testsuite name="pytest" tests="1" failures="0">'
+        '<testcase name="test_it" classname="tests.test_inherited.SubTest" '
+        'file="/usr/lib/python3.14/site-packages/lib/base.py" time="2.0" />'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    reviewed_py = review_slow_tests([py_report], [])
+    assert [row.name for row in reviewed_py.files.rows] == ["tests/test_inherited.py"]

@@ -19,7 +19,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from ci_esta.git import tracked_files
 from ci_esta.testing.junit import LearnedTimings, learn_junit_timings, write_learned_timings
 from ci_esta.testing.persistence import write_atomic_text
-from ci_esta.testing.timing_history import Observation, load_observations, merge_observations
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect, get_dialect
+from ci_esta.testing.timing_history import Observation, load_observations, merge_observations, owner
 
 
 def observation_stamp(observed_at: datetime, run_id: int = 0, attempt: int = 0) -> str:
@@ -48,6 +49,7 @@ class TimingHistory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal[1] = 1
     key: str = Field(min_length=1)
+    dialect: str = Field(default="pytest", min_length=1)
     observations: dict[str, Observation] = Field(default_factory=dict)
     inventory_stamp: str = ""
     inventory_at: AwareDatetime = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -62,6 +64,7 @@ class TimingHistory(BaseModel):
 
     @model_validator(mode="after")
     def valid_measurements(self) -> Self:
+        get_dialect(self.dialect)
         for name, value in self.observations.items():
             if not name or not math.isfinite(value.seconds) or value.seconds < 0 or not value.stamp:
                 raise ValueError("history requires named, finite nonnegative, stamped observations")
@@ -72,7 +75,7 @@ class TimingHistory(BaseModel):
         # does not measure the file and its previous observations have expired.
         for file in self.tracked_files:
             self.removed_files.pop(file, None)
-        for file in {node.split("::", 1)[0] for node in self.observations}:
+        for file in {owner(node) for node in self.observations}:
             if file not in self.tracked_files:
                 self.removed_files.setdefault(file, self.inventory_at)
         self.observations, _ = load_observations(
@@ -84,7 +87,7 @@ class TimingHistory(BaseModel):
     def export(self, output: Path) -> None:
         durations: dict[str, float] = {}
         for node, value in self.observations.items():
-            file = node.split("::", 1)[0]
+            file = owner(node)
             durations[file] = durations.get(file, 0) + value.seconds
         write_learned_timings(LearnedTimings(durations=durations, unmapped_cases=0, skipped_cases=0), output)
 
@@ -93,6 +96,8 @@ def combine_histories(states: list[TimingHistory], key: str, now: datetime) -> T
     """Reconcile independent writers using the shared complete-file merge contract."""
     if any(state.key != key for state in states):
         raise ValueError("history key mismatch; use a separate history path for each environment")
+    if len({state.dialect for state in states}) > 1:
+        raise ValueError("history dialect mismatch; keep separate history keys for different runners")
     if not states:
         return TimingHistory(key=key)
     latest = max(states, key=lambda state: state.inventory_stamp)
@@ -120,7 +125,7 @@ def _reconcile_removals(states: list[TimingHistory]) -> dict[str, datetime]:
     ordered = sorted(states, key=lambda state: state.inventory_stamp)
     last_present = {file: state for state in ordered for file in state.tracked_files}
     known = set().union(*(state.removed_files.keys() for state in states))
-    known.update(node.split("::", 1)[0] for state in states for node in state.observations)
+    known.update(owner(node) for state in states for node in state.observations)
     removed: dict[str, datetime] = {}
     for state in ordered:
         for file in known - state.tracked_files:
@@ -136,28 +141,43 @@ def _reconcile_removals(states: list[TimingHistory]) -> dict[str, datetime]:
     return removed
 
 
-def tracked_python_files(working_directory: Path, inventory: Path | None = None) -> set[str]:
-    """Inventory the entire checkout, independently of the selected test subset."""
+def tracked_test_files(
+    working_directory: Path,
+    dialect: ReportDialect,
+    inventory: Path | None = None,
+) -> set[str]:
+    """Inventory the entire checkout for a runner dialect, independently of the selected subset."""
     if inventory is not None:
         return {line.strip() for line in inventory.read_text().splitlines() if line.strip()}
-    return set(tracked_files(working_directory, "*.py"))
+    return set(tracked_files(working_directory, *dialect.pathspecs))
+
+
+def tracked_python_files(working_directory: Path, inventory: Path | None = None) -> set[str]:
+    """Inventory the entire checkout, independently of the selected test subset."""
+    return tracked_test_files(working_directory, DIALECTS["pytest"], inventory)
 
 
 def write_history(state: TimingHistory, path: Path) -> None:
     write_atomic_text(state.model_dump_json(indent=2) + "\n", path)
 
 
-def learn_complete_files(reports: list[Path], complete_files: bool, working_directory: Path = Path(".")) -> LearnedTimings:
+def learn_complete_files(
+    reports: list[Path],
+    complete_files: bool,
+    working_directory: Path = Path("."),
+    *,
+    dialect: ReportDialect = DIALECTS["pytest"],
+) -> LearnedTimings:
     if not complete_files:
         raise ValueError("retention requires --complete-files; partial cases within a file cannot replace its cost")
-    return learn_junit_timings(reports, working_directory)
+    return learn_junit_timings(reports, working_directory, dialect=dialect)
 
 
 def learn_with_history(
     reports: list[Path], *, history: Path, key: str, output: Path,
     complete_files: bool, observed_at: datetime, working_directory: Path = Path("."),
     inventory: Path | None = None, snapshots: Sequence[TimingHistory] = (),
-    run_id: int = 0, attempt: int = 0,
+    run_id: int = 0, attempt: int = 0, dialect: ReportDialect = DIALECTS["pytest"],
 ) -> LearnedTimings:
     """Validate before mutation; retain untouched files and reject stale observations.
 
@@ -165,8 +185,8 @@ def learn_with_history(
 to each observed file in this lane. JUnit alone cannot prove absence of -k/-m
 or node-level selection. Different fixed marker lanes require different keys.
     """
-    learned = learn_complete_files(reports, complete_files, working_directory)
-    tracked = tracked_python_files(working_directory, inventory)
+    learned = learn_complete_files(reports, complete_files, working_directory, dialect=dialect)
+    tracked = tracked_test_files(working_directory, dialect, inventory)
     stamp = observation_stamp(observed_at, run_id, attempt)
     history.parent.mkdir(parents=True, exist_ok=True)
     if history.resolve() == output.resolve():
@@ -179,6 +199,9 @@ or node-level selection. Different fixed marker lanes require different keys.
             states.append(TimingHistory.model_validate_json(history.read_bytes()))
         now = datetime.now(timezone.utc)
         state = combine_histories(states, key, now)
+        if states and state.dialect != dialect.name:
+            raise ValueError("history dialect mismatch; keep separate history keys for different runners")
+        state.dialect = dialect.name
         if stamp > state.inventory_stamp:
             state.inventory_stamp = stamp
             state.inventory_at = observed_at

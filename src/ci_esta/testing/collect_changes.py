@@ -13,6 +13,16 @@ def read_paths(path: str) -> tuple[str, ...] | None:
     return tuple(file.read_text(encoding="utf-8").splitlines()) if path and file.is_file() else None
 
 
+def _serialize_paths(paths: tuple[str, ...] | None) -> str | None:
+    """Serialize paths as lines only when `str.splitlines()` recovers the exact tuple."""
+    if paths is None:
+        return None
+    # Enforcement point: newline-delimited handoff files cannot represent embedded line
+    # separators (`\n`, `\r`, U+2028, etc.); drop the file so selection falls back conservatively.
+    serialized = "".join(value + "\n" for value in paths)
+    return serialized if tuple(serialized.splitlines()) == paths else None
+
+
 def main() -> None:
     env = os.environ
     try:
@@ -38,19 +48,22 @@ def main() -> None:
         failures=failures,
         complete_paths=read_paths("complete-pr-paths.txt"),
     )
-    for name, item in (("changed-files.txt", result.primary), ("alternate-changed-files.txt", result.alternate)):
+    primary_text = _serialize_paths(result.primary.paths)
+    alternate_text = _serialize_paths(result.alternate.paths) if result.alternate is not None else None
+    for name, text in (("changed-files.txt", primary_text), ("alternate-changed-files.txt", alternate_text)):
         path = Path(name)
         path.unlink(missing_ok=True)
-        if item is not None and item.paths is not None:
-            path.write_text("".join(value + "\n" for value in item.paths), encoding="utf-8")
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
     Path("changed-files.tmp").unlink(missing_ok=True)
     print(f"::notice::{result.primary.reason}")
-    if result.primary.paths is None:
+    if primary_text is None:
         print("::warning::Complete change evidence unavailable; selector will run the full suite")
+    alternate_base = result.alternate.base if result.alternate else ""
     with Path(env["GITHUB_OUTPUT"]).open("a") as output:
         output.write(
             f"base={result.primary.base}\nreused-failures={str(result.reused_failures).lower()}\n"
-            f"alternate-base={result.alternate.base if result.alternate else ''}\n"
+            f"alternate-base={alternate_base}\n"
         )
 
 

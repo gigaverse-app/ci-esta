@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from ci_esta.testing.canary_action import CanaryConfig, build_canary, main
+from ci_esta.testing.report_dialects import DIALECTS, ReportDialect, safe_relative_test_path
 
 
 def _write_reports(root: Path) -> None:
@@ -253,3 +254,40 @@ def test_bun_reports_name_their_failed_files_only_when_asked(tmp_path: Path, tes
     assert result.selected_files == expected
     # pytest mode never turns a TypeScript path into a pytest argument: it counts the case as unresolvable.
     assert result.invalid_path_count == (0 if test_files == "bun" else 1)
+
+
+def test_canary_config_rejects_unknown_dialect_and_uses_registered_dialects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="unknown report dialect"):
+        CanaryConfig(
+            artifact_directory=tmp_path,
+            junit_pattern="junit-*.xml",
+            shard_count=1,
+            output=tmp_path / "out.txt",
+            test_files="nonexistent-runner",
+        )
+
+    custom = ReportDialect(
+        "custom-rs",
+        (".rs",),
+        lambda case, _repo: safe_relative_test_path(case.get("file"), (".rs",)),
+    )
+    monkeypatch.setitem(DIALECTS, "custom-rs", custom)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/smoke.rs").touch()
+    (tmp_path / "junit-group-1.xml").write_text(
+        '<testsuite><testcase file="tests/smoke.rs" name="fails"><failure /></testcase></testsuite>'
+    )
+    result = build_canary(
+        CanaryConfig(
+            artifact_directory=tmp_path,
+            junit_pattern="junit-*.xml",
+            shard_count=1,
+            output=tmp_path / "canary.txt",
+            working_directory=tmp_path,
+            test_files="custom-rs",
+        )
+    )
+    assert result.selected_files == ["tests/smoke.rs"]
+    assert result.artifacts_complete is True

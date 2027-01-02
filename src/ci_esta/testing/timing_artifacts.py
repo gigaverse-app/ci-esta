@@ -14,7 +14,7 @@ import httpx
 from ci_esta.ci_observability.github import GitHubActionsClient
 from ci_esta.github_outputs import append_outputs
 from ci_esta.testing.automatic_timings import learn_merged_observations
-from ci_esta.testing.timing_history import Observation
+from ci_esta.testing.timing_history import Observation, owner
 from ci_esta.testing.timing_store import TimingHistory, combine_histories
 
 
@@ -94,9 +94,9 @@ def restore() -> None:
             # A committed seed remains useful for files never measured by this
             # history. Replace all nodes of observed files, never add their cost twice.
             seed = json.loads(output.read_text(encoding="utf-8"))
-            measured = {node.split("::", 1)[0] for node in state.observations}
+            measured = {owner(node) for node in state.observations}
             for node, seconds in seed.items():
-                if node.split("::", 1)[0] not in measured:
+                if owner(node) not in measured:
                     state.observations[node] = Observation(float(seconds), "seed")
             state = TimingHistory.model_validate(state.model_dump())
         if has_history or not output.exists():

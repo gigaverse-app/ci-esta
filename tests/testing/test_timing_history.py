@@ -11,7 +11,14 @@ from ci_esta.testing.timing_history import (
     Observation,
     load_observations,
     merge_observations,
+    owner,
 )
+
+
+def test_owner_extracts_complete_unit_before_node_separator() -> None:
+    assert owner("tests/test_a.py::TestCase::test_one") == "tests/test_a.py"
+    assert owner("tests/test_a.py") == "tests/test_a.py"
+    assert owner("crates/app/tests/it.rs::mod::test_fn") == "crates/app/tests/it.rs"
 
 REMOVED_AT = datetime(2026, 10, 8, 23, 4, tzinfo=timezone.utc)
 

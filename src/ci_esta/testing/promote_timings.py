@@ -20,8 +20,9 @@ from ci_esta.testing.merged_pr_timings import (
     PromotionPolicy,
     publish_promotion,
 )
+from ci_esta.testing.report_dialects import get_dialect
 from ci_esta.testing.timing_artifacts import action_histories, artifact_name, github_client, history_branch
-from ci_esta.testing.timing_store import combine_histories, observation_stamp, tracked_python_files, write_history
+from ci_esta.testing.timing_store import combine_histories, observation_stamp, tracked_test_files, write_history
 
 
 def _stage_sources(
@@ -108,7 +109,7 @@ def main() -> None:
             if stamp > state.inventory_stamp:
                 state.inventory_stamp = stamp
                 state.inventory_at = run.created_at
-                state.tracked_files = tracked_python_files(Path("."))
+                state.tracked_files = tracked_test_files(Path("."), get_dialect(state.dialect))
             state.producer_run_id = run.id
             state.producer_attempt = run.run_attempt
             state.expire(now)
