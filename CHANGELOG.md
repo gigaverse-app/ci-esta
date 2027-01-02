@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.57.0](https://github.com/gigaverse-app/ci-esta/compare/v1.56.0...v1.57.0) (2027-01-02)
+
+
+### Features
+
+* **adoption,check-repo:** detect shell type=gha Docker cache and reuse-after-merge cache starvation ([#430](https://github.com/gigaverse-app/ci-esta/issues/430)) ([f44f9cb](https://github.com/gigaverse-app/ci-esta/commit/f44f9cbae70882a74ba83d68aa153c2b775bc4d5))
+* **cargo:** add Cargo and cargo-nextest test selection, sharding, and lane planning ([#432](https://github.com/gigaverse-app/ci-esta/issues/432)) ([1ec30cf](https://github.com/gigaverse-app/ci-esta/commit/1ec30cf961cc972026f89b05de61ec29c0a5eb56))
+* **cargo:** add cargo-declarations audit CLI and Rust adoption guides ([#434](https://github.com/gigaverse-app/ci-esta/issues/434)) ([f837795](https://github.com/gigaverse-app/ci-esta/commit/f83779542fa4e9c6b5c83edc582d5134c2e5fae6))
+* **planning:** do not classify non-Python packaging jobs as Python wheel builds ([#433](https://github.com/gigaverse-app/ci-esta/issues/433)) ([2f8b208](https://github.com/gigaverse-app/ci-esta/commit/2f8b208d93bdfbe238f4357ca6df72884541512a))
+* **selection:** unify git diff reading, report dialects, and shard scheduling ([#427](https://github.com/gigaverse-app/ci-esta/issues/427)) ([7c87f08](https://github.com/gigaverse-app/ci-esta/commit/7c87f08731e29787ec320bc4d010e8b4b2ddae96))
+
 ## [1.56.0](https://github.com/gigaverse-app/ci-esta/compare/v1.55.0...v1.56.0) (2027-01-02)
 
 
