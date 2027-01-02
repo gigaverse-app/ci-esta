@@ -36,7 +36,7 @@ class CanaryConfig(BaseModel):
     output: Path
     max_files: int = DEFAULT_CANARY_MAX_FILES
     working_directory: Path = Path(".")
-    #: Which runner wrote the reports: registered ReportDialect name (for example "pytest" or "bun").
+    #: Which runner wrote the reports: registered ReportDialect name (for example "pytest", "bun", or "nextest").
     test_files: str = "pytest"
 
     @model_validator(mode="after")

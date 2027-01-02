@@ -15,6 +15,7 @@ from ci_esta.testing.bun.execution import report_context, run_bun_tests, write_j
 from ci_esta.testing.bun.models import BunExecution, ReportContext, RunRequest, SelectionRequest
 from ci_esta.testing.bun.report import work_selection_report
 from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, read_test_selection, safe_path
+from ci_esta.testing.native.selection import read_previous_failures
 
 LEGACY_POLICY_WARNING = (
     "::warning title=CI-esta legacy Bun policy::The policy input and its reviewedReaders hashes are deprecated. "
@@ -35,17 +36,9 @@ def request_from_env() -> RunRequest:
         shards=int(os.environ.get("BUN_TEST_SHARDS") or "1"),
         preloads=json.loads(os.environ.get("BUN_TEST_PRELOADS") or "[]"),
         timing_history=os.environ.get("BUN_TEST_TIMING_HISTORY") or None,
-        previous_failures=_previous_failures(os.environ.get("BUN_TEST_PREVIOUS_FAILURES") or ""),
+        previous_failures=read_previous_failures(os.environ.get("BUN_TEST_PREVIOUS_FAILURES") or ""),
         stop_on_previous_failure=(os.environ.get("BUN_TEST_STOP_ON_PREVIOUS_FAILURE") or "true") == "true",
     )
-
-
-def _previous_failures(path: str) -> list[str]:
-    """Paths from a newline-delimited file; a missing file means no evidence, never an error."""
-    if not path or not Path(path).is_file():
-        return []
-    return [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines()
-            if line.strip() and safe_path(line.strip())]
 
 
 class CommandInput(BaseModel):

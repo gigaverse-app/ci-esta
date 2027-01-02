@@ -43,6 +43,19 @@ def test_diagnostics_contract_detects_pytest_dependency(tmp_path: Path, forbidde
     )
     assert expected in result.stdout
     assert "Native selection core remains independent of language adapters and pytest KEPT" in result.stdout
+    assert "Cargo adapter remains independent of Bun adapter KEPT" in result.stdout
+    assert "Bun adapter remains independent of Cargo adapter KEPT" in result.stdout
+
+
+def test_cargo_bun_independence_contract_detects_cross_import(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    shutil.copytree(root / "src/ci_esta", tmp_path / "ci_esta", ignore=shutil.ignore_patterns("__pycache__"))
+    with (tmp_path / "ci_esta/testing/cargo/__init__.py").open("a", encoding="utf-8") as output:
+        output.write("\nimport ci_esta.testing.bun\n")
+    result = _run_import_linter(tmp_path, root)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cargo adapter remains independent of Bun adapter BROKEN" in result.stdout
+    assert "ci_esta.testing.cargo -> ci_esta.testing.bun" in result.stdout
 
 
 def test_native_core_contract_detects_bun_dependency(tmp_path: Path) -> None:

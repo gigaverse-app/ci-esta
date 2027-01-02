@@ -1,0 +1,142 @@
+name: Run Cargo affected tests
+description: Run Cargo workspace tests via cargo-nextest with conservative selection, failure canary, sharding, doctests, and execution evidence. Requires cargo and cargo-nextest installed.
+inputs:
+  manifest-path:
+    description: Repository-relative path to Cargo.toml.
+    default: 'Cargo.toml'
+  base:
+    description: >-
+      Exact comparison commit. After plan-work, pass its selection-base output.
+      For a previous tested merge, supply its commit and validated-head. An empty base or missing history runs the full workspace.
+    default: ${{ github.event.pull_request.base.sha || github.event.before }}
+  validated-head:
+    description: Optional proven PR head, which must be the comparison merge's second parent and an ancestor of the current checkout.
+    default: ''
+  full:
+    description: 'auto keeps PR/push reruns selective and runs full for manual/scheduled/release checkpoints or test:full. Override with true or false.'
+    default: 'auto'
+  profile:
+    description: Base cargo-nextest profile to inherit from (.config/nextest.toml). Defaults to 'default'.
+    default: 'default'
+  selector:
+    description: 'Dependency graph precision: auto (use cargo-selective if installed, else package graph), package, or module (require cargo-selective).'
+    default: 'auto'
+  compile-scope:
+    description: 'affected passes -p <affected_pkg> on scoped runs to skip compiling untouched crates; workspace compiles --workspace while filtering tests.'
+    default: 'affected'
+  cargo-selective:
+    description: Executable name or repo-relative path for cargo-selective.
+    default: 'cargo-selective'
+  nextest-args:
+    description: JSON array of extra cargo-nextest arguments.
+    default: '[]'
+  cargo-args:
+    description: JSON array of extra Cargo build/test arguments (ignored in archive mode).
+    default: '[]'
+  shards:
+    description: Number of duration-balanced shards to split tests across.
+    default: '1'
+  shard-index:
+    description: Optional 1-indexed shard to run (for matrix jobs). Omit to run all shards sequentially.
+    default: ''
+  shard-plan:
+    description: Optional path to shard-plan.json emitted by plan-cargo-shards. Executes that exact pre-planned shard without recomputing partitions.
+    default: ''
+  archive-file:
+    description: Optional prebuilt cargo-nextest archive (.tar.zst). Omits Cargo build flags and passes --workspace-remap and --extract-to.
+    default: ''
+  extract-to:
+    description: >-
+      Optional extraction directory for --archive-file (defaults to <output-directory>/nextest-extracted).
+      Pass github.workspace for repositories baking env!("CARGO_BIN_EXE_*") or insta env!("CARGO_MANIFEST_DIR").
+    default: ''
+  timing-history:
+    description: Optional retained TimingHistory JSON outside the checkout. Used only to balance shards; successful runs update it.
+    default: ''
+  previous-failures:
+    description: >-
+      Newline-delimited Cargo target root files that failed in the previous run, for example from
+      resolve-previous-failures (with test-files: nextest). They run first even when unaffected.
+    required: false
+    default: ''
+  stop-on-previous-failure:
+    description: >-
+      'true' (default) stops after the previous-failures batch when it fails again: a fast answer,
+      recorded as an incomplete run and never as a pass. 'false' runs every batch regardless.
+    required: false
+    default: 'true'
+  doctests:
+    description: "'true' also runs cargo test --doc for affected doctest-enabled library packages and emits a second WorkDecisionV1."
+    default: 'false'
+  always-run-targets:
+    description: JSON array of repository-relative Cargo target root files that always execute on scoped runs.
+    default: '[]'
+  output-directory:
+    description: Fresh output directory outside tracked inputs.
+    default: '${{ runner.temp }}/cargo-test-selection'
+outputs:
+  python-path:
+    description: Python module search path for this pinned toolkit.
+    value: ${{ steps.run.outputs.python-path }}
+  mode:
+    description: full, scoped or none. This is selection intent, never a completion receipt.
+    value: ${{ steps.run.outputs.mode }}
+  fallback:
+    description: Whether uncertain selection forced the full workspace.
+    value: ${{ steps.run.outputs.fallback }}
+  selected-packages:
+    description: JSON array of selected Cargo package names.
+    value: ${{ steps.run.outputs.selected-packages }}
+  doctest-packages:
+    description: JSON array of Cargo package names executed with cargo test --doc.
+    value: ${{ steps.run.outputs.doctest-packages }}
+  exit-code:
+    description: Process exit code of the Cargo test run (non-zero on test failure, doctest failure, or incomplete execution).
+    value: ${{ steps.run.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - name: Discover caller uv
+      id: caller-uv
+      shell: bash
+      run: |
+        if uv_path=$(type -P uv) && [ -x "$uv_path" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: ${{ steps.caller-uv.outputs.available != 'true' }}
+      uses: astral-sh/setup-uv@v10.0.1
+      with:
+        enable-cache: false
+    - id: run
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        CARGO_TEST_MANIFEST_PATH: ${{ inputs.manifest-path }}
+        CARGO_TEST_BASE: ${{ inputs.base }}
+        CARGO_TEST_VALIDATED_HEAD: ${{ inputs.validated-head }}
+        CARGO_TEST_FULL: ${{ inputs.full }}
+        CARGO_TEST_PROFILE: ${{ inputs.profile }}
+        CARGO_TEST_SELECTOR: ${{ inputs.selector }}
+        CARGO_TEST_COMPILE_SCOPE: ${{ inputs.compile-scope }}
+        CARGO_SELECTIVE: ${{ inputs.cargo-selective }}
+        CARGO_NEXTEST_ARGS: ${{ inputs.nextest-args }}
+        CARGO_ARGS: ${{ inputs.cargo-args }}
+        CARGO_TEST_SHARDS: ${{ inputs.shards }}
+        CARGO_TEST_SHARD_INDEX: ${{ inputs.shard-index }}
+        CARGO_TEST_SHARD_PLAN: ${{ inputs.shard-plan }}
+        CARGO_TEST_ARCHIVE_FILE: ${{ inputs.archive-file }}
+        CARGO_TEST_EXTRACT_TO: ${{ inputs.extract-to }}
+        CARGO_TEST_TIMING_HISTORY: ${{ inputs.timing-history }}
+        CARGO_TEST_PREVIOUS_FAILURES: ${{ inputs.previous-failures }}
+        CARGO_TEST_STOP_ON_PREVIOUS_FAILURE: ${{ inputs.stop-on-previous-failure }}
+        CARGO_TEST_DOCTESTS: ${{ inputs.doctests }}
+        CARGO_TEST_ALWAYS_RUN: ${{ inputs.always-run-targets }}
+        CARGO_TEST_OUTPUT: ${{ inputs.output-directory }}
+      run: |
+        export PYTHONPATH="$SHARED_ACTION_PATH/../../src"
+        CI_ESTA_PYTHON=$(bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" --prepare)
+        echo "CI_ESTA_PYTHON=$CI_ESTA_PYTHON" >> "$GITHUB_ENV"
+        echo "python-path=$PYTHONPATH" >> "$GITHUB_OUTPUT"
+        "$CI_ESTA_PYTHON" -m ci_esta.testing.cargo.cli run

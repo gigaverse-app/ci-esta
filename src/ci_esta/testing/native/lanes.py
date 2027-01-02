@@ -120,9 +120,12 @@ def native_lane_reasons(
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = f"full-suite fallback: {label} {runner.graph_kind} unavailable: {failure(error)}"
         return {name: [reason] for name in (lanes if unclaimed else runner_lanes)}
-    # WorkflowGraph already evaluated these downstream workflows. A test or setup unit
-    # can still read their YAML, so keep the complete change set for dependency edges.
-    if unknown := unexplained_inputs(changed - (downstream_workflows or set()), graph, file_set, runner.can_ignore):
+    # WorkflowGraph already evaluated these downstream workflows, and lane_deleted already
+    # attributed deleted test units to their owning lanes. A test or setup unit can still
+    # read workflow YAML, so keep the complete change set for dependency edges.
+    accounted_deleted = {path for paths in lane_deleted.values() for path in paths}
+    unexplained_candidates = changed - (downstream_workflows or set()) - accounted_deleted
+    if unknown := unexplained_inputs(unexplained_candidates, graph, file_set, runner.can_ignore):
         reason = f"full-suite fallback: undeclared non-import input: {unknown[0]}"
         return {name: [reason] for name in (lanes if unclaimed else runner_lanes)}
     setup_changed = any(deps & changed for deps in graph.setup.values()) if present else False

@@ -50,6 +50,27 @@ def safe_path(value: str) -> bool:
     )
 
 
+def read_previous_failures(path: str) -> list[str]:
+    """Read newline-delimited safe test paths from `path`; a missing file means no evidence."""
+    if not path or not Path(path).is_file():
+        return []
+    return [
+        line.strip()
+        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        if line.strip() and safe_path(line.strip())
+    ]
+
+
+def resolve_timing_history(path: str | None, repo: Path) -> Path | None:
+    """Resolve an optional timing-history path and reject paths inside `repo`."""
+    if not path:
+        return None
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to(repo.resolve()):
+        raise ValueError("Timing history must be outside the checkout")
+    return resolved
+
+
 def proven_changes(
     repo: Path,
     base: str,

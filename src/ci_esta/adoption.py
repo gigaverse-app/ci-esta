@@ -46,8 +46,11 @@ REUSE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/evidence-reuse/"
 OBSERVABILITY_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/github-actions-observability/"
 WASTE_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/workflow-waste/"
 FAILED_FIRST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/failed-first/"
+RUST_GUIDE = "https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection/"
 PYTHON_TESTS = re.compile(r"\b(pytest|tox|nox)(?:\s|$)")
 BUN_TESTS = re.compile(r"\bbun\s+test\b")
+CARGO_TEST = re.compile(r"\bcargo\s+test\b(?![^;&|\n]*--doc(?:\s|$))")
+CARGO_NEXTEST = re.compile(r"\bcargo\s+nextest\b")
 # Words a shell or a wrapper program puts in front of the command it runs, as in `if ! nice lake build`.
 COMMAND_PREFIXES = frozenset({"!", "{", "if", "then", "elif", "else", "while", "until", "do",
                               "time", "exec", "command", "env", "nice", "nohup", "sudo", "timeout"})
@@ -59,13 +62,19 @@ LAKE_VALUE_OPTIONS = frozenset({"-d", "--dir", "-f", "--file", "-K", "--packages
 # The Lean community's standard action, which GitHub resolves whatever the letter case.
 LEAN_ACTION = "leanprover/lean-action"
 BUN_RUNNER = "gigaverse-app/ci-esta/actions/run-bun-tests"
+CARGO_RUNNER = "gigaverse-app/ci-esta/actions/run-cargo-tests"
+RUST_CACHE_ACTIONS = ("swatinem/rust-cache", "mozilla-actions/sccache-action")
 # Jobs that still run after a failed prerequisite; a gate reached only through one can miss that failure.
 RUNS_AFTER_FAILURE = re.compile(r"always\(\)|!\s*cancelled\(\)|failure\(\)")
 GATE_ACTIONS = ("re-actors/alls-green", "gigaverse-app/ci-esta/actions/validation-gate")
 #: An expression that reads prerequisites' outcomes: what makes a job a gate rather than ordered work.
 JUDGES_RESULTS = re.compile(r"needs\.(?:\*|[\w-]+)\.result|toJSON\(\s*needs\s*\)")
 # Planners whose output decides which entries share a runner; a matrix read from one is already packed.
-PACKING_ACTIONS = ("gigaverse-app/ci-esta/actions/plan-runner-pools", "gigaverse-app/ci-esta/actions/plan-pytest-shards")
+PACKING_ACTIONS = (
+    "gigaverse-app/ci-esta/actions/plan-runner-pools",
+    "gigaverse-app/ci-esta/actions/plan-pytest-shards",
+    "gigaverse-app/ci-esta/actions/plan-cargo-shards",
+)
 SHA_REF = re.compile(r"@[0-9a-f]{40}$")
 _RESOLVE_LANE_EVIDENCE_REQUIRED_PERMISSIONS = {"actions": "read", "checks": "read"}
 _REUSE_AFTER_MERGE_REQUIRED_PERMISSIONS = {"actions": "read", "checks": "read", "pull-requests": "read"}
@@ -451,6 +460,9 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     "release-refresh-timing": SuggestionMeta("high", "Release Please refresh races with main CI"),
     "python-selection": SuggestionMeta("medium", "Python tests run without affected-test selection"),
     "bun-reporting": SuggestionMeta("medium", "Bun tests run without CI-esta selection/reporting"),
+    "cargo-nextest": SuggestionMeta("medium", "Cargo tests run without cargo-nextest"),
+    "cargo-selection": SuggestionMeta("medium", "Cargo tests run without CI-esta selection/reporting"),
+    "rust-cache": SuggestionMeta("medium", "Cargo workflow runs without Swatinem/rust-cache"),
     "failed-first": SuggestionMeta("low", "Previous failures are not re-run first"),
     "matrix-setup": SuggestionMeta("medium", "Matrix jobs may repeat setup across runners"),
     "checkpoint-policy": SuggestionMeta(
@@ -647,6 +659,9 @@ def _summarize(source: str, parsed: _Source, raw: dict) -> tuple[WorkflowSummary
         commands = [command for step in job.steps if step.run for command in PYTHON_TESTS.findall(step.run)]
         commands += ["bun test" for step in job.steps
                      if BUN_TESTS.search(step.run) or step.uses.split("@", 1)[0] == BUN_RUNNER]
+        commands += ["cargo nextest" for step in job.steps
+                     if CARGO_NEXTEST.search(step.run) or step.uses.split("@", 1)[0] == CARGO_RUNNER]
+        commands += ["cargo test" for step in job.steps if CARGO_TEST.search(step.run)]
         commands += ["lake build" for step in job.steps if _runs_lake_build(step.run) or _lean_action_builds(step)]
         aggregates = any(step.uses.startswith(GATE_ACTIONS) for step in job.steps)
         after_failure = bool(RUNS_AFTER_FAILURE.search(str(job.condition or "")))
@@ -827,7 +842,7 @@ def _inventory(root: Path) -> tuple[AdoptionReport, list[tuple[str, str]], list[
     if not report.files:
         report.limitations.append("No .github/workflows/*.yml or *.yaml files found")
     report.project_files = [
-        name for name in ("uv.lock", "tox.ini", "noxfile.py", "pyproject.toml", "package.json", "bun.lock")
+        name for name in ("uv.lock", "tox.ini", "noxfile.py", "pyproject.toml", "package.json", "bun.lock", "Cargo.toml", "Cargo.lock")
         if (root / name).is_file()
     ]
     return report, commands, job_steps, [*provider_findings, *waste]
@@ -935,11 +950,15 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     file_selectors = uses("gigaverse-app/pytest-selective", "gigaverse-app/pytest-selective/actions/test-impact",
                           "gigaverse-app/ci-esta/actions/test-impact")
     selectors = [*file_selectors, *uses("gigaverse-app/pytest-selective/actions/plan-lanes")]
-    copied = [item.source for item in [*selectors, *ci("run-bun-tests")] if "github." in str(item.inputs.get("full", ""))]
+    copied = [item.source for item in [*selectors, *ci("run-bun-tests", "run-cargo-tests")] if "github." in str(item.inputs.get("full", ""))]
     if copied:
         advise("checkpoint-policy", "Review the copied full-run policy. Prefer the selector's auto default when equivalent; preserve coverage or manual-experiment overrides.", copied)
     python = [path for path, command in commands if PYTHON_TESTS.search(command)]
     bun = [path for path, command in commands if BUN_TESTS.search(command)]
+    cargo_test = [path for path, command in commands if CARGO_TEST.search(command)]
+    cargo_nextest = [path for path, command in commands if CARGO_NEXTEST.search(command)]
+    cargo_runs = ci("run-cargo-tests")
+    cargo_sources = sorted(set([*cargo_test, *cargo_nextest]))
     # plan-work is CI-esta's own lane selector, with the same `lanes` output as plan-lanes. It selects the
     # jobs of the workflow that calls it, so the pytest runs of other workflows are still unselected.
     planned = {item.source for item in ci("plan-work")}
@@ -956,20 +975,39 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     ]
     if unselected and not selectors:
         advise("python-selection", "No shared Python selector call found. Consider file selection before collection or whole-lane selection before provisioning services; inspect existing scripts first. Measure first: selection pays only when tests, not setup, dominate the critical path.", unselected)
-    runners = [path for path, command in commands if PYTHON_TESTS.search(command) or BUN_TESTS.search(command)]
+    runners = [path for path, command in commands if PYTHON_TESTS.search(command) or BUN_TESTS.search(command) or CARGO_TEST.search(command) or CARGO_NEXTEST.search(command)]
     bun_runs = ci("run-bun-tests")
-    if runners or bun_runs:
+    native_runs = [*bun_runs, *cargo_runs]
+    if runners or native_runs:
         recheck = ci("resolve-previous-failures", "pytest-failure-canary")
-        unfed = [item.source for item in bun_runs if not item.inputs.get("previous-failures")]
+        unfed = [item.source for item in native_runs if not item.inputs.get("previous-failures")]
         if not recheck or unfed:
             advise("failed-first", "Re-run what failed last time first: resolve-previous-failures reads the "
-                   "previous failed run's JUnit, and run-bun-tests `previous-failures` (or the pytest canary) "
+                   "previous failed run's JUnit, and run-bun-tests / run-cargo-tests `previous-failures` (or the pytest canary) "
                    "re-checks those files before everything else, even when the next push does not reach them. "
                    "A still-red PR answers in one small batch instead of a full run. To opt out, record the "
                    "decision in .github/ci-esta-reviewed.yaml.",
-                   unfed or [item.source for item in bun_runs] or runners, FAILED_FIRST_GUIDE)
+                   unfed or [item.source for item in native_runs] or runners, FAILED_FIRST_GUIDE)
     if bun and not ci("run-bun-tests", "report-bun-tests"):
         advise("bun-reporting", "Consider run-bun-tests for selection and evidence, or report-bun-tests around an existing executor. Keep the project's Bun runner and policy.", bun)
+    if cargo_test and not cargo_nextest and not cargo_runs:
+        advise("cargo-nextest", "Rust tests run with plain `cargo test`. Consider `cargo-nextest` for per-test JUnit reporting, faster parallel execution, and duration-balanced sharding.", cargo_test, RUST_GUIDE)
+    if cargo_sources and not cargo_runs:
+        advise("cargo-selection", "Consider `gigaverse-app/ci-esta/actions/run-cargo-tests@v1` with optional `cargo-selective` for module-level Rust test selection, compile-scope narrowing (`-p`), and execution evidence.", cargo_sources, RUST_GUIDE)
+    if cargo_sources or cargo_runs:
+        has_rust_cache = any(
+            item.uses.split("@", 1)[0].lower() in RUST_CACHE_ACTIONS
+            or (
+                item.uses.split("@", 1)[0].lower() == "actions/cache"
+                and any(
+                    token in str(item.inputs.get("path", "")).lower()
+                    for token in (".cargo", "target", "cargo", "rust")
+                )
+            )
+            for item in report.actions
+        )
+        if not has_rust_cache:
+            advise("rust-cache", "Cargo workflow runs without a Rust build cache. Consider `Swatinem/rust-cache@v2` to avoid recompiling dependencies on every run.", cargo_sources or [item.source for item in cargo_runs], RUST_GUIDE)
     for flow in report.workflows:
         by_id = {job.id: job for job in flow.jobs}
         # A gate that judges through artifacts or reports cannot be fixed by `needs`; only result readers can.
@@ -1050,6 +1088,9 @@ def inspect(root: Path, *, ignore: set[str] | None = None) -> AdoptionReport:
     if any(item.inputs.get("timing-history") for item in ci("run-bun-tests")):
         bun_history = "Bun timing-history configured; verify persistence and successful-only writers"
         report.retention = bun_history if report.retention == NO_RETENTION else f"{report.retention}; {bun_history}"
+    if any(item.inputs.get("timing-history") for item in ci("run-cargo-tests", "plan-cargo-shards")):
+        cargo_history = "Cargo timing-history configured; verify persistence and successful-only writers"
+        report.retention = cargo_history if report.retention == NO_RETENTION else f"{report.retention}; {cargo_history}"
     enforcers = sorted({path for path, command in commands if "zizmor" in command}
                        | {item.source for item in uses("zizmorcore/zizmor-action")}
                        | {name for name in (".pre-commit-config.yaml",)

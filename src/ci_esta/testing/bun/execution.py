@@ -18,7 +18,7 @@ from ci_esta.testing.bun.selection import plan_affected_tests, read_inventory, r
 from ci_esta.testing.junit import plan_failure_canary
 from ci_esta.testing.native.report import report_context as report_context
 from ci_esta.testing.native.report import write_json as write_json
-from ci_esta.testing.native.selection import admit_failed_tests
+from ci_esta.testing.native.selection import admit_failed_tests, resolve_timing_history
 from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.scheduling import balanced_batches
 
@@ -85,9 +85,7 @@ def run_bun_tests(request: RunRequest) -> BunExecution:
     for path in request.preloads:
         if not safe_path(path) or not (request.cwd / path).is_file():
             raise ValueError(f"Preload must be an existing repository-relative file: {path}")
-    history = Path(request.timing_history).resolve() if request.timing_history else None
-    if history is not None and history.is_relative_to(request.cwd.resolve()):
-        raise ValueError("Timing history must be outside the checkout")
+    history = resolve_timing_history(request.timing_history, request.cwd)
     costs = {}
     if history is not None:
         try:

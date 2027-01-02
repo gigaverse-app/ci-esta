@@ -176,3 +176,58 @@ def test_retry_says_when_the_log_names_nothing_it_can_rerun(tmp_path, capsys):
     assert "no pytest, Bun or Lake failure" in err
     assert cli.main(["retry", str(tmp_path / "missing.log")]) == 1
     assert "missing.log" in capsys.readouterr().err
+
+
+def test_retry_parses_cargo_nextest_failures_and_skips_retries_and_unknown_binaries(tmp_path, capsys):
+    repo = tmp_path / "rust-repo"
+    repo.mkdir()
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    (repo / "src").mkdir()
+    (repo / "src/lib.rs").write_text("#[test] fn broken() {}\n")
+    (repo / "tests").mkdir()
+    (repo / "tests/integ.rs").write_text("#[test] fn bad_case() {}\n")
+    log = tmp_path / "nextest.log"
+    log.write_text(
+        "  TRY 1 FAIL [   0.010s] (───) demo tests::flaky_pass\n"
+        "  TRY 2 PASS [   0.011s] (1/6) demo tests::flaky_pass\n"
+        "   FLAKY 2/2 [   0.011s] (1/6) demo tests::flaky_pass\n"
+        "  TRY 1 FAIL [   0.010s] (───) demo tests::retry_fail\n"
+        "  TRY 2 FAIL [   0.012s] (2/6) demo tests::retry_fail\n"
+        "  TRY 1 FAIL [   0.010s] (───) demo tests::flaky_configured_fail\n"
+        "  TRY 2 PASS [   0.011s] (3/6) demo tests::flaky_configured_fail\n"
+        " FLKY-FL 2/2 [   0.011s] (3/6) demo tests::flaky_configured_fail\n"
+        "        FAIL [   0.025s] (4/6) demo tests::broken\n"
+        "   LEAK-FAIL [   0.015s] (5/6) demo tests::leaked\n"
+        "    EXECFAIL [   0.005s] demo tests::exec_err\n"
+        "     SIGABRT [   0.005s] (6/6) demo tests::aborted\n"
+        "  TRY 2 ABRT [   0.005s] (6/6) demo tests::retry_aborted\n"
+        "     SIGSEGV [   0.005s] demo tests::segfaulted\n"
+        "        FAIL [   0.015s] demo::integ bad_case\n"
+        "        FAIL [   0.005s] gone-crate::integ removed_test\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["retry", str(log), "--repo", str(repo)]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip() == (
+        "cargo nextest run --workspace -E "
+        "'(binary_id(=demo) & test(/^(?:tests::aborted|tests::broken|tests::exec_err"
+        "|tests::flaky_configured_fail|tests::leaked|tests::retry_aborted|tests::retry_fail|tests::segfaulted)$/)) | "
+        "(binary_id(=demo::integ) & test(/^(?:bad_case)$/))'"
+    )
+    assert "gone-crate::integ removed_test" in err
+
+
+def test_retry_supports_nested_cargo_workspace_manifest(tmp_path, capsys):
+    repo = tmp_path / "polyglot"
+    (repo / "rust/src").mkdir(parents=True)
+    (repo / "rust/Cargo.toml").write_text('[package]\nname = "nested"\nversion = "0.1.0"\nedition = "2021"\n')
+    (repo / "rust/src/lib.rs").write_text("#[test] fn broken() {}\n")
+    log = tmp_path / "nested.log"
+    log.write_text("        FAIL [   0.010s] (1/1) nested broken\n", encoding="utf-8")
+    assert cli.main(["retry", str(log), "--repo", str(repo)]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert out.strip() == (
+        "cargo nextest run --manifest-path rust/Cargo.toml --workspace -E "
+        "'(binary_id(=nested) & test(/^(?:broken)$/))'"
+    )

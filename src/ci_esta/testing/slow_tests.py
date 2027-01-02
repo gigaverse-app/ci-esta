@@ -10,7 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from ci_esta.testing.junit import _local_name, _parse_junit
+from ci_esta.testing.junit import local_name, parse_junit
 from ci_esta.testing.report_dialects import DIALECTS
 from ci_esta.testing.terminal_text import printable
 from ci_esta.testing.timing_history import owner
@@ -100,13 +100,13 @@ def _usable_seconds(value: str | None) -> float | None:
 def _counted_cases(path: Path, working_directory: Path, files: dict[tuple, str | None],
                    left_out: Counter[str]) -> list[tuple[tuple[str | None, str, str], float]]:
     """The passing, timed cases of one report as (file, classname, name). Adds the others to `left_out`."""
-    root = _parse_junit(path)
-    if root is None or _local_name(root.tag) not in {"testsuite", "testsuites"}:
+    root = parse_junit(path)
+    if root is None or local_name(root.tag) not in {"testsuite", "testsuites"}:
         raise ValueError(f"missing or invalid JUnit report: {path}")
     counted = []
-    for case in (element for element in root.iter() if _local_name(element.tag) == "testcase"):
+    for case in (element for element in root.iter() if local_name(element.tag) == "testcase"):
         name, classname, seconds = case.get("name", ""), case.get("classname", ""), _usable_seconds(case.get("time"))
-        results = {_local_name(child.tag) for child in case}
+        results = {local_name(child.tag) for child in case}
         if results & {"failure", "error", "skipped"}:
             result = "failed" if results & {"failure", "error"} else "skipped"
             left_out[result] += 1

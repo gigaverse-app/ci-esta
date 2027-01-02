@@ -34,6 +34,49 @@ def test_adoption_counts_expanded_matrix_jobs_not_include_exclude_entries(tmp_pa
     assert audit(tmp_path)["workflows"][0]["jobs"][0]["matrix_size"] == 2
 
 
+def test_adoption_detects_cargo_projects_and_suggests_nextest_selection_and_rust_cache(tmp_path):
+    write(tmp_path, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+    write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        """
+on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --workspace
+""",
+    )
+    report = audit(tmp_path)
+    assert "Cargo.toml" in report["project_files"]
+    assert "cargo test" in report["workflows"][0]["jobs"][0]["test_commands"]
+    ids = {item["id"] for item in report["suggestions"]}
+    assert {"cargo-nextest", "cargo-selection", "rust-cache"} <= ids
+
+    # Adopting Swatinem/rust-cache + run-cargo-tests clears all three Rust suggestions.
+    write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        """
+on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
+        with:
+          previous-failures: prev.txt
+""",
+    )
+    adopted = audit(tmp_path)
+    adopted_ids = {item["id"] for item in adopted["suggestions"]}
+    assert not ({"cargo-nextest", "cargo-selection", "rust-cache"} & adopted_ids)
+
+
 def test_report_discovers_missing_feedback_and_does_not_enable_retention(tmp_path):
     write(tmp_path, ".github/workflows/tests.yml", """
 jobs:
@@ -743,3 +786,57 @@ jobs:
     report = audit(tmp_path, "--ignore", "no-cancel-rule")
     assert waste & {item["id"] for item in report["suggestions"]} == {"push-and-pull-request", "install-without-cache"}
     assert [entry["suggestion"]["id"] for entry in report["reviewed"]] == ["no-time-limit"]
+
+
+def test_adoption_excludes_cargo_doctests_from_nextest_and_unrelated_cache_from_rust_cache(tmp_path):
+    write(tmp_path, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(
+        tmp_path,
+        ".github/workflows/doctests.yml",
+        """on: pull_request
+jobs:
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-1
+      - run: cargo test --workspace --doc
+""",
+    )
+    ids = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "cargo-nextest" not in ids
+
+    write(
+        tmp_path,
+        ".github/workflows/nextest.yml",
+        """on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-1
+      - run: cargo nextest run --workspace
+""",
+    )
+    ids_with_npm_cache = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "rust-cache" in ids_with_npm_cache
+
+    write(
+        tmp_path,
+        ".github/workflows/nextest.yml",
+        """on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo nextest run --workspace
+""",
+    )
+    ids_with_rust_cache = {item["id"] for item in audit(tmp_path)["suggestions"]}
+    assert "rust-cache" not in ids_with_rust_cache

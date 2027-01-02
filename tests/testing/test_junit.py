@@ -83,6 +83,56 @@ def test_failure_canary_selects_whole_files_with_terminal_failures(tmp_path: Pat
     assert plan.truncated is False
 
 
+def test_failure_canary_treats_flaky_failure_as_pass_and_rerun_failure_as_terminal(tmp_path: Path) -> None:
+    _touch_test_files(tmp_path, "tests/test_flaky_pass.py", "tests/test_flaky_fail.py", "tests/test_rerun_fail.py")
+    # Real cargo-nextest 0.9.155 JUnit shapes:
+    # - flaky-result="pass": <flakyFailure>/<flakyError> WITHOUT <failure>/<error>, suite failures="0"
+    # - flaky-result="fail": <failure type="flaky failure"/> + <flakyFailure>, suite failures="1"
+    # - terminal retry failure: <failure> + <rerunFailure>, suite failures="1"
+    flaky_pass_report = _write_junit(
+        tmp_path,
+        "nextest-flaky-pass.xml",
+        """
+        <testcase file="tests/test_flaky_pass.py" name="test_flaky_pass" time="0.1">
+          <flakyFailure message="attempt 1 failed" />
+        </testcase>
+        <testcase file="tests/test_flaky_pass.py" name="test_flaky_error" time="0.2">
+          <flakyError message="attempt 1 errored" />
+        </testcase>
+        """,
+    )
+    assert plan_failure_canary([flaky_pass_report], working_directory=tmp_path).selected_files == []
+    learned = junit.learn_junit_timings([flaky_pass_report], working_directory=tmp_path)
+    assert learned.durations["tests/test_flaky_pass.py"] == pytest.approx(0.3)
+
+    failing_report = _write_junit(
+        tmp_path,
+        "nextest-flaky-fail.xml",
+        """
+        <testcase file="tests/test_flaky_pass.py" name="test_flaky_pass" time="0.1">
+          <flakyFailure message="attempt 1 failed" />
+        </testcase>
+        <testcase file="tests/test_flaky_fail.py" name="test_configured_flaky_fail" time="0.1">
+          <failure message="passed on retry but configured to fail when flaky" type="flaky failure" />
+          <flakyFailure message="attempt 1 failed" />
+        </testcase>
+        <testcase file="tests/test_rerun_fail.py" name="test_still_fails" time="0.2">
+          <failure message="attempt 2 failed" />
+          <rerunFailure message="attempt 1 failed" />
+        </testcase>
+        """,
+    )
+
+    plan = plan_failure_canary([failing_report], working_directory=tmp_path)
+    assert plan.selected_files == ["tests/test_flaky_fail.py", "tests/test_rerun_fail.py"]
+    assert plan.failing_file_count == 2
+    assert plan.terminal_failure_count == 2
+    counts = junit.junit_counts(failing_report)
+    assert counts is not None and counts.failed == 2 and counts.passed == 1
+    with pytest.raises(ValueError, match="unsuccessful JUnit report"):
+        junit.learn_junit_timings([failing_report], working_directory=tmp_path)
+
+
 def test_failure_canary_deduplicates_and_ranks_files_by_failure_count(tmp_path: Path) -> None:
     _touch_test_files(tmp_path, "tests/test_one.py", "tests/test_two.py", "tests/test_three.py")
     first = _write_junit(

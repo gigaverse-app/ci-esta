@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -12,9 +14,24 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from xml.etree.ElementTree import Element
 
+from ci_esta.testing.cargo_targets import (
+    cargo_binary_id as cargo_binary_id,
+)
+from ci_esta.testing.cargo_targets import (
+    cargo_metadata_json as cargo_metadata_json,
+)
+from ci_esta.testing.cargo_targets import (
+    discover_cargo_manifests,
+    extract_package_targets,
+)
+from ci_esta.testing.cargo_targets import (
+    normalize_cargo_target_kind as normalize_cargo_target_kind,
+)
+
 #: Test file suffixes a prior-failure report may name, per runner. Bun reports name the file directly.
 PYTEST_SUFFIXES: tuple[str, ...] = (".py",)
 BUN_SUFFIXES: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+RUST_SUFFIXES: tuple[str, ...] = (".rs",)
 
 
 def validate_relative_test_path(value: str | None) -> str | None:
@@ -84,6 +101,56 @@ def _bun_test_file(case: Element, repo: Path) -> str | None:
     return safe_relative_test_path(case.get("file"), BUN_SUFFIXES)
 
 
+def _manifest_signatures(repo: Path) -> tuple[tuple[str, int, int], ...] | None:
+    manifests = discover_cargo_manifests(repo)
+    if not manifests:
+        return None
+    sigs: list[tuple[str, int, int]] = []
+    for manifest in manifests:
+        try:
+            stat = manifest.stat()
+        except OSError:
+            continue
+        sigs.append((str(manifest), stat.st_mtime_ns, stat.st_size))
+    return tuple(sigs) if sigs else None
+
+
+@functools.lru_cache(maxsize=16)
+def _cargo_binary_map(repo_resolved: str, signatures: tuple[tuple[str, int, int], ...]) -> dict[str, str]:
+    repo = Path(repo_resolved)
+    mapping: dict[str, str] = {}
+    for manifest_str, _mtime, _size in signatures:
+        manifest = Path(manifest_str)
+        try:
+            metadata = cargo_metadata_json(repo, None if manifest == repo / "Cargo.toml" else manifest)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        packages = metadata.get("packages")
+        if not isinstance(packages, list):
+            continue
+        for package in packages:
+            if not isinstance(package, dict):
+                continue
+            targets, _build_script = extract_package_targets(repo, package, allow_outside=True)
+            for target in targets:
+                safe = safe_relative_test_path(target.file, RUST_SUFFIXES)
+                if safe is not None:
+                    mapping[target.binary_id] = safe
+    return mapping
+
+
+def _nextest_test_file(case: Element, repo: Path) -> str | None:
+    classname = (case.get("classname") or "").strip()
+    if classname:
+        resolved_repo = repo.resolve()
+        signatures = _manifest_signatures(resolved_repo)
+        if signatures is not None:
+            mapped = _cargo_binary_map(str(resolved_repo), signatures).get(classname)
+            if mapped is not None:
+                return safe_relative_test_path(mapped, RUST_SUFFIXES)
+    return safe_relative_test_path(case.get("file"), RUST_SUFFIXES)
+
+
 @dataclass(frozen=True)
 class ReportDialect:
     """How one test runner maps JUnit testcases and Git inventories to test files."""
@@ -105,6 +172,7 @@ DIALECTS: dict[str, ReportDialect] = {
     for dialect in (
         ReportDialect("pytest", PYTEST_SUFFIXES, _pytest_test_file),
         ReportDialect("bun", BUN_SUFFIXES, _bun_test_file),
+        ReportDialect("nextest", RUST_SUFFIXES, _nextest_test_file),
     )
 }
 

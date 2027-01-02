@@ -118,10 +118,19 @@ class TestExecution(_SelectionOutcome):
             raise ValueError("reused executions cannot record previous_failures")
         if self.previous_failures_outcome == "none":
             raise ValueError("previous_failures_outcome cannot be 'none' when previous_failures are recorded")
-        if self.previous_failures_outcome == "passed" and (
-            self.executed_files is None or not set(self.previous_failures).issubset(self.executed_files)
-        ):
-            raise ValueError("previous_failures_outcome cannot be 'passed' unless every previous failure was executed")
+        if self.previous_failures_outcome == "passed":
+            prev_set = set(self.previous_failures)
+            covered_aggregate = self.executed_files is not None and prev_set.issubset(self.executed_files)
+            covered_batch = any(
+                batch.kind == "previous-failures"
+                and batch.executed_files is not None
+                and prev_set.issubset(batch.executed_files)
+                for batch in self.executions
+            )
+            if not (covered_aggregate or covered_batch):
+                raise ValueError(
+                    "previous_failures_outcome cannot be 'passed' unless every previous failure was executed"
+                )
         return self
 
     @computed_field

@@ -16,14 +16,13 @@ import json
 import os
 import posixpath
 import re
-import shutil
 import subprocess
 import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from selective_deps import crowded_sidecars, file_of
 
@@ -35,8 +34,13 @@ from ci_esta.testing.bun.models import BUN_ENVIRONMENT_FILES, BUN_ENVIRONMENT_NA
 from ci_esta.testing.bun.readers import names_untracked_inputs
 from ci_esta.testing.dependencies import declared_edges
 from ci_esta.testing.native.lanes import native_lane_reasons
-from ci_esta.testing.native.runner import InputGraph, unexplained_inputs
+from ci_esta.testing.native.runner import (
+    InputGraph,
+    unexplained_inputs,
+)
 from ci_esta.testing.native.runner import failure as failure
+from ci_esta.testing.native.runner import repository_path as repository_path
+from ci_esta.testing.native.runner import resolve_executable as _resolve_bun_executable
 
 BUNFIG = re.compile(r"(?:^|/)bunfig[^/]*\.toml$")
 #: Files Bun parses for further imports; other inputs (styles, images, text) are leaves.
@@ -82,15 +86,6 @@ RESOLUTION = (
     "/index.jsx",
     "/index.mjs",
 )
-
-
-def repository_path(path: str, repo: Path) -> str:
-    """The repository-relative form of an absolute path Bun reports.
-
-    Bun reports real paths, so a repository under a symlinked directory (Linux /tmp, macOS /var)
-    is resolved the same way.
-    """
-    return normalized(os.path.relpath(os.path.realpath(path), os.path.realpath(repo)))
 
 
 def checked_out(path: str, files: set[str], untracked: Path | None = None) -> bool:
@@ -268,32 +263,19 @@ def test_preloads(repo: Path, files: set[str]) -> list[str]:
     return sorted(preloads)
 
 
-def _resolve_bun_executable(repo: Path, bun: str) -> str:
-    """Resolve `bun` on PATH or, for path-like values, relative to `repo` as an absolute path."""
-    if os.sep in bun or "/" in bun or (os.altsep and os.altsep in bun):
-        candidate = Path(bun)
-        target = candidate if candidate.is_absolute() else repo / candidate
-        resolved = shutil.which(str(target))
-        if resolved is not None:
-            return str(Path(resolved).absolute())
-    resolved = shutil.which(bun)
-    if resolved is None:
-        raise FileNotFoundError(f"{bun} is not installed")
-    return resolved
-
-
 @dataclass(frozen=True)
 class BunRunner:
     """Native selection runner backed by Bun's bundler metafile and shared declarations."""
 
+    name: ClassVar[str] = "bun"
+    display_name: ClassVar[str] = "Bun"
+    environment: ClassVar[tuple[str, ...]] = BUN_ENVIRONMENT_NAMES
+    graph_kind: ClassVar[str] = "module graph"
+    setup_label: ClassVar[str] = "preload"
+    dependency_verb: ClassVar[str] = "bundles"
+
     bun: str = "bun"
     preloads: tuple[str, ...] = ()
-    name: str = "bun"
-    display_name: str = "Bun"
-    environment: tuple[str, ...] = BUN_ENVIRONMENT_NAMES
-    graph_kind: str = "module graph"
-    setup_label: str = "preload"
-    dependency_verb: str = "bundles"
 
     def tests(self, repo: Path, files: set[str]) -> list[str]:
         return test_files(files)
