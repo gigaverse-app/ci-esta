@@ -12,12 +12,16 @@ selects every lane the workflow runs. A file no job names, like a pull-request t
 
 from __future__ import annotations
 
+import ast
 import itertools
+import json
 import posixpath
 import re
+import shlex
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -61,12 +65,134 @@ INPUT_EXPRESSION = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 COMMAND_INPUT = re.compile(r"(?:^|-)(?:command|run|script)s?$")
 #: Actions that run the repository's Bun tests from an inventory they discover.
 BUN_TEST_ACTIONS = re.compile(r"/actions/run-bun-tests@")
-#: Commands that build, check, install or publish the repository's own package.
-PACKAGE_COMMANDS = re.compile(
+class PackageKind(StrEnum):
+    """Package ecosystems whose build inputs CI-esta resolves."""
+
+    PYTHON = "python"
+    NODE = "node"
+
+
+#: Commands that build, check, install or publish the repository's own package, keyed by ecosystem.
+PYTHON_PACKAGE_COMMANDS = re.compile(
     r"\buv build\b|\bpython3? -m build\b|\bpip wheel\b|\b(?:hatch|poetry|pdm|flit) build\b"
     r"|\btwine (?:check|upload)\b|\bpip install (?:-e )?\.(?:\[|\s|$)|pypa/gh-action-pypi-publish"
-    r"|\b(?:npm|pnpm|yarn) (?:pack|publish)\b|\bbun (?:pm pack|publish)\b"
 )
+NODE_PACKAGE_COMMANDS = re.compile(r"\b(?:npm|pnpm|yarn) (?:pack|publish)\b|\bbun (?:pm pack|publish)\b")
+PACKAGE_COMMANDS: dict[PackageKind, re.Pattern[str]] = {
+    PackageKind.PYTHON: PYTHON_PACKAGE_COMMANDS,
+    PackageKind.NODE: NODE_PACKAGE_COMMANDS,
+}
+#: Shell script extensions whose commands can also set Node packaging target directories.
+SHELL_SCRIPT_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".ps1", ".bat", ".cmd"})
+#: File extensions scanned for indirect packaging commands when executed by a workflow job.
+SCRIPT_EXTENSIONS = SHELL_SCRIPT_EXTENSIONS | {".py", ".js", ".mjs", ".cjs", ".ts"}
+#: `package.json` lifecycle scripts executed automatically by `npm`/`pnpm`/`yarn`/`bun` pack or publish.
+NODE_LIFECYCLE_SCRIPTS = frozenset({
+    "prepack", "prepare", "pack", "postpack", "prepublish", "prepublishOnly", "publish", "postpublish",
+})
+#: Named package.json script invocations (`npm run X`, `pnpm run X`, `bun run X`, `yarn [run] X`).
+NPM_RUN_SCRIPT = re.compile(r"\b(?:npm|pnpm|bun)\s+run\s+([A-Za-z0-9_.:-]+)|\byarn\s+(?:run\s+)?([A-Za-z0-9_.:-]+)")
+#: Node pack/publish flags that take a following argument value rather than a target directory.
+NODE_PACK_VALUED_FLAGS = frozenset({
+    "--access", "--tag", "--otp", "--registry", "--pack-destination", "--destination", "-o", "--out",
+})
+#: A `cd` into a variable, home or absolute path whose repository directory cannot be resolved statically.
+DYNAMIC_CD = re.compile(r"(?:^|[\s;&|(])cd\s+['\"]?(?:[$~/])")
+#: Checkout `repository:` expressions that provably refer to this repository.
+_SELF_EXPR = r"(?:github\.repository|github\.event\.pull_request\.head\.repo\.full_name)"
+SELF_REPOSITORY = re.compile(rf"^\$\{{\{{\s*{_SELF_EXPR}(?:\s*\|\|\s*{_SELF_EXPR})*\s*\}}\}}$")
+
+
+def _non_comment_lines(texts: list[str]) -> list[str]:
+    return [line for text in texts for line in text.splitlines() if not line.lstrip().startswith(("#", "//"))]
+
+
+def _script_lines(path: str, text: str) -> list[str]:
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            pass
+        else:
+            doc_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    start = node.body[0].lineno
+                    doc_lines.update(range(start, (node.body[0].end_lineno or start) + 1))
+            return [
+                line
+                for lineno, line in enumerate(text.splitlines(), 1)
+                if lineno not in doc_lines and not line.lstrip().startswith("#")
+            ]
+    return _non_comment_lines([text])
+
+
+def _package_kinds(texts: list[str], *, already_filtered: bool = False) -> set[PackageKind]:
+    lines = texts if already_filtered else _non_comment_lines(texts)
+    return {kind for kind, pattern in PACKAGE_COMMANDS.items() if any(pattern.search(line) for line in lines)}
+
+
+def _is_script(path: str, text: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in SCRIPT_EXTENSIONS or text.startswith("#!")
+
+
+def _is_shell_script(path: str, text: str) -> bool:
+    if PurePosixPath(path).suffix.lower() in SHELL_SCRIPT_EXTENSIONS:
+        return True
+    first = text.splitlines()[0] if text.startswith("#!") else ""
+    return any(shell in first for shell in ("sh", "bash", "zsh", "ksh"))
+
+
+def _shell_lines(command: str, directory: str | None, *, dynamic: bool = False) -> list[tuple[str, str | None, bool]]:
+    """Resolve shell lines in `directory`, flagging lines affected by a dynamic `cd` (`$`, `~`, `/`)."""
+    found: list[tuple[str, str | None, bool]] = []
+    for raw_line in command.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("cd ") and not any(token in raw_line for token in ("&&", ";", "|")):
+            target = stripped[3:].strip().strip("\"'")
+            if target.startswith(("$", "~", "/")):
+                dynamic = True
+            else:
+                directory = joined(directory, target)
+            continue
+        line_dynamic = dynamic or bool(DYNAMIC_CD.search(raw_line))
+        line, current = command_context(raw_line, directory)
+        found.append((line, current, line_dynamic))
+    return found
+
+
+def _node_pack_targets(line: str, directory: str | None, directories: set[str]) -> set[str]:
+    match = NODE_PACKAGE_COMMANDS.search(line)
+    if match is None:
+        return set()
+    tail = line[match.end() :].split("&&", 1)[0].split("||", 1)[0].split(";", 1)[0].split("|", 1)[0].split(")", 1)[0]
+    try:
+        words = shlex.split(tail)
+    except ValueError:
+        words = tail.split()
+    targets: set[str] = set()
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word in NODE_PACK_VALUED_FLAGS:
+            skip = True
+            continue
+        if word.startswith("-") or word.startswith(("$", "~", "/")) or word.endswith((".tgz", ".tar.gz")):
+            continue
+        target = joined(directory, word)
+        if target is None or target in directories or word.startswith(("./", "../")) or word == ".":
+            targets.add(target or "")
+    if targets:
+        return targets
+    return {directory or ""} if directory is None or directory in directories else set()
 
 
 def lane_references(text: str, planner: str | None = None) -> set[str]:
@@ -80,8 +206,10 @@ class Job:
 
     lanes: set[str] = field(default_factory=set)
     inputs: set[str] = field(default_factory=set)
-    #: The job builds, checks, installs or publishes the package, so the package's inputs are its inputs too.
-    packages: bool = False
+    #: Package ecosystems the job builds, checks, installs or publishes.
+    package_kinds: set[PackageKind] = field(default_factory=set)
+    #: Repository directories where the job runs Node packaging commands (`""` for the root).
+    node_package_dirs: set[str] = field(default_factory=set)
     #: The lanes the job-level condition reads; a step's own condition gates only that step.
     job_lanes: set[str] = field(default_factory=set)
     #: Python modules the job runs (`python -m X`, a console script), directly or through its local actions.
@@ -119,8 +247,7 @@ def prerequisites(needs: dict[str, list[str]], roots: list[str]) -> set[str]:
     return reached
 
 
-def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
-    """The repository directory a step's `run` executes in: the step's, the job's or the workflow's default."""
+def _raw_working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
     for owner in (step, job, document):
         if not isinstance(owner, dict):
             continue
@@ -130,9 +257,16 @@ def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | No
             run = defaults.get("run") if isinstance(defaults, dict) else None
             value = run.get("working-directory") if isinstance(run, dict) else None
         if isinstance(value, str):
-            # An expression names a directory only at run time.
-            return None if "${{" in value else posixpath.normpath(value.strip().removeprefix("./"))
+            return value
     return None
+
+
+def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
+    """The repository directory a step's `run` executes in: the step's, the job's or the workflow's default."""
+    value = _raw_working_directory(document, job, step)
+    if value is None or "${{" in value:
+        return None
+    return posixpath.normpath(value.strip().removeprefix("./"))
 
 
 def run_steps(document: dict[str, Any], job: Any) -> list[tuple[str, str | None]]:
@@ -154,17 +288,48 @@ def directory_of(value: object) -> str | None:
     return None if directory == "." else directory
 
 
-def foreign_checkouts(job: Any) -> list[str]:
-    """Directories where a job checks out another repository; commands there run its files, not ours."""
+def _has_dynamic_working_directory(document: dict[str, Any], job: Any, step: Any) -> bool:
+    value = _raw_working_directory(document, job, step)
+    return value is not None and "${{" in value
+
+
+def _is_self_repository(repository: object) -> bool:
+    return not repository or (isinstance(repository, str) and bool(SELF_REPOSITORY.match(repository.strip())))
+
+
+def _checkout_paths(job: Any, *, foreign: bool) -> list[str]:
     steps = job.get("steps") if isinstance(job, dict) else None
     found = []
     for step in steps if isinstance(steps, list) else []:
         if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/checkout@"):
             continue
         options = step.get("with") if isinstance(step.get("with"), dict) else {}
-        if options.get("repository") and (directory := directory_of(options.get("path"))):
+        is_self = _is_self_repository(options.get("repository"))
+        if (not is_self if foreign else is_self) and (directory := directory_of(options.get("path"))):
             found.append(directory)
     return found
+
+
+def self_checkouts(job: Any) -> list[str]:
+    """Directories where a job checks out this same repository under a subdirectory `path:`."""
+    return _checkout_paths(job, foreign=False)
+
+
+def foreign_checkouts(job: Any) -> list[str]:
+    """Directories where a job checks out another repository; commands there run its files, not ours."""
+    return _checkout_paths(job, foreign=True)
+
+
+def checkout_relative(directory: str | None, checkouts: list[str]) -> str | None:
+    """Strip a self-checkout `path:` prefix so paths resolve against this repository's root."""
+    if directory is None:
+        return None
+    for root in checkouts:
+        if directory == root:
+            return None
+        if directory.startswith(root + "/"):
+            return directory[len(root) + 1 :]
+    return directory
 
 
 def local_actions(job: Any) -> list[str]:
@@ -229,15 +394,7 @@ def command_context(line: str, directory: str | None) -> tuple[str, str | None]:
 
 def command_lines(commands: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
     """Resolve each shell line in its step's directory, retaining literal standalone `cd` changes."""
-    found = []
-    for command, directory in commands:
-        for line in command.splitlines():
-            if line.strip().startswith("cd ") and not any(token in line for token in ("&&", ";", "|")):
-                directory = joined(directory, line.strip()[3:].strip().strip("\"'"))
-                continue
-            line, current = command_context(line, directory)
-            found.append((line, current))
-    return found
+    return [(line, current) for command, directory in commands for line, current, _ in _shell_lines(command, directory)]
 
 
 def read_file(repo: Path, revision: str | None, path: str) -> str:
@@ -336,7 +493,6 @@ class WorkflowGraph:
     def describe(self, document: dict[str, Any], job: Any, seen: set[str] | None = None) -> Job:
         texts = strings(job)
         lanes = {lane for text in texts for lane in lane_references(text)}
-        packages = any(PACKAGE_COMMANDS.search(text) for text in texts)
         # A run's paths belong to its working directory, never to a same-named root file.
         # Keep non-command settings (env, action inputs) in the repository's coordinate system.
         metadata = dict(job) if isinstance(job, dict) else {}
@@ -351,40 +507,135 @@ class WorkflowGraph:
         from pytest_selective.impact_graph import within
 
         foreign = foreign_checkouts(job)
+        self_dirs = self_checkouts(job)
         commands = []
-        for command, directory in command_lines(run_steps(document, job)):
-            if any(within(directory or ".", path) for path in foreign):
+        node_package_dirs: set[str] = set()
+        script_dirs: dict[str, str | None] = {}
+        steps = job.get("steps") if isinstance(job, dict) else None
+        for step in steps if isinstance(steps, list) else []:
+            if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
-            commands.append(command)
-            inputs |= self.references([command], seen, working_dir=directory)
+            dynamic_dir = _has_dynamic_working_directory(document, job, step)
+            raw_dir = working_directory(document, job, step)
+            step_dir = None if raw_dir in {None, "."} else raw_dir
+            for command, directory, line_dynamic in _shell_lines(step["run"], step_dir, dynamic=dynamic_dir):
+                if any(within(directory or ".", path) for path in foreign):
+                    continue
+                mapped_dir = checkout_relative(directory, self_dirs)
+                if not line_dynamic and not command.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(command):
+                    node_package_dirs |= _node_pack_targets(command, mapped_dir, self.directories)
+                commands.append(command)
+                referenced = self.references([command], seen, working_dir=mapped_dir)
+                inputs |= referenced
+                for path in referenced:
+                    script_dirs.setdefault(path, mapped_dir)
+        package_kinds = _package_kinds(texts)
         # Only `uses` executes a reusable workflow. Reading its YAML is a direct input.
         uses = job.get("uses") if isinstance(job, dict) else None
         if isinstance(uses, str) and uses.startswith("./"):
-            called = uses.removeprefix("./")
+            called = checkout_relative(uses.removeprefix("./"), self_dirs) or uses.removeprefix("./")
             if is_workflow(called) and called not in seen:
                 seen.add(called)
-                called_inputs, called_contents = self.reusable(called, seen)
+                called_inputs, called_contents, called_kinds, called_node_dirs = self.reusable(called, seen)
                 inputs |= called_inputs
                 content_inputs |= called_contents
-        for directory in local_actions(job):
-            if directory == "." and directory not in seen:
-                # `uses: ./` is the repository's own action, which no path token names.
-                seen.add(directory)
-                inputs |= self.action(directory, seen)
+                package_kinds |= called_kinds
+                node_package_dirs |= called_node_dirs
+        for step in steps if isinstance(steps, list) else []:
+            if not isinstance(step, dict) or not isinstance(step.get("uses"), str) or not step["uses"].startswith("./"):
+                continue
+            raw_action = posixpath.normpath(step["uses"].removeprefix("./") or ".")
+            action_dir = checkout_relative(raw_action, self_dirs) or "."
+            if action_dir not in seen:
+                seen.add(action_dir)
+                inputs |= self.action(action_dir, seen)
+            options = step.get("with") if isinstance(step.get("with"), dict) else {}
+            for command, directory in self.composite_commands(action_dir, options):
+                for line, line_dir, line_dynamic in _shell_lines(command, directory):
+                    if not line_dynamic and not line.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(line):
+                        mapped_dir = checkout_relative(line_dir, self_dirs)
+                        node_package_dirs |= _node_pack_targets(line, mapped_dir, self.directories)
         declared, contents = self.declared_inputs(inputs)
         inputs |= declared
         content_inputs |= contents
         condition = job.get("if") if isinstance(job, dict) else None
         job_lanes = lane_references(str(condition)) if condition is not None else set()
-        commands += [*strings(metadata), *(text for path in sorted(inputs) for text in self.action_texts.get(path, []))]
+        action_texts = [text for path in sorted(inputs) for text in self.action_texts.get(path, [])]
+        package_kinds |= _package_kinds(action_texts)
+        for path in sorted(inputs):
+            if is_workflow(path) or not (text := self.text(path)) or not _is_script(path, text):
+                continue
+            lines = _script_lines(path, text)
+            package_kinds |= _package_kinds(lines, already_filtered=True)
+            if _is_shell_script(path, text):
+                for line, line_dir, line_dynamic in _shell_lines("\n".join(lines), script_dirs.get(path)):
+                    if not line_dynamic and NODE_PACKAGE_COMMANDS.search(line):
+                        node_package_dirs |= _node_pack_targets(line, line_dir, self.directories)
+        if PackageKind.NODE in package_kinds:
+            script_kinds, lifecycle_inputs = self._node_manifest_scripts(node_package_dirs, seen)
+            package_kinds |= script_kinds
+            if lifecycle_inputs:
+                inputs |= lifecycle_inputs
+                extra_declared, extra_contents = self.declared_inputs(lifecycle_inputs)
+                inputs |= extra_declared
+                content_inputs |= extra_contents
+        commands += [*strings(metadata), *action_texts]
         return Job(
             lanes=lanes,
             inputs=inputs,
-            packages=packages,
+            package_kinds=package_kinds,
+            node_package_dirs=node_package_dirs,
             job_lanes=job_lanes & lanes or lanes,
             modules=self.modules(commands),
             content_inputs=content_inputs,
         )
+
+    def _node_manifest_scripts(self, node_dirs: set[str], seen: set[str]) -> tuple[set[PackageKind], set[str]]:
+        """Inspect `package.json` scripts for indirect packaging commands and lifecycle script inputs."""
+        if node_dirs:
+            manifests = [
+                posixpath.join(directory, "package.json")
+                for directory in sorted(node_dirs)
+                if posixpath.join(directory, "package.json") in self.files
+            ]
+        else:
+            manifests = [
+                path
+                for path in sorted(self.files)
+                if posixpath.basename(path) == "package.json" and "node_modules/" not in path
+            ]
+        found_kinds: set[PackageKind] = set()
+        found_inputs: set[str] = set()
+        for manifest in manifests:
+            try:
+                document = json.loads(self.text(manifest) or "{}")
+            except json.JSONDecodeError:
+                continue
+            scripts = document.get("scripts") if isinstance(document, dict) else None
+            if not isinstance(scripts, dict):
+                continue
+            manifest_dir = posixpath.dirname(manifest) or None
+            for command in scripts.values():
+                if not isinstance(command, str):
+                    continue
+                found_kinds |= _package_kinds([command])
+                for ref in sorted(self.references([command], set(seen), working_dir=manifest_dir)):
+                    if not is_workflow(ref) and (text := self.text(ref)) and _is_script(ref, text):
+                        found_kinds |= _package_kinds(_script_lines(ref, text), already_filtered=True)
+            pending = [name for name in NODE_LIFECYCLE_SCRIPTS if isinstance(scripts.get(name), str)]
+            visited: set[str] = set()
+            while pending:
+                name = pending.pop()
+                if name in visited:
+                    continue
+                visited.add(name)
+                command = scripts[name]
+                found_inputs |= self.references([command], set(seen), working_dir=manifest_dir)
+                for match in NPM_RUN_SCRIPT.findall(command):
+                    callee = match[0] or match[1]
+                    if callee in scripts and isinstance(scripts[callee], str) and callee not in visited:
+                        pending.append(callee)
+        return found_kinds, found_inputs
 
     def console_scripts(self) -> dict[str, str]:
         """Every tracked project's `[project.scripts]`, as name to module."""
@@ -559,15 +810,35 @@ class WorkflowGraph:
                 )
         return set()
 
-    def reusable(self, path: str, seen: set[str]) -> tuple[set[str], set[str]]:
-        """A called workflow's own executed files; its jobs run inside the caller's job."""
+    def reusable(self, path: str, seen: set[str]) -> tuple[set[str], set[str], set[PackageKind], set[str]]:
+        """A called workflow's own executed files and package metadata; its jobs run inside the caller's job."""
         document = self.documents.get(path) or load_workflow(self.repo, self.revision, path)
         jobs = [self.describe(document, job, seen) for job in document["jobs"].values()]
-        return set().union(*(job.inputs for job in jobs)), set().union(*(job.content_inputs for job in jobs))
+        return (
+            set().union(*(job.inputs for job in jobs)),
+            set().union(*(job.content_inputs for job in jobs)),
+            set().union(*(job.package_kinds for job in jobs)),
+            set().union(*(job.node_package_dirs for job in jobs)),
+        )
 
-    def package_lanes(self) -> set[str]:
-        """Lanes gating a job that builds the package, by its job-level condition; a planner job is not one."""
-        return {lane for job in self.jobs.values() if job.packages and ALL not in job.lanes for lane in job.job_lanes}
+    def package_lanes(self, kind: PackageKind | str | None = None) -> set[str]:
+        """Lanes gating a job that builds the package (optionally filtered by ecosystem); a planner job is not one."""
+        target = PackageKind(kind) if kind is not None else None
+        return {
+            lane
+            for job in self.jobs.values()
+            if (target in job.package_kinds if target is not None else bool(job.package_kinds)) and ALL not in job.lanes
+            for lane in job.job_lanes
+        }
+
+    def node_package_directories(self) -> set[str]:
+        """Repository directories where gated jobs run Node packaging commands (`""` for the root)."""
+        return {
+            directory
+            for job in self.jobs.values()
+            if PackageKind.NODE in job.package_kinds and job.job_lanes and ALL not in job.lanes
+            for directory in job.node_package_dirs
+        }
 
     def lanes_of_workflow(self, path: str) -> set[str]:
         return {lane for (workflow, _), job in self.jobs.items() if workflow == path for lane in job.lanes}

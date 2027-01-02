@@ -206,18 +206,25 @@ including paths an action names through `github.action_path`. A path built at ru
 narrows CI changes only once you drop the `.github/` entries it replaces. Hand-written
 `ci.yml#job` inputs become unnecessary.
 
-**Package jobs.** A job that builds, checks, installs or publishes the package (`uv build`,
-`python -m build`, `twine check`, `pip install .`, `npm pack`, `bun publish`, the PyPA
-publish action, …) also runs when the package's inputs change, as the build tools list them:
+**Package jobs.** A job that builds, checks, installs or publishes a package runs when its
+ecosystem's package inputs change, as the build tools list them (including commands invoked
+through local composite actions, reusable workflows, `package.json` pack/publish lifecycle
+scripts, or executed shell/Python/JS/TS scripts):
 
-| Package | Inputs | Read by |
-| --- | --- | --- |
-| `pyproject.toml` with `[project]` and `[build-system]` | every file the wheel contains, mapped back to the repository, plus the `readme` and license files its metadata embeds | `uv build --wheel` |
-| `package.json` that is not `private` | every file `npm pack` would publish | `npm pack --dry-run` |
+| Ecosystem | Commands | Packages | Inputs | Read by |
+| --- | --- | --- | --- | --- |
+| Python | `uv build`, `python -m build`, `pip wheel`, `hatch`/`poetry`/`pdm`/`flit` `build`, `twine check`/`upload`, `pip install .`, PyPA publish action | `pyproject.toml` with `[project]` and `[build-system]` | every file the wheel contains, mapped back to the repository, plus the `readme` and license files its metadata embeds | `uv build --wheel` |
+| Node / Bun | `npm`/`pnpm`/`yarn` `pack`/`publish`, `bun pm pack`/`publish` | non-private `package.json` (plus private `package.json` manifests targeted by a pack job, or all private manifests when no public one exists) | every file `npm pack` would publish | `npm pack --dry-run` |
 
-So a README the wheel embeds runs the package build, while a docs page or a test does not, and
-the lane needs no hand-written inputs. A package the tools cannot build or list runs its jobs.
-A deleted file beside a package input runs them too.
+Python package jobs follow `pyproject.toml` packages only, Node/Bun package jobs follow
+`package.json` packages only, and a job that runs both follows both. So a README the wheel
+embeds runs the Python build, while a docs page, a test or an unrelated `package.json` does
+not, and a Node tarball job is unaffected by an unbuildable `pyproject.toml` in another
+directory. A deleted manifest, a deleted file beside a package input, or a package the tools
+cannot build or list runs that ecosystem's package jobs conservatively. Indirect builds that
+do not spell a recognized packaging command in those files (for example `make wheel` or
+`subprocess.run(["uv", "build"])`) are not inferred automatically and must declare their
+inputs in the lane configuration or via a `rules` entry.
 
 Bun tests get the same lane planning. A lane whose roots hold `*.test.ts` or `*.spec.tsx`
 files is selected from Bun's own module graph ([Bun lanes](bun-test-selection.md#whole-lane-planning)).
