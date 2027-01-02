@@ -41,7 +41,9 @@ human keeps merging, required-check settings, runner groups and secrets.
   the lanes' roots first: it lists every undeclared reader, declarations no test reaches and directories
   to merge in one run. For Cargo, run `ci-esta cargo-declarations` (requiring `cargo-selective`) to list
   every reachable undeclared reader with `file:line:reason`, unreached `.rs` declarations and crowded
-  sidecar directories. Run the audit again before opening the PR and act on every line it prints.
+  sidecar directories, or `ci-esta cargo-declarations --scaffold` to print conservative
+  `inputs: ["//**"]` `.gv-dependencies.yaml` templates with `# file:line: detail` comments before
+  narrowing each reader. Run the audit again before opening the PR and act on every line it prints.
   Add `ci-esta bun-declarations --strict --root …` or `ci-esta cargo-declarations --strict` to a CI job
   with the corresponding toolchain installed so the result stays clean.
 - When jobs exchange evidence, forward each producer's uploaded artifact identity through job and
@@ -463,15 +465,24 @@ including a small gate-time cost.
         with:
           needs: ${{ toJSON(needs) }}   # every need must succeed; failed, cancelled or skipped jobs fail the gate
 ```
-- **Rust / Cargo workspaces.** Follow
+- **Rust / Cargo workspaces.** Start from `ci-esta init cargo` (generates `.github/workflows/rust-ci.yml`
+  with toolchain detection from `rust-toolchain.toml`, `plan-work`, scoped `check`, `run-cargo-tests`,
+  fail-open guards, and `validation-gate`) and follow
   [Rust / Cargo test selection](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection.md)
-  for the full quickstart, toolchain/MSRV rules, nextest JUnit/sharding setup, and `cargo-selective`
-  checksummed GitHub Release download. In particular:
+  for toolchain/MSRV rules, nextest JUnit/sharding setup, and caching. In particular:
+  - Pass `install-cargo-selective: 'true'` on `plan-work@v1` and `run-cargo-tests@v1` (or call
+    `gigaverse-app/ci-esta/actions/setup-cargo-selective@v1` directly in standalone jobs) instead of
+    copy-pasting `curl | tar` installers; `run-cargo-tests@v1` also installs `cargo-nextest` when missing.
   - Pass `lanes-config: .github/ci-lanes.json` (with explicit `global_inputs` and closed per-lane `inputs`,
     not bare `{"extends": "workflow"}`) to `resolve-lane-evidence`, and guard lanes fail-open with
     `toJSON(fromJSON(needs.plan.outputs.lanes || '{}').<lane>) != 'false'` (bare `!= false` skips when
     GitHub coerces `null` to `0`). Keep `if: ${{ !cancelled() }}` on `validation-gate`.
-  - Stage new `.gv-dependencies.yaml` manifests with `git add` before running `ci-esta cargo-declarations --strict`.
+  - Generate starter templates with `ci-esta cargo-declarations --scaffold` (conservative `inputs: ["//**"]`,
+    never `inputs: []`), narrow each reader after review, and stage new `.gv-dependencies.yaml` manifests
+    with `git add` before running `ci-esta cargo-declarations --strict`.
+  - Configure Rust caching cleanly: use `cache-workspace-crates: true` on multi-crate workspaces (or
+    `sccache` for `-p <subset>` scoped PRs across feature-unification hashes), give each job/feature profile
+    its own `shared-key`, and set `save-if: ${{ github.ref == 'refs/heads/main' }}` on `Swatinem/rust-cache@v2`.
   - Quote `- name: "PR evidence #${{ ... }}"` in YAML, pass `output: ${{ runner.temp }}/previous-failures.txt`
     to `resolve-previous-failures`, upload `ci-work-selection.json` separately from `junit*.xml`, and pass
     `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'`.

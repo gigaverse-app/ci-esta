@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -159,17 +160,45 @@ def _nextest_list(
     common: list[str],
     env: dict[str, str],
 ) -> tuple[NextestListResult | None, int, str | None]:
-    proc = subprocess.run(
-        ["cargo", "nextest", "list", "--message-format", "json", *common],
+    cmd = ["cargo", "nextest", "list", "--message-format", "json", *common]
+    stderr_lines: list[str] = []
+    with subprocess.Popen(
+        cmd,
         cwd=request.cwd,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip() or f"nextest list failed ({proc.returncode})"
-        return None, proc.returncode if proc.returncode > 0 else 1, err
-    return parse_test_list(proc.stdout), 0, None
+        errors="replace",
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _stream_stderr() -> None:
+            assert proc.stderr is not None
+            broken_stderr = False
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                if not broken_stderr:
+                    stream = sys.stderr
+                    if stream is None:
+                        broken_stderr = True
+                        continue
+                    try:
+                        stream.write(line)
+                        stream.flush()
+                    except (OSError, ValueError):
+                        broken_stderr = True
+
+        reader = threading.Thread(target=_stream_stderr, daemon=True)
+        reader.start()
+        stdout = proc.stdout.read()
+        proc.stdout.close()
+        returncode = proc.wait()
+        reader.join()
+    if returncode != 0:
+        err = ("".join(stderr_lines) or stdout).strip() or f"nextest list failed ({returncode})"
+        return None, returncode if returncode > 0 else 1, err
+    return parse_test_list(stdout), 0, None
 
 
 def _prepare_batch_config(
@@ -398,18 +427,18 @@ def _run_doctests(
     request: CargoRunRequest,
     packages: list[str],
     *,
-    full: bool,
     env: dict[str, str],
 ) -> tuple[int, float]:
-    """Run `cargo test --doc` for affected doctest-enabled library packages (Invariant I5)."""
+    """Run `cargo test --doc` for affected doctest-enabled library packages (Invariant I5).
+
+    Always passes explicit `-p <pkg>` flags rather than `--workspace` because `cargo test --doc
+    --workspace` executes doctests even on crates that set `[lib] doctest = false`.
+    """
     cmd = ["cargo", "test", "--doc"]
     if request.manifest_path != "Cargo.toml":
         cmd.extend(["--manifest-path", str((request.cwd / request.manifest_path).resolve())])
-    if full:
-        cmd.append("--workspace")
-    else:
-        for pkg in sorted(set(packages)):
-            cmd.extend(["-p", pkg])
+    for pkg in sorted(set(packages)):
+        cmd.extend(["-p", pkg])
     cmd.extend(request.cargo_args)
     before = time.perf_counter()
     proc = subprocess.run(cmd, cwd=request.cwd, env=env, stdout=sys.stderr, stderr=sys.stderr)
@@ -971,7 +1000,7 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
     nextest_duration_ms = (time.perf_counter() - started) * 1000
     doctest_packages = _select_doctest_packages(request, workspace, plan, cargo_graph, files, declarations)
     doctest_exit, doctest_duration_ms = (
-        _run_doctests(request, doctest_packages, full=plan.mode == "full", env=env)
+        _run_doctests(request, doctest_packages, env=env)
         if doctest_packages and outcome != "stopped"
         else (None, None)
     )

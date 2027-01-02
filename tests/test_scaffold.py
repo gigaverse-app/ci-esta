@@ -347,3 +347,196 @@ def test_cli_init_and_add_stdout_default_write_and_overwrite_protection(
     assert cli_main(["add", "evidence-reuse", "--root", str(tmp_path), "--output", str(custom_out)]) == 0
     capsys.readouterr()
     assert PR_EVIDENCE_MARKER in custom_out.read_text(encoding="utf-8")
+
+
+def test_cargo_workflow_detects_rust_toolchain_and_uses_fail_open_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+    import subprocess
+
+    # 1. No rust-toolchain.toml -> defaults to dtolnay/rust-toolchain@stable.
+    default_res = generate(Feature.CARGO, root=tmp_path)
+    assert default_res.default_path == ".github/workflows/rust-ci.yml"
+    parsed = yaml.safe_load(default_res.content)
+    jobs = parsed["jobs"]
+    assert set(jobs) == {"plan", "check", "test", "validation-gate"}
+
+    plan_step = next(s for s in jobs["plan"]["steps"] if "actions/plan-work@v1" in s.get("uses", ""))
+    assert plan_step["with"]["install-cargo-selective"] == "true"
+    assert any(s.get("uses") == "dtolnay/rust-toolchain@stable" for s in jobs["plan"]["steps"])
+
+    assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').check) != 'false'" in jobs["check"]["if"]
+    check_run = next(s["run"] for s in jobs["check"]["steps"] if "run" in s)
+    assert "|| '--workspace'" in check_run
+    assert "--locked" not in check_run
+
+    assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').test) != 'false'" in jobs["test"]["if"]
+    cargo_step = next(s for s in jobs["test"]["steps"] if "actions/run-cargo-tests@v1" in s.get("uses", ""))
+    assert cargo_step["with"]["install-cargo-selective"] == "true"
+    assert cargo_step["with"]["doctests"] == "true"
+
+    gate = jobs["validation-gate"]
+    assert gate["if"] == "${{ !cancelled() }}"
+    assert gate["needs"] == ["plan", "check", "test"]
+    gate_with = gate["steps"][0]["with"]
+    assert gate_with["planner"] == "plan"
+    assert gate_with["lanes"] == "${{ needs.plan.outputs.lanes || '{}' }}"
+    assert json.loads(gate_with["lane-jobs"]) == {"check": ["check"], "test": ["test"]}
+
+    # 2. Cargo.lock present -> includes --locked; explicit ref overrides default branch.
+    _write(tmp_path, "Cargo.lock", "version = 3\n")
+    locked_res = generate(Feature.CARGO, root=tmp_path, ref="master")
+    locked_parsed = yaml.safe_load(locked_res.content)
+    locked_check_run = next(s["run"] for s in locked_parsed["jobs"]["check"]["steps"] if "run" in s)
+    assert "--locked" in locked_check_run
+    events = locked_parsed.get("on", locked_parsed.get(True))
+    assert events["push"]["branches"] == ["master"]
+    cache_step = next(s for s in locked_parsed["jobs"]["check"]["steps"] if "rust-cache" in s.get("uses", ""))
+    assert cache_step["with"]["save-if"] == "${{ github.ref == 'refs/heads/master' }}"
+
+    # 3. Git repo with origin/HEAD -> master auto-detects default branch.
+    git_repo = tmp_path / "git-master"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(git_repo)], check=True)
+    _write(git_repo, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+    subprocess.run(
+        ["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@e", "add", "."], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "init"], check=True
+    )
+    detected_master = yaml.safe_load(generate(Feature.CARGO, root=git_repo).content)
+    assert detected_master.get("on", detected_master.get(True))["push"]["branches"] == ["master"]
+
+    # 4. Pinned rust-toolchain.toml version -> dtolnay/rust-toolchain@1.88.0.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "1.88.0"\n')
+    pinned_res = generate(Feature.CARGO, root=tmp_path)
+    pinned_parsed = yaml.safe_load(pinned_res.content)
+    for job_id in ("plan", "check", "test"):
+        assert any(s.get("uses") == "dtolnay/rust-toolchain@1.88.0" for s in pinned_parsed["jobs"][job_id]["steps"])
+
+    # 3. Dated nightly channel -> dtolnay/rust-toolchain@master with explicit toolchain input.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "nightly-2026-01-01"\n')
+    nightly_res = generate(Feature.CARGO, root=tmp_path)
+    nightly_parsed = yaml.safe_load(nightly_res.content)
+    tc_step = next(s for s in nightly_parsed["jobs"]["plan"]["steps"] if "dtolnay/rust-toolchain" in s.get("uses", ""))
+    assert tc_step["uses"] == "dtolnay/rust-toolchain@master"
+    assert tc_step["with"]["toolchain"] == "nightly-2026-01-01"
+
+    # 4. CLI --write creates .github/workflows/rust-ci.yml and passes adoption + actionlint checks.
+    _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "1.88.0"\n')
+    assert cli_main(["init", "cargo", "--root", str(tmp_path), "--write"]) == 0
+    capsys.readouterr()
+    workflow_path = tmp_path / ".github/workflows/rust-ci.yml"
+    assert workflow_path.is_file()
+
+    adoption = inspect_adoption(tmp_path)
+    suggestion_ids = {item.id for item in adoption.suggestions}
+    assert "no-time-limit" not in suggestion_ids
+    assert "no-cancel-rule" not in suggestion_ids
+    assert "gate-indirect" not in suggestion_ids
+
+    actionlint = shutil.which("actionlint")
+    if actionlint is not None:
+        lint = subprocess.run([actionlint, "-shellcheck=-", str(workflow_path)], capture_output=True, text=True)
+        assert lint.returncode == 0, lint.stdout + lint.stderr
+
+
+def test_init_cargo_end_to_end_plans_compile_error_and_skips_readme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GV R1 & CA R1 #1: end-to-end 3-crate workspace with `ci-esta init cargo --write` and real `plan_work`."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    if shutil.which("cargo") is None:
+        pytest.skip("requires cargo")
+
+    from ci_esta.testing.cargo.graph import package_graph
+    from ci_esta.testing.cargo.workspace import load_workspace
+    from ci_esta.testing.lane_inference import resolve
+    from ci_esta.testing.work_plan import plan_work
+    from ci_esta.testing.workflow_adoption import check as check_workflow
+    from tests.testing.git_repo import commit
+
+    repo = tmp_path / "rust-ws"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    _write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta", "crates/gamma"]\nresolver = "2"\n')
+    _write(repo, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n')
+    _write(repo, "crates/alpha/src/lib.rs", "pub fn value() -> i32 { 1 }\n#[test] fn alpha_ok() { assert_eq!(value(), 1); }\n")
+    _write(
+        repo,
+        "crates/beta/Cargo.toml",
+        '[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nalpha = { path = "../alpha" }\n',
+    )
+    _write(repo, "crates/beta/src/lib.rs", "pub fn doubled() -> i32 { alpha::value() * 2 }\n#[test] fn beta_ok() { assert_eq!(doubled(), 2); }\n")
+    _write(repo, "crates/gamma/Cargo.toml", '[package]\nname = "gamma"\nversion = "0.1.0"\nedition = "2021"\n')
+    _write(repo, "crates/gamma/src/lib.rs", "pub fn other() -> i32 { 3 }\n#[test] fn gamma_ok() { assert_eq!(other(), 3); }\n")
+    _write(repo, "README.md", "# Demo workspace\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+
+    assert cli_main(["init", "cargo", "--root", str(repo), "--write"]) == 0
+    capsys.readouterr()
+    workflow_path = repo / ".github/workflows/rust-ci.yml"
+    assert workflow_path.is_file()
+    base = commit(repo)
+
+    # Generated workflow passes both actionlint and CI-esta's own workflow-adoption gate/lane check.
+    actionlint = shutil.which("actionlint")
+    if actionlint is not None:
+        lint = subprocess.run([actionlint, "-shellcheck=-", str(workflow_path)], capture_output=True, text=True)
+        assert lint.returncode == 0, lint.stdout + lint.stderr
+    assert "passed" in check_workflow(workflow_path, None, repo, "Validation gate").lower()
+
+    # Provide a module-precision fake `cargo-selective` (modeling `install-cargo-selective: 'true'`).
+    ws = load_workspace(repo)
+    tracked = set(subprocess.check_output(["git", "ls-files"], cwd=repo, text=True).splitlines())
+    mod_graph = package_graph(ws, tracked).model_copy(update={"precision": "module"})
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_cs = fake_bin / "cargo-selective"
+    fake_cs.write_text(f"#!/bin/sh\ncat <<'EOF'\n{mod_graph.model_dump_json()}\nEOF\n", encoding="utf-8")
+    fake_cs.chmod(fake_cs.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    # Positive control: compile_error! in alpha selects BOTH check and test, scopes check to alpha + beta (not gamma),
+    # and running `cargo check` with the planned flags fails loudly on `broken alpha`.
+    _write(repo, "crates/alpha/src/lib.rs", 'compile_error!("broken alpha");\n')
+    head_broken = commit(repo)
+    resolved_broken = resolve(repo, base, head_broken, None)
+    plan_broken = plan_work(
+        repo,
+        resolved_broken.config,
+        base,
+        head_broken,
+        rules=resolved_broken.rules,
+        runner_roots=resolved_broken.runner_roots,
+    )
+    assert plan_broken.lanes == {"check": True, "test": True}, plan_broken.lane_reasons
+    assert plan_broken.cargo_packages == {"check": "-p alpha -p beta"}
+
+    check_proc = subprocess.run(
+        ["cargo", "check", "--offline", "--all-targets", "--locked", *plan_broken.cargo_packages["check"].split()],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert check_proc.returncode != 0
+    assert "broken alpha" in check_proc.stderr
+
+    # Negative control: README.md-only edit skips both check and test.
+    _write(repo, "README.md", "# Demo workspace (updated docs)\n")
+    head_docs = commit(repo)
+    resolved_docs = resolve(repo, head_broken, head_docs, None)
+    plan_docs = plan_work(
+        repo,
+        resolved_docs.config,
+        head_broken,
+        head_docs,
+        rules=resolved_docs.rules,
+        runner_roots=resolved_docs.runner_roots,
+    )
+    assert plan_docs.lanes == {"check": False, "test": False}, plan_docs.lane_reasons
+    assert plan_docs.cargo_packages == {}

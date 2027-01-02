@@ -23,6 +23,7 @@ Each piece is matched to the shape of the shared work:
 | [`weekly-checkpoint`](../docs/weekly-checkpoints.md) | composite action + CLI | Scheduled full validation with configurable workflows, ref and inputs |
 | [`restore-lean-packages`](../docs/lean-packages.md) | composite action | Private copies of prehydrated Lake dependencies on ephemeral Linux runners |
 | [`setup-cached-bun`](../docs/environment-cache.md#bun-dependency-downloads) | composite action | Pinned Bun, locked installation and measured dependency downloads |
+| [`setup-cargo-selective`](../docs/rust-test-selection.md#installing-cargo-selective-and-cargo-nextest) | composite action | Checksum-verified `cargo-selective` installation for module-precision Rust selection |
 | [`report-cache`](../docs/environment-cache.md#other-download-build-and-tool-caches) | composite action | Caller-owned compiler and tool caches with exact/fallback outcomes |
 | [`run-bun-tests`](../docs/bun-test-selection.md) | composite action + standalone JS API | Bun source selection with repository-owned inventory and always-run contracts |
 | `collect-ci-changes` | composite action | workflow/action/shell change classification |

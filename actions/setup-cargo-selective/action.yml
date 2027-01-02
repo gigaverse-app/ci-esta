@@ -1,0 +1,31 @@
+name: Set up cargo-selective
+description: Install a pinned, SHA-256-verified cargo-selective binary for module-precision Rust test selection.
+inputs:
+  version:
+    description: Optional cargo-selective release version. Defaults to the toolkit's pinned version; any custom version requires sha256.
+    required: false
+    default: ''
+  sha256:
+    description: Expected SHA-256 hex digest for the release archive. Required whenever version is customized.
+    required: false
+    default: ''
+outputs:
+  available:
+    description: "'true' when cargo-selective is available on PATH; 'false' on unsupported platforms."
+    value: ${{ steps.install.outputs.available }}
+  version:
+    description: Installed or detected cargo-selective version, or empty when unavailable.
+    value: ${{ steps.install.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Install checksum-verified cargo-selective
+      id: install
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        CARGO_SELECTIVE_VERSION: ${{ inputs.version }}
+        CARGO_SELECTIVE_SHA256: ${{ inputs.sha256 }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/install-cargo-selective.sh"

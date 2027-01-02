@@ -1158,3 +1158,119 @@ def test_platform_default_filter_override_still_shards_and_external_cargo_target
         )
     )
     assert res_ext_arch.exit_code == 0 and res_ext_arch.complete is True
+
+
+def test_nextest_list_streams_stderr_in_real_time_and_handles_broken_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """_nextest_list streams stderr live, preserves JSON stdout & errors, and drains pipe on broken sys.stderr."""
+    import sys
+
+    from ci_esta.testing.cargo import execution as cargo_exec_mod
+    from ci_esta.testing.cargo.execution import _nextest_list
+
+    real_popen = subprocess.Popen
+    sample_json = json.dumps({"rust-build-meta": {"target-directory": str(tmp_path / "target")}, "rust-suites": {}})
+
+    def _fake_popen_ok(cmd, **kwargs):
+        script = (
+            "import sys\n"
+            "sys.stderr.write('   Compiling core-lib v0.1.0\\n')\n"
+            "sys.stderr.flush()\n"
+            f"sys.stdout.write({sample_json!r})\n"
+            "sys.stdout.flush()\n"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_ok)
+    req = CargoRunRequest(cwd=tmp_path, output_directory=tmp_path / "out")
+    listed, rc, err = _nextest_list(req, [], {})
+    captured = capsys.readouterr()
+    assert rc == 0 and err is None and listed is not None
+    assert "Compiling core-lib v0.1.0" in captured.err
+    assert captured.out == ""
+
+    def _fake_popen_fail(cmd, **kwargs):
+        script = "import sys; sys.stderr.write('error: could not compile `app`\\n'); sys.exit(101)\n"
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_fail)
+    listed_fail, rc_fail, err_fail = _nextest_list(req, [], {})
+    captured_fail = capsys.readouterr()
+    assert listed_fail is None and rc_fail == 101
+    assert err_fail is not None and "could not compile `app`" in err_fail
+    assert "could not compile `app`" in captured_fail.err
+
+    # Broken sys.stderr must not hang or crash _nextest_list; the pipe still drains and stderr is captured.
+    class _BrokenStderr:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError("closed stderr")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("closed stderr")
+
+    monkeypatch.setattr(cargo_exec_mod.sys, "stderr", _BrokenStderr())
+    listed_broken, rc_broken, err_broken = _nextest_list(req, [], {})
+    assert listed_broken is None and rc_broken == 101
+    assert err_broken is not None and "could not compile `app`" in err_broken
+
+    # Closed Python stream (ValueError) and missing sys.stderr (None) must drain >pipe-capacity stderr without hanging.
+    import io
+
+    def _fake_popen_large_stderr(cmd, **kwargs):
+        script = (
+            "import sys\n"
+            "chunk = ('x' * 1023) + '\\n'\n"
+            "for _ in range(512):\n"
+            "    sys.stderr.write(chunk)\n"
+            "sys.stderr.write('final-diagnostic-line\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(101)\n"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(cargo_exec_mod.subprocess, "Popen", _fake_popen_large_stderr)
+    closed_stream = io.StringIO()
+    closed_stream.close()
+    for replacement in (closed_stream, None):
+        monkeypatch.setattr(cargo_exec_mod.sys, "stderr", replacement)
+        listed_big, rc_big, err_big = _nextest_list(req, [], {})
+        assert listed_big is None and rc_big == 101
+        assert err_big is not None and err_big.endswith("final-diagnostic-line")
+
+
+@requires_cargo_nextest
+def test_full_checkpoint_doctests_skip_disabled_doctest_crates(tmp_path: Path) -> None:
+    """GV R2 #1: full checkpoints pass explicit `-p` for doctest-enabled crates, never running `[lib] doctest = false`."""
+    repo = tmp_path / "full-doctest-ws"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["alpha", "beta", "gamma"]\nresolver = "2"\n')
+    write(repo, "alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "alpha/src/lib.rs", "/// ```\n/// assert_eq!(alpha::a(), 1);\n/// ```\npub fn a() -> i32 { 1 }\n#[test] fn a_ok() {}\n")
+    write(
+        repo,
+        "beta/Cargo.toml",
+        '[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2021"\n[lib]\ndoctest = false\n',
+    )
+    write(
+        repo,
+        "beta/src/lib.rs",
+        '/// ```\n/// panic!("disabled beta doctest must not run");\n/// ```\npub fn b() -> i32 { 2 }\n#[test] fn b_ok() {}\n',
+    )
+    write(repo, "gamma/Cargo.toml", '[package]\nname = "gamma"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "gamma/src/lib.rs", "/// ```\n/// assert_eq!(gamma::g(), 3);\n/// ```\npub fn g() -> i32 { 3 }\n#[test] fn g_ok() {}\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    commit(repo)
+
+    res = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            full=True,
+            run_doctests=True,
+            output_directory=tmp_path / "out-full-doctest",
+            selector="package",
+        )
+    )
+    assert res.exit_code == 0
+    assert res.doctest_exit_code == 0
+    assert res.doctest_packages == ["alpha", "gamma"]

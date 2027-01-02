@@ -85,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
                                     help="Workspace Cargo.toml path relative to --repo")
     cargo_declarations.add_argument("--cargo-selective", default="cargo-selective",
                                     help="cargo-selective executable")
+    cargo_declarations.add_argument(
+        "--scaffold",
+        action="store_true",
+        help='Print conservative inputs: ["//**"] .gv-dependencies.yaml templates for undeclared readers',
+    )
     collect = commands.add_parser("report", help="Read a GitHub Actions run and save JSON, Markdown and Prometheus")
     collect.add_argument("--repository", required=True, help="owner/repository")
     collect.add_argument("--run-id", required=True, type=int)
@@ -237,7 +242,13 @@ def main(argv: list[str] | None = None) -> int:
         return _run_declaration_report(
             "cargo-declarations",
             lambda: cargo_declarations_report(
-                args.repo, args.manifest_path, args.cargo_selective, args.json, args.strict, units=args.units
+                args.repo,
+                args.manifest_path,
+                args.cargo_selective,
+                args.json,
+                args.strict,
+                units=args.units,
+                scaffold=args.scaffold,
             ),
         )
     if args.command == "render":

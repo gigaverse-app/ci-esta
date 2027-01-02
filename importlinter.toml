@@ -31,3 +31,9 @@ name = "Bun adapter remains independent of Cargo adapter"
 type = "forbidden"
 source_modules = ["ci_esta.testing.bun"]
 forbidden_modules = ["ci_esta.testing.cargo"]
+
+[[tool.importlinter.contracts]]
+name = "Language adapters stay independent of lane resolution and planning"
+type = "forbidden"
+source_modules = ["ci_esta.testing.bun", "ci_esta.testing.cargo"]
+forbidden_modules = ["ci_esta.testing.lane_inference", "ci_esta.testing.work_plan"]

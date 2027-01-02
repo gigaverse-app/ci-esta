@@ -604,3 +604,122 @@ def test_typed_scopes_survive_declarations_and_doctest_only_targets_are_audited(
     result = audit_cargo_declarations(repo, cargo_selective=str(tool))
     assert "crates/doclib/src/doc_reader.rs" in result.audit.undeclared
     assert "crates/doclib/src/doc_reviewed.rs" not in result.audit.unreached
+
+
+def test_cargo_declarations_scaffold_emits_conservative_templates_and_never_empty_inputs(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import yaml
+
+    repo, workspace, graph = _setup_audit_repo(tmp_path)
+    # Add a second undeclared reader in a second directory AND a second line in reader.rs.
+    write(repo, "crates/core/tests/extra.rs", "#[test] fn extra() {}\n")
+    commit(repo)
+    extra_target = CargoTarget(
+        file="crates/core/tests/extra.rs",
+        package="core",
+        kind="test",
+        name="extra",
+        binary_id="core::extra",
+        test=True,
+        doctest=False,
+        package_root="crates/core",
+    )
+    ws2 = CargoWorkspace(
+        repo=workspace.repo,
+        manifest_path=workspace.manifest_path,
+        workspace_root=workspace.workspace_root,
+        target_directory=workspace.target_directory,
+        packages=workspace.packages,
+        workspace_members=workspace.workspace_members,
+        targets=(*workspace.targets, extra_target),
+        test_targets=(*workspace.test_targets, extra_target),
+        doctest_targets=workspace.doctest_targets,
+        binary_to_file={**workspace.binary_to_file, "core::extra": "crates/core/tests/extra.rs"},
+        file_to_target={**workspace.file_to_target, "crates/core/tests/extra.rs": extra_target},
+    )
+    graph2 = graph.model_copy(
+        update={
+            "targets": [
+                *graph.targets,
+                GraphTarget(
+                    file="crates/core/tests/extra.rs",
+                    package="core",
+                    kind="test",
+                    name="extra",
+                    binary_id="core::extra",
+                    test=True,
+                    doctest=False,
+                    inputs=["crates/core/Cargo.toml", "crates/core/tests/extra.rs"],
+                ),
+            ],
+            "edges": {**graph.edges, "crates/core/tests/extra.rs": []},
+            "unresolved": [
+                *graph.unresolved,
+                UnresolvedDependency(
+                    file="crates/core/src/reader.rs",
+                    line=88,
+                    kind="process",
+                    scope=UnresolvedScope(kind="any"),
+                    reason="Command::new()",
+                ),
+                UnresolvedDependency(
+                    file="crates/core/tests/extra.rs",
+                    line=10,
+                    kind="fs_read",
+                    scope=UnresolvedScope(kind="any"),
+                    reason="fs::read_dir()",
+                ),
+            ],
+        }
+    )
+    tool = _make_fake_tool(tmp_path / "cargo-selective-scaffold", graph2.model_dump_json())
+    monkeypatch.setattr(cargo_decl_mod, "load_workspace", lambda *_a, **_kw: ws2)
+
+    # --scaffold with --json is rejected cleanly.
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--scaffold", "--json"]) == 1
+    assert "--scaffold cannot be combined with --json" in capsys.readouterr().err
+
+    # --scaffold emits conservative inputs: ["//**"] templates grouped by directory with file:line comments.
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--scaffold"]) == 0
+    out = capsys.readouterr().out
+    assert "# crates/core/src/.gv-dependencies.yaml" in out
+    assert "# crates/core/tests/.gv-dependencies.yaml" in out
+    assert "# crates/core/src/reader.rs:42: fs::read_to_string()" in out
+    assert "# crates/core/src/reader.rs:88: Command::new()" in out
+    assert "# crates/core/tests/extra.rs:10: fs::read_dir()" in out
+    assert "inputs: []" not in out
+
+    docs = list(yaml.safe_load_all(out))
+    assert len(docs) == 2
+    assert docs[0] == {
+        "dependencies": [
+            {
+                "readers": ["reader.rs"],
+                "inputs": ["//**"],
+                "kind": "content",
+                "reason": "TODO: narrow to the files this reader opens",
+            }
+        ]
+    }
+    assert docs[1] == {
+        "dependencies": [
+            {
+                "readers": ["extra.rs"],
+                "inputs": ["//**"],
+                "kind": "content",
+                "reason": "TODO: narrow to the files this reader opens",
+            }
+        ]
+    }
+
+    # Writing the scaffolded manifests directly clears every undeclared reader without needing manual edits.
+    sections = out.split("\n---\n")
+    write(repo, "crates/core/src/.gv-dependencies.yaml", sections[0] + "\n")
+    write(repo, "crates/core/tests/.gv-dependencies.yaml", sections[1] + "\n")
+    commit(repo)
+    assert audit_cargo_declarations(repo, cargo_selective=str(tool)).audit.undeclared == []
+
+    # When already complete, --scaffold prints a clean comment and exits 0.
+    assert cli_main(["cargo-declarations", "--repo", str(repo), "--cargo-selective", str(tool), "--scaffold"]) == 0
+    assert "no undeclared readers" in capsys.readouterr().out

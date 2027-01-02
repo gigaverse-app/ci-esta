@@ -27,6 +27,10 @@ inputs:
   artifact-name:
     description: Upload the lane plan under this name for CI-esta's report. Empty skips the upload.
     default: test-lane-selection
+  install-cargo-selective:
+    description: "Install the pinned, checksum-verified cargo-selective binary for module-precision Rust planning when not already on PATH."
+    required: false
+    default: 'false'
 outputs:
   cargo-packages:
     description: JSON mapping selected cargo-check lanes to Cargo package flags. Fall back to --workspace if absent.
@@ -53,23 +57,37 @@ runs:
       uses: astral-sh/setup-uv@v10.0.1
       with:
         enable-cache: false
-    # Bun tests are planned from Bun's module graph. Without Bun the planner runs every lane holding them,
-    # so a repository with Bun tests in a planned lane gets Bun here unless the caller installed it already.
-    - id: bun
+    # Probe native selector tools once using the same locked runtime `plan` reuses.
+    # Full checkpoints skip both installs; missing installs fall back conservatively.
+    - id: tools
       shell: bash
       env:
         SHARED_ACTION_PATH: ${{ github.action_path }}
         PLAN_CONFIG: ${{ inputs.config }}
-      # The same locked runtime the plan step reuses, so this costs no second sync or package build.
+        PLAN_FULL: ${{ inputs.full }}
+        PLAN_INSTALL_CARGO_SELECTIVE: ${{ inputs.install-cargo-selective }}
       run: |
         bash "$SHARED_ACTION_PATH/../../scripts/ci/tool-runtime.sh" \
-          ci_esta.testing.bun.runtime ${PLAN_CONFIG:+--config "$PLAN_CONFIG"} --github-output "$GITHUB_OUTPUT"
-    - if: ${{ steps.bun.outputs.install == 'true' }}
+          ci_esta.testing.planner_tools ${PLAN_CONFIG:+--config "$PLAN_CONFIG"} \
+          --full "$PLAN_FULL" --install-cargo-selective "$PLAN_INSTALL_CARGO_SELECTIVE" \
+          --github-output "$GITHUB_OUTPUT"
+    - if: ${{ steps.tools.outputs.install-bun == 'true' }}
       uses: oven-sh/setup-bun@v2
       # A failed install leaves the planner's conservative fallback: every Bun lane runs.
       continue-on-error: true
       with:
-        bun-version-file: ${{ steps.bun.outputs.version-file }}
+        bun-version-file: ${{ steps.tools.outputs.bun-version-file }}
+    - name: Install cargo-selective for module-precision Rust planning
+      id: cargo-selective
+      if: ${{ steps.tools.outputs.install-cargo-selective == 'true' }}
+      # A failed install leaves the planner's conservative package-precision fallback.
+      continue-on-error: true
+      shell: bash
+      env:
+        SHARED_ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash "$SHARED_ACTION_PATH/../../scripts/ci/install-cargo-selective.sh"
     - uses: actions/cache@v5
       continue-on-error: true
       with:

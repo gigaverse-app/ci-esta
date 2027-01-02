@@ -16,7 +16,7 @@ from pytest_selective.ci import Lane, LaneConfig
 from pytest_selective.impact_models import ImpactConfig
 
 from ci_esta.adoption import CARGO_NEXTEST, CARGO_TEST
-from ci_esta.testing.bun import runtime as bun_runtime
+from ci_esta.testing import planner_tools as bun_runtime
 from ci_esta.testing.cargo.graph import package_graph
 from ci_esta.testing.cargo.lanes import cargo_lane_reasons
 from ci_esta.testing.cargo.workspace import load_workspace

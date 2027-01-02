@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import posixpath
 from collections.abc import Mapping, Sequence
 
 from ci_esta.testing.native.models import DeclarationAudit
@@ -39,6 +41,48 @@ def render_declaration_audit(
     if not sections:
         return "Declarations are complete: every reachable reader is declared, reached and grouped."
     return "\n\n".join([*sections, f"Authoring rules: {GUIDE}"])
+
+
+def render_declaration_scaffold(
+    audit: DeclarationAudit,
+    undeclared_details: Mapping[str, Sequence[str]] | None = None,
+) -> str:
+    """Render conservative `inputs: ["//**"]` `.gv-dependencies.yaml` templates grouped by directory.
+
+    Never emits `inputs: []`: every scaffolded reader stays conservative until reviewed and narrowed.
+    """
+    if not audit.undeclared:
+        return "# Declarations are complete: no undeclared readers to scaffold."
+
+    by_dir: dict[str, list[str]] = {}
+    for path in audit.undeclared:
+        directory = posixpath.dirname(path)
+        by_dir.setdefault(directory, []).append(path)
+
+    documents: list[str] = []
+    for directory in sorted(by_dir):
+        manifest = f"{directory}/.gv-dependencies.yaml" if directory else ".gv-dependencies.yaml"
+        lines = [f"# {manifest}", "dependencies:"]
+        for path in by_dir[directory]:
+            reader = json.dumps(posixpath.basename(path))
+            details = [
+                " ".join(detail.splitlines()).strip()
+                for detail in (undeclared_details.get(path, ()) if undeclared_details else ())
+                if detail.strip()
+            ]
+            if details:
+                lines.append(f"  - readers: [{reader}]   # {details[0]}")
+                for extra in details[1:]:
+                    lines.append(f"    # {extra}")
+            else:
+                lines.append(f"  - readers: [{reader}]")
+            lines.extend([
+                '    inputs: ["//**"]',
+                "    kind: content",
+                '    reason: "TODO: narrow to the files this reader opens"',
+            ])
+        documents.append("\n".join(lines))
+    return "\n---\n".join(documents)
 
 
 def emit_declaration_audit(

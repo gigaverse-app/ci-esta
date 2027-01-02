@@ -35,10 +35,29 @@ dependencies in the Rust repository.
   learning. Configured flaky failures (`flaky-result = "fail"`) and terminal rerun failures emit
   `<failure>`/`<error>` and enter `failed_files` and `resolve-previous-failures`.
 - **Doctests:** `cargo-nextest` does not execute doctests. Pass `doctests: 'true'` to select
-  doctest-enabled library packages independently of `target.test`, run `cargo test --doc`, and emit
-  an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`.
+  doctest-enabled library packages independently of `target.test`, run `cargo test --doc` with
+  explicit `-p` flags (so `[lib] doctest = false` crates are skipped even on full checkpoints), and
+  emit an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`. Note that
+  `compile-scope: workspace` only widens `cargo-nextest` compilation (not `cargo test --doc`), and
+  artifact caching such as `sccache` cannot align incompatible feature sets across separate
+  invocations; when a crate's doctests rely on features enabled only by another workspace member,
+  pass the required feature flags via `cargo-args` (for example `["--all-features"]`) so both steps
+  compile with the same feature set, and use `sccache` to speed up repeated per-crate builds.
 
 ## Quickstart workflow
+
+Generate a complete starter workflow with [`ci-esta init cargo`](quickstart.md#diagnose-and-scaffold-in-one-command):
+
+```bash
+ci-esta init cargo --write   # writes .github/workflows/rust-ci.yml
+```
+
+`ci-esta init cargo` reads the channel from `rust-toolchain.toml` (falling back to `stable`),
+detects the default branch and `Cargo.lock` (adding `--locked` only when `Cargo.lock` exists), wires
+`plan-work@v1` with `install-cargo-selective: 'true'`, adds a `check` job (`cargo check --all-targets`
+falling back to `--workspace`) and a `test` job (`run-cargo-tests@v1` with
+`install-cargo-selective: 'true'` and `doctests: 'true'`), uses fail-open `toJSON(...) != 'false'`
+lane guards, and gates everything with `validation-gate@v1`.
 
 > **Toolchain note:** `dtolnay/rust-toolchain@<version>` (for example `@1.101.0`) and `@stable` run
 > `rustup default`, which a repository's `rust-toolchain.toml` overrides. `@master` requires an
@@ -47,31 +66,46 @@ dependencies in the Rust repository.
 > enforcing semver + GitHub Release checks on workflow actions (such as `just`'s `action-versions`),
 > use `actions-rust-lang/setup-rust-toolchain@v1`.
 
-`cargo-selective` is currently distributed as an x86\_64 Linux tarball on
-[GitHub Releases](https://github.com/aviadr1/cargo-selective/releases/tag/v0.1.0) (not yet on
-crates.io). Verify the release archive's SHA-256 checksum when installing it in CI:
+### Installing `cargo-selective` and `cargo-nextest`
+
+Both [`plan-work`](../actions/plan-work/action.yml) and
+[`run-cargo-tests`](../actions/run-cargo-tests/action.yml) accept `install-cargo-selective: 'true'`
+(default `'false'` to keep `@v1` upgrades behavior-preserving for existing adopters) to install the
+toolkit's pinned, SHA-256-verified `cargo-selective` `v0.2.0` binary (Linux `x86_64`/`aarch64` and
+macOS `arm64`/`x86_64`) under `$RUNNER_TEMP` and prepend it to `PATH`, while preserving any
+preinstalled binary and falling back to package precision on unsupported platforms or transient
+download errors. `plan-work` also skips installing `cargo-selective` and Bun on full checkpoints.
+`run-cargo-tests` installs `cargo-nextest` automatically via `taiki-e/install-action@v2` when
+`cargo nextest --version` is missing.
+
+If a job needs `cargo-selective` standalone (for example to run `ci-esta cargo-declarations --strict`
+or custom commands), call [`setup-cargo-selective`](../actions/setup-cargo-selective/action.yml):
+
+```yaml
+- id: cargo-selective
+  uses: gigaverse-app/ci-esta/actions/setup-cargo-selective@v1
+  # Optional overrides: any custom version requires an explicit sha256 checksum.
+  # with:
+  #   version: '0.2.0'
+  #   sha256: '18cd889de36cf12fcf9cd5f65cc5b9d08d73c1b3af70eab792f0bea4e84dbb68'
+```
+
+`setup-cargo-selective` exposes `available` (`'true'` or `'false'`) and `version` outputs, hard-fails
+on a SHA-256 mismatch or a custom `version` without `sha256`, and warns with `available=false` on
+platforms without a published binary.
+
+Minimal test job steps:
 
 ```yaml
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0
 - uses: dtolnay/rust-toolchain@stable
-- uses: taiki-e/install-action@v2
-  with:
-    tool: cargo-nextest
-- name: Install cargo-selective v0.1.0
-  shell: bash
-  run: |
-    set -euo pipefail
-    tmp_dir=$(mktemp -d)
-    curl -fsSL -o "$tmp_dir/cargo-selective.tar.gz" \
-      "https://github.com/aviadr1/cargo-selective/releases/download/v0.1.0/cargo-selective-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
-    echo "eefdef929125012b4691a02b83156a65a7029ec39e5a32b5319bfab380c049fd  $tmp_dir/cargo-selective.tar.gz" | sha256sum -c -
-    tar -xzf "$tmp_dir/cargo-selective.tar.gz" -C "$tmp_dir"
-    install -Dm755 "$(find "$tmp_dir" -type f -name cargo-selective | head -n 1)" "$HOME/.local/bin/cargo-selective"
-    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-    rm -rf "$tmp_dir"
 - uses: Swatinem/rust-cache@v2
+  with:
+    shared-key: test
+    cache-workspace-crates: true
+    save-if: ${{ github.ref == 'refs/heads/main' }}
 - id: prev
   uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
   with:
@@ -81,6 +115,8 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
 - id: cargo
   uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
   with:
+    base: ${{ needs.plan.outputs.selection-base }}
+    install-cargo-selective: 'true'
     profile: ci  # requires [profile.ci] in .config/nextest.toml; omit to use `default`
     previous-failures: ${{ steps.prev.outputs.failures-file }}
     doctests: 'true'
@@ -139,12 +175,17 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
   `if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}`.
   Use `if: ${{ !cancelled() }}` on `validation-gate` (matching `assert_no_cancel_immune_jobs` under
   `cancel-in-progress: true`).
-- **Audit declarations with `ci-esta cargo-declarations --strict`:** Put one `.gv-dependencies.yaml`
-  per directory (no crowded sidecars, never blanket-exempt `.md`), declare real non-Rust or
-  cross-language inputs (fixtures, snapshots, `RustEmbed`, `//README.md`, `//npm/runtime/**`) with
-  `kind: content`, and declare reviewed runtime/TempDir readers with `inputs: []`, a mandatory
-  `reason:`, and no `kind:`. Because `cargo-declarations` reads `git ls-files`, `git add` new
-  manifests before running it. See [dependency declarations](dependency-declarations.md#start-with-the-audit).
+- **Audit and scaffold declarations with `ci-esta cargo-declarations`:** Run
+  `ci-esta cargo-declarations --scaffold` to print conservative per-directory
+  `.gv-dependencies.yaml` templates (`inputs: ["//**"]`, `kind: content`) annotated with
+  `# file:line: detail` comments. Scaffolded templates never emit `inputs: []`; review each reader
+  and narrow `inputs` to the actual fixtures, snapshots, `RustEmbed` paths, or cross-language files
+  (`//README.md`, `//npm/runtime/**`), using `inputs: []` with a mandatory `reason:` and no `kind:`
+  only after reviewing that a runtime/TempDir reader has no repository inputs. Put one
+  `.gv-dependencies.yaml` per directory (no crowded sidecars, never blanket-exempt `.md`), `git add`
+  new manifests before auditing (since `cargo-declarations` reads `git ls-files`), and enforce
+  `ci-esta cargo-declarations --strict` in CI. See
+  [dependency declarations](dependency-declarations.md#start-with-the-audit).
 - **Quote `#` in YAML step names:** Always quote
   `- name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"`;
   an unquoted `#` starts a YAML comment and strips the PR number and head SHA needed for ownership
@@ -165,6 +206,26 @@ crates.io). Verify the release archive's SHA-256 checksum when installing it in 
   (`cargo check --all-features --all-targets --locked`) that still skips on docs-only PRs. Serialize
   in-place fixture-mutating tests with `.config/nextest.toml` `[test-groups]` (`max-threads = 1`),
   and emit `println!("cargo::rerun-if-changed=build.rs");` in file-independent `build.rs` scripts.
+
+## Rust caching best practices
+
+- **Multi-crate workspaces (`cache-workspace-crates: true` or `sccache`):** `Swatinem/rust-cache@v2`
+  defaults to `cache-workspace-crates: false`, which deletes every workspace crate's `.rmeta` and
+  `.rlib` artifacts before saving so even a warm cache hit rechecks every workspace member. For
+  multi-crate workspaces, set `cache-workspace-crates: true`, or adopt `sccache` backed by
+  `actions/cache`: because `sccache` caches per-`rustc`-invocation outputs rather than a single
+  `target/` fingerprint tree, it hits across `-p <subset>` scoped PR runs even when unselected
+  workspace members would otherwise shift Cargo's unified feature hash.
+- **Avoid throwaway PR cache uploads (`save-if`):** Pass
+  `save-if: ${{ github.ref == 'refs/heads/main' }}` (or your default branch) to
+  `Swatinem/rust-cache@v2` so PR runs restore from the warm default-branch cache without spending
+  runner seconds uploading single-PR caches that other PRs cannot read.
+- **Separate `shared-key` per job and feature profile:** Never share one `target/` cache across
+  incompatible feature sets (for example `--all-features` and `--no-default-features`) or between
+  `check` and `test` jobs. Give each job or matrix profile its own `shared-key` (such as `check`,
+  `test-all-features`, `test-no-default-features`) to keep archive sizes small and restore fast.
+- **Keep `RUSTFLAGS` and `CARGO_*` consistent:** Define `RUSTFLAGS` and `CARGO_*` environment
+  variables at workflow level rather than per job so cache keys stay aligned across runs.
 
 ## Duration-balanced sharding
 
