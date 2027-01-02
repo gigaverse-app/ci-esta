@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -29,6 +31,35 @@ def runtime_version() -> str:
         return "uninstalled source"
 
 
+def _add_declaration_parser(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    label: str,
+) -> argparse.ArgumentParser:
+    subparser = commands.add_parser(
+        name,
+        help=f"List {label} readers to declare, declarations no test reaches, and sidecars to merge",
+    )
+    subparser.add_argument("--repo", type=Path, default=Path("."))
+    subparser.add_argument("--json", action="store_true")
+    subparser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Also fail on declarations no test reaches and directories with several sidecars",
+    )
+    return subparser
+
+
+def _run_declaration_report(command: str, run_report: Callable[[], int]) -> int:
+    from ci_esta.testing.native.runner import failure
+
+    try:
+        return run_report()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"ci-esta {command}: {failure(error)}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CI-esta: GitHub Actions timing, cost estimates and evidence")
     parser.add_argument("--version", action="version", version=f"ci-esta {runtime_version()}")
@@ -43,17 +74,15 @@ def main(argv: list[str] | None = None) -> int:
     audit.add_argument("--repo", type=Path, default=Path("."))
     audit.add_argument("--gate", default="Validation gate",
                        help="The aggregate job's exact name; keep an existing required check's name")
-    declarations = commands.add_parser(
-        "bun-declarations",
-        help="List Bun readers to declare, declarations no test reaches, and sidecars to merge",
-    )
-    declarations.add_argument("--repo", type=Path, default=Path("."))
+    declarations = _add_declaration_parser(commands, "bun-declarations", "Bun")
     declarations.add_argument("--root", action="append", default=[],
                               help="Only tests under this path; repeat for several. Default: every tracked test")
     declarations.add_argument("--bun", default="bun", help="Bun executable")
-    declarations.add_argument("--json", action="store_true")
-    declarations.add_argument("--strict", action="store_true",
-                              help="Also fail on declarations no test reaches and directories with several sidecars")
+    cargo_declarations = _add_declaration_parser(commands, "cargo-declarations", "Cargo")
+    cargo_declarations.add_argument("--manifest-path", default="Cargo.toml",
+                                    help="Workspace Cargo.toml path relative to --repo")
+    cargo_declarations.add_argument("--cargo-selective", default="cargo-selective",
+                                    help="cargo-selective executable")
     collect = commands.add_parser("report", help="Read a GitHub Actions run and save JSON, Markdown and Prometheus")
     collect.add_argument("--repository", required=True, help="owner/repository")
     collect.add_argument("--run-id", required=True, type=int)
@@ -196,11 +225,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bun-declarations":
         from ci_esta.testing.bun.declarations_report import report as declarations_report
 
-        try:
-            return declarations_report(args.repo, args.root, args.bun, args.json, args.strict)
-        except ValueError as error:
-            print(f"ci-esta bun-declarations: {error}", file=sys.stderr)
-            return 1
+        return _run_declaration_report(
+            "bun-declarations",
+            lambda: declarations_report(args.repo, args.root, args.bun, args.json, args.strict),
+        )
+    if args.command == "cargo-declarations":
+        from ci_esta.testing.cargo.declarations_report import report as cargo_declarations_report
+
+        return _run_declaration_report(
+            "cargo-declarations",
+            lambda: cargo_declarations_report(
+                args.repo, args.manifest_path, args.cargo_selective, args.json, args.strict
+            ),
+        )
     if args.command == "render":
         report = CiObservabilityReportV1.model_validate_json(args.report.read_bytes())
         for path, content in ((args.markdown, render_markdown(report)), (args.prometheus, render_prometheus(report))):

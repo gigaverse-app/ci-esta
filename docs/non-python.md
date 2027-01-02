@@ -11,7 +11,7 @@ Python package installs neither pytest nor pytest-selective. The hosted reporter
 provides its own Python runtime; your application does not need Python dependencies.
 
 Timing, critical-path analysis, runner estimates, completion receipts and required
-validation gates work with Bun, TypeScript, browser tests, builds and other tools.
+validation gates work with Bun, Rust/Cargo, TypeScript, browser tests, builds and other tools.
 [Evidence reuse](evidence-reuse.md) requires matching declared inputs and completed
 validation, including execution scope and external identities where relevant.
 
@@ -76,6 +76,15 @@ revision and contract. Keep explicit reruns and manual/full checkpoints executin
 and verify changed inputs and missing proof execute too. Report elapsed time and
 summed runner-seconds separately, including observer overhead separately. A single
 pair is an observation, not a universal speedup or a billing claim.
+
+## Rust / Cargo adoption
+
+CI-esta supports Cargo workspaces and `cargo-nextest` natively without adding Python dependencies
+to the Rust repository. See [Rust / Cargo test selection](rust-test-selection.md) for the complete
+workflow quickstart, `cargo-selective` release installation, `.github/ci-lanes.json` configuration,
+fail-open `toJSON(...) != 'false'` lane guards, MSRV/`rust-toolchain.toml` handling, and
+archive-backed sharding, and see [dependency declarations](dependency-declarations.md#start-with-the-audit)
+for auditing `.gv-dependencies.yaml` manifests with `ci-esta cargo-declarations --strict`.
 
 ## Measured Bun adoption
 

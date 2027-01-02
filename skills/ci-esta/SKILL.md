@@ -22,9 +22,10 @@ human keeps merging, required-check settings, runner groups and secrets.
 - Never print, log or commit a token. Credentials go in environment variables, never in arguments.
 - Never change repository settings, rulesets, required checks, runner groups or secrets. Stop and tell the human,
   with the exact step, when the next move needs one.
-- Test selection is integral and enabled by default for adoption: use Bun native affected selection or
-  pytest-selective as appropriate. Preserve inventory, contracts, isolation and full checkpoints. Optional
-  means a consumer can explicitly opt out; it does not authorize an agent to omit selection.
+- Test selection is integral and enabled by default for adoption: use Bun native affected selection,
+  Cargo/nextest affected selection, or pytest-selective as appropriate. Preserve inventory, contracts,
+  isolation and full checkpoints. Optional means a consumer can explicitly opt out; it does not authorize
+  an agent to omit selection.
 - When a job narrows files after `plan-work`, pass its `selection-base` output to the file selector.
   Forward an empty value as a full run. On a PR merge built after the target branch advances,
   verify that unrelated target-branch changes drop out and that a lockfile changed by the PR still runs the suite.
@@ -34,19 +35,26 @@ human keeps merging, required-check settings, runner groups and secrets.
   `selective-deps` API rather than a parallel parser or reader-hash registry.
   Follow [the authoring rules](https://ci-esta.readthedocs.io/en/latest/docs/dependency-declarations.md):
   one `.gv-dependencies.yaml` per directory, not a sidecar per file; `kind: import` for scripts a reader
-  executes; `{stem}` for sibling pairs; `inputs: []` with a `reason` for reviewed readers without
-  repository inputs; `reason` instead of copied comments. For Bun, run `ci-esta bun-declarations` with
+  executes; `kind: content` for fixtures, snapshots and embedded files; `{stem}` for sibling pairs;
+  `inputs: []` with a mandatory `reason` (and no `kind:`) for reviewed runtime readers without repository
+  inputs; `reason` instead of copied comments. For Bun, run `ci-esta bun-declarations` with
   the lanes' roots first: it lists every undeclared reader, declarations no test reaches and directories
-  to merge in one run. Run it again before opening the PR and act on every line it prints.
-  Add `ci-esta bun-declarations --strict --root …` to a CI job with Bun installed so the result stays clean.
+  to merge in one run. For Cargo, run `ci-esta cargo-declarations` (requiring `cargo-selective`) to list
+  every reachable undeclared reader with `file:line:reason`, unreached `.rs` declarations and crowded
+  sidecar directories. Run the audit again before opening the PR and act on every line it prints.
+  Add `ci-esta bun-declarations --strict --root …` or `ci-esta cargo-declarations --strict` to a CI job
+  with the corresponding toolchain installed so the result stays clean.
 - When jobs exchange evidence, forward each producer's uploaded artifact identity through job and
   reusable-workflow outputs. Test a partial rerun on the adoption PR. The gate must accept retained
   successful siblings and fail on missing required proof. Attribute retained work to its producing
   attempt. Follow the [partial rerun recipe](https://ci-esta.readthedocs.io/en/latest/docs/selected-gates.md#partial-reruns-and-lane-artifacts).
-- **Re-run what failed first** whenever selection runs: `resolve-previous-failures` (Bun or pytest JUnit) feeds
-  `run-bun-tests` `previous-failures`, or the pytest changed-files list plus `ci-esta-pytest canary-run`. Previous
-  failures are re-selected even when untouched, and a still-red PR stops after that batch. Upload each run's JUnit so the
-  next run can read it. See [failed-first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/).
+- **Re-run what failed first** whenever selection runs: `resolve-previous-failures` (Bun, pytest, or
+  `test-files: nextest` JUnit) feeds `run-bun-tests` / `run-cargo-tests` `previous-failures`, or the pytest
+  changed-files list plus `ci-esta-pytest canary-run`. Always pass `output: ${{ runner.temp }}/previous-failures.txt`
+  to `actions/resolve-previous-failures` so the generated file stays outside the checkout and never trips
+  `require_committed_tree`. Previous failures are re-selected even when untouched, and a still-red PR stops
+  after that batch. Upload each run's JUnit so the next run can read it. See
+  [failed-first](https://ci-esta.readthedocs.io/en/latest/docs/failed-first/).
 - For long, independently repeatable Playwright cases, consider [test-recovery](https://ci-esta.readthedocs.io/en/latest/docs/test-recovery/)
   across CI attempts on the same commit and immutable deployment. Verify that only the failed case runs
   again and that a changed target rejects reuse. Start fresh if the plan or fixtures changed. Use
@@ -345,7 +353,8 @@ token or run ID is wrong; `matched: false` means `GATE` is not the job's exact n
 ## 4. Implement the requested adoption scope
 
 Enable affected-test selection for ordinary source changes by default. Use
-[Bun native selection](https://ci-esta.readthedocs.io/en/latest/docs/bun-test-selection.md)
+[Bun native selection](https://ci-esta.readthedocs.io/en/latest/docs/bun-test-selection.md),
+[Rust / Cargo test selection](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection.md),
 or pytest-selective, preserving discovery, preloads, contracts and full checkpoints.
 Skipping only documentation changes does not satisfy this requirement. Reserve
 full fallback for actual uncertainty, global inputs and explicit checkpoints.
@@ -410,6 +419,21 @@ including a small gate-time cost.
         with:
           needs: ${{ toJSON(needs) }}   # every need must succeed; failed, cancelled or skipped jobs fail the gate
 ```
+- **Rust / Cargo workspaces.** Follow
+  [Rust / Cargo test selection](https://ci-esta.readthedocs.io/en/latest/docs/rust-test-selection.md)
+  for the full quickstart, toolchain/MSRV rules, nextest JUnit/sharding setup, and `cargo-selective`
+  checksummed GitHub Release download. In particular:
+  - Pass `lanes-config: .github/ci-lanes.json` (with explicit `global_inputs` and closed per-lane `inputs`,
+    not bare `{"extends": "workflow"}`) to `resolve-lane-evidence`, and guard lanes fail-open with
+    `toJSON(fromJSON(needs.plan.outputs.lanes || '{}').<lane>) != 'false'` (bare `!= false` skips when
+    GitHub coerces `null` to `0`). Keep `if: ${{ !cancelled() }}` on `validation-gate`.
+  - Stage new `.gv-dependencies.yaml` manifests with `git add` before running `ci-esta cargo-declarations --strict`.
+  - Quote `- name: "PR evidence #${{ ... }}"` in YAML, pass `output: ${{ runner.temp }}/previous-failures.txt`
+    to `resolve-previous-failures`, upload `ci-work-selection.json` separately from `junit*.xml`, and pass
+    `required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'`.
+  - On archive-backed shard jobs, pass `shard-plan:`, `shard-index:`, `extract-to: ${{ github.workspace }}`
+    (for compile-time `CARGO_BIN_EXE_*`/`CARGO_MANIFEST_DIR`), scope `previous-failures` to shard `1` only,
+    and skip `Swatinem/rust-cache@v2`. Keep a separate `check` lane for `test = false` targets.
 - **Same-head control.** When the change is the workflow layout itself, add a `workflow_dispatch` input that
   reproduces the old layout (for example `entries-per-runner: '1'`), so step 6 can compare both on one commit.
 - **Reporting observer**, outside the gate. Save as `.github/workflows/observe-ci.yml` (`.yaml` if the

@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -112,15 +112,15 @@ class CargoGraph(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    schema_version: Literal["cargo-selective/graph/v1"] = "cargo-selective/graph/v1"
+    schema_version: Literal["cargo-selective/graph/v1"]
     generator: GraphGenerator
     precision: Literal["module", "package"]
-    workspace_root: str = "."
-    global_inputs: list[str] = Field(default_factory=list)
-    targets: list[GraphTarget] = Field(default_factory=list)
-    edges: dict[str, list[str]] = Field(default_factory=dict)
-    directory_inputs: dict[str, list[str]] = Field(default_factory=dict)
-    unresolved: list[UnresolvedDependency] = Field(default_factory=list)
+    workspace_root: str
+    global_inputs: list[str]
+    targets: list[GraphTarget]
+    edges: dict[str, list[str]]
+    directory_inputs: dict[str, list[str]]
+    unresolved: list[UnresolvedDependency]
 
 
 def _files_under_dir(directory: str, files: set[str]) -> set[str]:
@@ -414,12 +414,14 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         )
 
     return CargoGraph(
+        schema_version="cargo-selective/graph/v1",
         generator=GraphGenerator(name="ci-esta", version=CI_ESTA_VERSION),
         precision="package",
         workspace_root=workspace.workspace_root,
         global_inputs=list(CARGO_ENVIRONMENT_NAMES),
         targets=graph_targets,
         edges=edges,
+        directory_inputs={},
         unresolved=unresolved,
     )
 
@@ -506,15 +508,12 @@ def _cargo_can_ignore(
     return _ignore
 
 
-def close_cargo_graph(
+def build_graph_adjacency(
     cargo_graph: CargoGraph,
-    tests: list[str],
     files: set[str],
     declarations: Mapping[str, set[str]],
-    *,
-    extra_ignored: frozenset[str] = frozenset(),
-) -> InputGraph:
-    """Expand `directory_inputs`, resolve `unresolved` scopes/declarations, and compute closure."""
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Expand directory inputs, declarations, and scoped unresolved reads into adjacency + `any`-scope readers."""
     adj: dict[str, set[str]] = {node: set(targets) for node, targets in cargo_graph.edges.items()}
     for reader, dirs in cargo_graph.directory_inputs.items():
         bucket = adj.setdefault(reader, set())
@@ -535,6 +534,31 @@ def close_cargo_graph(
             adj.setdefault(item.file, set()).add(f"package:{scope.package}")
         elif scope.kind == "any" and item.file not in declarations:
             undeclared_any.add(item.file)
+    return adj, undeclared_any
+
+
+def reachable_nodes(seeds: Iterable[str], adj: Mapping[str, set[str]]) -> set[str]:
+    seen = set(seeds)
+    queue = list(seen)
+    while queue:
+        node = queue.pop()
+        for nxt in adj.get(node, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return seen
+
+
+def close_cargo_graph(
+    cargo_graph: CargoGraph,
+    tests: list[str],
+    files: set[str],
+    declarations: Mapping[str, set[str]],
+    *,
+    extra_ignored: frozenset[str] = frozenset(),
+) -> InputGraph:
+    """Expand `directory_inputs`, resolve `unresolved` scopes/declarations, and compute closure."""
+    adj, undeclared_any = build_graph_adjacency(cargo_graph, files, declarations)
 
     targets_by_file = {t.file: t for t in cargo_graph.targets if t.test or t.doctest}
     inputs: dict[str, set[str]] = {}
@@ -543,22 +567,15 @@ def close_cargo_graph(
         target = targets_by_file.get(test)
         if target is None:
             continue
-        seen = {test, *target.inputs}
-        queue = list(seen)
-        while queue:
-            node = queue.pop()
-            if node in undeclared_any:
-                reached_undeclared.add(node)
-            for nxt in adj.get(node, ()):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
+        seen = reachable_nodes((test, *target.inputs), adj)
+        reached_undeclared.update(seen & undeclared_any)
         inputs[test] = {file_of(node) for node in seen if not node.startswith("package:")}
 
     if reached_undeclared:
         raise ValueError(
             f"Undeclared non-import dependencies in {', '.join(sorted(reached_undeclared))}; "
-            "add reader-owned declarations in .gv-dependency.yaml"
+            "add reader-owned declarations in .gv-dependencies.yaml "
+            "(`ci-esta cargo-declarations` lists them with file:line:reason)"
         )
 
     env_patterns = environment_patterns(CARGO_ENVIRONMENT_NAMES)
