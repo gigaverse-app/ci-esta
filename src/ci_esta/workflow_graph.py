@@ -12,9 +12,12 @@ selects every lane the workflow runs. A file no job names, like a pull-request t
 
 from __future__ import annotations
 
+import ast
 import itertools
+import json
 import posixpath
 import re
+import shlex
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -80,20 +83,86 @@ PACKAGE_COMMANDS: dict[PackageKind, re.Pattern[str]] = {
     PackageKind.NODE: NODE_PACKAGE_COMMANDS,
 }
 #: File extensions scanned for indirect packaging commands when executed by a workflow job.
-SCRIPT_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".py", ".ps1", ".bat", ".cmd"})
+SCRIPT_EXTENSIONS = frozenset({
+    ".sh", ".bash", ".zsh", ".ksh", ".py", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".cjs", ".ts",
+})
+#: `package.json` lifecycle scripts executed automatically by `npm`/`pnpm`/`yarn`/`bun` pack or publish.
+NODE_LIFECYCLE_SCRIPTS = frozenset({
+    "prepack", "prepare", "pack", "postpack", "prepublish", "prepublishOnly", "publish", "postpublish",
+})
+#: Node pack/publish flags that take a following argument value rather than a target directory.
+NODE_PACK_VALUED_FLAGS = frozenset({
+    "--access", "--tag", "--otp", "--registry", "--pack-destination", "--destination", "-o", "--out",
+})
+#: Checkout `repository:` expressions that provably refer to this repository.
+SELF_REPOSITORY = re.compile(
+    r"^\$\{\{\s*(?:github\.repository|github\.event\.pull_request\.head\.repo\.full_name)\s*\}\}$"
+)
 
 
 def _non_comment_lines(texts: list[str]) -> list[str]:
     return [line for text in texts for line in text.splitlines() if not line.lstrip().startswith(("#", "//"))]
 
 
-def _package_kinds(texts: list[str]) -> set[PackageKind]:
-    lines = _non_comment_lines(texts)
+def _script_lines(path: str, text: str) -> list[str]:
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            pass
+        else:
+            doc_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    start = node.body[0].lineno
+                    doc_lines.update(range(start, (node.body[0].end_lineno or start) + 1))
+            return [
+                line
+                for lineno, line in enumerate(text.splitlines(), 1)
+                if lineno not in doc_lines and not line.lstrip().startswith("#")
+            ]
+    return _non_comment_lines([text])
+
+
+def _package_kinds(texts: list[str], *, already_filtered: bool = False) -> set[PackageKind]:
+    lines = texts if already_filtered else _non_comment_lines(texts)
     return {kind for kind, pattern in PACKAGE_COMMANDS.items() if any(pattern.search(line) for line in lines)}
 
 
 def _is_script(path: str, text: str) -> bool:
     return PurePosixPath(path).suffix.lower() in SCRIPT_EXTENSIONS or text.startswith("#!")
+
+
+def _node_pack_target(line: str, directory: str | None, directories: set[str]) -> str:
+    match = NODE_PACKAGE_COMMANDS.search(line)
+    if match is None:
+        return directory or ""
+    tail = line[match.end() :].split("&&", 1)[0].split("||", 1)[0].split(";", 1)[0].split("|", 1)[0].split(")", 1)[0]
+    try:
+        words = shlex.split(tail)
+    except ValueError:
+        words = tail.split()
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word in NODE_PACK_VALUED_FLAGS:
+            skip = True
+            continue
+        if word.startswith("-"):
+            continue
+        target = joined(directory, word)
+        if target is None or target in directories:
+            return target or ""
+        break
+    return directory or ""
 
 
 def lane_references(text: str, planner: str | None = None) -> set[str]:
@@ -148,8 +217,7 @@ def prerequisites(needs: dict[str, list[str]], roots: list[str]) -> set[str]:
     return reached
 
 
-def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
-    """The repository directory a step's `run` executes in: the step's, the job's or the workflow's default."""
+def _raw_working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
     for owner in (step, job, document):
         if not isinstance(owner, dict):
             continue
@@ -159,9 +227,16 @@ def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | No
             run = defaults.get("run") if isinstance(defaults, dict) else None
             value = run.get("working-directory") if isinstance(run, dict) else None
         if isinstance(value, str):
-            # An expression names a directory only at run time.
-            return None if "${{" in value else posixpath.normpath(value.strip().removeprefix("./"))
+            return value
     return None
+
+
+def working_directory(document: dict[str, Any], job: Any, step: Any) -> str | None:
+    """The repository directory a step's `run` executes in: the step's, the job's or the workflow's default."""
+    value = _raw_working_directory(document, job, step)
+    if value is None or "${{" in value:
+        return None
+    return posixpath.normpath(value.strip().removeprefix("./"))
 
 
 def run_steps(document: dict[str, Any], job: Any) -> list[tuple[str, str | None]]:
@@ -183,18 +258,48 @@ def directory_of(value: object) -> str | None:
     return None if directory == "." else directory
 
 
-def foreign_checkouts(job: Any) -> list[str]:
-    """Directories where a job checks out another repository; commands there run its files, not ours."""
+def _has_dynamic_working_directory(document: dict[str, Any], job: Any, step: Any) -> bool:
+    value = _raw_working_directory(document, job, step)
+    return value is not None and "${{" in value
+
+
+def _is_self_repository(repository: object) -> bool:
+    return not repository or (isinstance(repository, str) and bool(SELF_REPOSITORY.match(repository.strip())))
+
+
+def _checkout_paths(job: Any, *, foreign: bool) -> list[str]:
     steps = job.get("steps") if isinstance(job, dict) else None
     found = []
     for step in steps if isinstance(steps, list) else []:
         if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/checkout@"):
             continue
         options = step.get("with") if isinstance(step.get("with"), dict) else {}
-        repository = options.get("repository")
-        if isinstance(repository, str) and "${{" not in repository and (directory := directory_of(options.get("path"))):
+        is_self = _is_self_repository(options.get("repository"))
+        if (not is_self if foreign else is_self) and (directory := directory_of(options.get("path"))):
             found.append(directory)
     return found
+
+
+def self_checkouts(job: Any) -> list[str]:
+    """Directories where a job checks out this same repository under a subdirectory `path:`."""
+    return _checkout_paths(job, foreign=False)
+
+
+def foreign_checkouts(job: Any) -> list[str]:
+    """Directories where a job checks out another repository; commands there run its files, not ours."""
+    return _checkout_paths(job, foreign=True)
+
+
+def checkout_relative(directory: str | None, checkouts: list[str]) -> str | None:
+    """Strip a self-checkout `path:` prefix so paths resolve against this repository's root."""
+    if directory is None:
+        return None
+    for root in checkouts:
+        if directory == root:
+            return None
+        if directory.startswith(root + "/"):
+            return directory[len(root) + 1 :]
+    return directory
 
 
 def local_actions(job: Any) -> list[str]:
@@ -380,15 +485,28 @@ class WorkflowGraph:
         from pytest_selective.impact_graph import within
 
         foreign = foreign_checkouts(job)
+        self_dirs = self_checkouts(job)
         commands = []
         node_package_dirs: set[str] = set()
-        for command, directory in command_lines(run_steps(document, job)):
-            if not command.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(command):
-                node_package_dirs.add(directory or "")
-            if any(within(directory or ".", path) for path in foreign):
+        script_dirs: dict[str, str | None] = {}
+        steps = job.get("steps") if isinstance(job, dict) else None
+        for step in steps if isinstance(steps, list) else []:
+            if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
-            commands.append(command)
-            inputs |= self.references([command], seen, working_dir=directory)
+            dynamic_dir = _has_dynamic_working_directory(document, job, step)
+            raw_dir = working_directory(document, job, step)
+            step_dir = None if raw_dir in {None, "."} else raw_dir
+            for command, directory in command_lines([(step["run"], step_dir)]):
+                mapped_dir = checkout_relative(directory, self_dirs)
+                if not dynamic_dir and not command.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(command):
+                    node_package_dirs.add(_node_pack_target(command, mapped_dir, self.directories))
+                if any(within(directory or ".", path) for path in foreign):
+                    continue
+                commands.append(command)
+                referenced = self.references([command], seen, working_dir=mapped_dir)
+                inputs |= referenced
+                for path in referenced:
+                    script_dirs.setdefault(path, mapped_dir)
         package_kinds = _package_kinds(texts)
         # Only `uses` executes a reusable workflow. Reading its YAML is a direct input.
         uses = job.get("uses") if isinstance(job, dict) else None
@@ -406,18 +524,32 @@ class WorkflowGraph:
                 # `uses: ./` is the repository's own action, which no path token names.
                 seen.add(directory)
                 inputs |= self.action(directory, seen)
+        for step in steps if isinstance(steps, list) else []:
+            if not isinstance(step, dict) or not isinstance(step.get("uses"), str) or not step["uses"].startswith("./"):
+                continue
+            action_dir = posixpath.normpath(step["uses"].removeprefix("./") or ".")
+            options = step.get("with") if isinstance(step.get("with"), dict) else {}
+            for command, directory in command_lines(self.composite_commands(action_dir, options)):
+                if not command.lstrip().startswith("#") and NODE_PACKAGE_COMMANDS.search(command):
+                    mapped_dir = checkout_relative(directory, self_dirs)
+                    node_package_dirs.add(_node_pack_target(command, mapped_dir, self.directories))
         declared, contents = self.declared_inputs(inputs)
         inputs |= declared
         content_inputs |= contents
         condition = job.get("if") if isinstance(job, dict) else None
         job_lanes = lane_references(str(condition)) if condition is not None else set()
         action_texts = [text for path in sorted(inputs) for text in self.action_texts.get(path, [])]
-        script_texts = [
-            text
-            for path in sorted(inputs)
-            if not is_workflow(path) and (text := self.text(path)) and _is_script(path, text)
-        ]
-        package_kinds |= _package_kinds([*action_texts, *script_texts])
+        package_kinds |= _package_kinds(action_texts)
+        for path in sorted(inputs):
+            if is_workflow(path) or not (text := self.text(path)) or not _is_script(path, text):
+                continue
+            lines = _script_lines(path, text)
+            package_kinds |= _package_kinds(lines, already_filtered=True)
+            for line, line_dir in command_lines([("\n".join(lines), script_dirs.get(path))]):
+                if NODE_PACKAGE_COMMANDS.search(line):
+                    node_package_dirs.add(_node_pack_target(line, line_dir, self.directories))
+        if PackageKind.NODE in package_kinds:
+            package_kinds |= self._node_lifecycle_package_kinds(node_package_dirs, seen)
         commands += [*strings(metadata), *action_texts]
         return Job(
             lanes=lanes,
@@ -428,6 +560,40 @@ class WorkflowGraph:
             modules=self.modules(commands),
             content_inputs=content_inputs,
         )
+
+    def _node_lifecycle_package_kinds(self, node_dirs: set[str], seen: set[str]) -> set[PackageKind]:
+        """Inspect `package.json` pack/publish lifecycle scripts for indirect packaging commands."""
+        if node_dirs:
+            manifests = [
+                posixpath.join(directory, "package.json")
+                for directory in sorted(node_dirs)
+                if posixpath.join(directory, "package.json") in self.files
+            ]
+        else:
+            manifests = [
+                path
+                for path in sorted(self.files)
+                if posixpath.basename(path) == "package.json" and "node_modules/" not in path
+            ]
+        found: set[PackageKind] = set()
+        for manifest in manifests:
+            try:
+                document = json.loads(self.text(manifest) or "{}")
+            except json.JSONDecodeError:
+                continue
+            scripts = document.get("scripts") if isinstance(document, dict) else None
+            if not isinstance(scripts, dict):
+                continue
+            manifest_dir = posixpath.dirname(manifest) or None
+            for name in NODE_LIFECYCLE_SCRIPTS:
+                command = scripts.get(name)
+                if not isinstance(command, str):
+                    continue
+                found |= _package_kinds([command])
+                for ref in sorted(self.references([command], set(seen), working_dir=manifest_dir)):
+                    if not is_workflow(ref) and (text := self.text(ref)) and _is_script(ref, text):
+                        found |= _package_kinds(_script_lines(ref, text), already_filtered=True)
+        return found
 
     def console_scripts(self) -> dict[str, str]:
         """Every tracked project's `[project.scripts]`, as name to module."""

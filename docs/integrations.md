@@ -208,7 +208,8 @@ narrows CI changes only once you drop the `.github/` entries it replaces. Hand-w
 
 **Package jobs.** A job that builds, checks, installs or publishes a package runs when its
 ecosystem's package inputs change, as the build tools list them (including commands invoked
-through local composite actions, reusable workflows or executed scripts):
+through local composite actions, reusable workflows, `package.json` pack/publish lifecycle
+scripts, or executed shell/Python/JS/TS scripts):
 
 | Ecosystem | Commands | Packages | Inputs | Read by |
 | --- | --- | --- | --- | --- |
@@ -220,7 +221,10 @@ Python package jobs follow `pyproject.toml` packages only, Node/Bun package jobs
 embeds runs the Python build, while a docs page, a test or an unrelated `package.json` does
 not, and a Node tarball job is unaffected by an unbuildable `pyproject.toml` in another
 directory. A deleted manifest, a deleted file beside a package input, or a package the tools
-cannot build or list runs that ecosystem's package jobs conservatively.
+cannot build or list runs that ecosystem's package jobs conservatively. Indirect builds that
+do not spell a recognized packaging command in those files (for example `make wheel` or
+`subprocess.run(["uv", "build"])`) are not inferred automatically and must declare their
+inputs in the lane configuration or via a `rules` entry.
 
 Bun tests get the same lane planning. A lane whose roots hold `*.test.ts` or `*.spec.tsx`
 files is selected from Bun's own module graph ([Bun lanes](bun-test-selection.md#whole-lane-planning)).

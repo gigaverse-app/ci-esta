@@ -157,12 +157,16 @@ def package_inputs(
             raise PackageInputsUnavailable("no buildable pyproject.toml manifest found")
         packages.update(python_packages)
     if PackageKind.NODE in selected:
+        targeted = set(node_directories or ())
+        for target_dir in sorted(targeted):
+            expected = posixpath.join(target_dir, "package.json")
+            if expected not in files:
+                raise PackageInputsUnavailable(f"{expected}: package.json not found")
         node_manifests = [
             manifest
             for manifest in sorted(files)
             if posixpath.basename(manifest) == "package.json" and "node_modules/" not in manifest
         ]
-        targeted = set(node_directories or ())
         public_or_targeted: list[str] = []
         private_fallback: list[str] = []
         for manifest in node_manifests:
