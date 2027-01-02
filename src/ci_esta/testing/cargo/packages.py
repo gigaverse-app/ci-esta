@@ -29,7 +29,12 @@ def _members(workspace: CargoWorkspace, lane: Lane) -> set[str]:
         for name in workspace.workspace_members
         if any(within(workspace.packages[name].package_root, root) for root in lane.roots)
     }
-    return roots | {t.package for t in workspace.targets if any(within(t.file, root) for root in lane.roots)}
+    # A source-only root (such as src/) can claim its parent package. A foreign
+    # example pointing into that root must never expand the lane's MSRV support.
+    return roots | {
+        t.package for t in workspace.targets
+        if within(t.file, t.package_root) and any(within(t.file, root) for root in lane.roots)
+    }
 
 
 def _compile_lane(workspace: CargoWorkspace, lane: Lane, members: set[str]) -> Lane:
@@ -54,6 +59,11 @@ def _arguments(workspace: CargoWorkspace, lane: str, packages: set[str]) -> str:
         print(f"::notice::Cargo lane {lane!r} has an unsafe package name. Using --workspace.", file=sys.stderr)
         return "--workspace"
     return " ".join(f"-p {name}" for name in sorted(packages))
+
+
+def full_arguments(workspace: CargoWorkspace, name: str, lane: Lane) -> str:
+    """Restrict the full run to supported members even when test identity is ambiguous."""
+    return _arguments(workspace, name, _members(workspace, lane))
 
 
 def plan_cargo_checks(

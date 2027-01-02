@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from ci_esta.git import tracked_files
 from ci_esta.testing.cargo.graph import CargoGraph, CargoRunner, load_graph
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES
-from ci_esta.testing.cargo.workspace import CargoWorkspace, load_workspace
+from ci_esta.testing.cargo.workspace import AmbiguousCargoTargets, CargoWorkspace, load_workspace
 from ci_esta.testing.cargo_targets import _SKIP_MANIFEST_DIRS, discover_cargo_manifests, workspace_owns_member
 from ci_esta.testing.native.lanes import native_lane_reasons
 from ci_esta.testing.native.runner import failure, repository_path
@@ -210,10 +210,11 @@ def cargo_check_lanes(
     downstream_workflows: set[str],
 ) -> WorkPlan:
     """Finish non-test admission, grouping check lanes by the workspace their commands invoke."""
-    from ci_esta.testing.cargo.packages import WorkPlan, plan_cargo_checks
+    from ci_esta.testing.cargo.packages import WorkPlan, full_arguments, plan_cargo_checks
 
     result = WorkPlan.model_validate(plan.model_dump())
     groups: dict[str, dict[str, Lane]] = {}
+    covered: dict[str, set[str]] = {}
     for name, lane in lanes.items():
         if not plan.changed and not plan.lanes[name]:
             continue
@@ -228,12 +229,23 @@ def cargo_check_lanes(
             if manifests - _member_manifests(workspace):
                 raise ValueError("one lane spans multiple Cargo workspaces")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            # No trustworthy inventory means no safe package list, even for a sub-root lane.
             result.lanes[name] = True
             result.lane_reasons[name] = [f"full-suite fallback: Cargo workspace unavailable: {failure(error)}"]
-            result.cargo_packages[name] = "--workspace"
+            result.cargo_packages[name] = (
+                full_arguments(error.workspace, name, lane)
+                if isinstance(error, AmbiguousCargoTargets) else "--workspace"
+            )
         else:
             groups.setdefault(workspace.manifest_path, {})[name] = lane
+            covered[name] = _member_manifests(workspace)
+    pending = {name: lanes[name] for name in covered if not result.lanes[name]}
+    if pending:
+        unmapped = _unmapped_manifest_reasons(
+            cache.repo, pending, set(plan.changed), _tracked_manifests(cache.repo), covered
+        )
+        for name, reasons in unmapped.items():
+            result.lanes[name] = True
+            result.lane_reasons[name] = reasons
     for manifest, group in groups.items():
         workspace = cache.workspace(manifest)
         graph = None
@@ -526,34 +538,35 @@ def cargo_lane_reasons(
         cargo_owner_lanes.update(extra_reasons)
         _merge_reasons(reasons, extra_reasons)
 
-    # For any manifest not evaluated for a lane (e.g. a test fixture, an excluded crate under a
-    # parent lane root, or a crate evaluated only for another lane), skip `cargo metadata` and match
-    # changed files against its directory plus its transitive TOML `path` dependency directories.
+    pending = {name: lanes[name] for name in cargo_owner_lanes - admitted_set}
+    _merge_reasons(reasons, _unmapped_manifest_reasons(repo, pending, changed, all_manifests, lane_covered))
+    return reasons
+
+
+def _unmapped_manifest_reasons(
+    repo: Path,
+    lanes: dict[str, Lane],
+    changed: set[str],
+    all_manifests: list[str],
+    lane_covered: dict[str, set[str]],
+) -> dict[str, list[str]]:
+    """Check unevaluated manifests and their transitive path inputs without invoking Cargo on fixtures."""
     from pytest_selective.impact_graph import within
 
-    unadmitted_cargo = [name for name in lanes if name in cargo_owner_lanes and name not in admitted_set]
-    if unadmitted_cargo:
-        evaluated_anywhere = {m for cov in lane_covered.values() for m in cov}
-        for other_manifest in all_manifests:
-            if other_manifest in evaluated_anywhere:
-                target_lanes = [
-                    name
-                    for name in unadmitted_cargo
-                    if other_manifest not in lane_covered.get(name, ())
-                    and any(within(other_manifest, root) for root in lanes[name].roots)
-                ]
-            else:
-                target_lanes = [
-                    name for name in unadmitted_cargo if other_manifest not in lane_covered.get(name, ())
-                ]
-            if not target_lanes:
-                continue
-            input_dirs = _manifest_input_dirs(repo, other_manifest, all_manifests)
-            hits = sorted(path for path in changed if _path_matches_manifest_dirs(path, input_dirs))
-            if hits:
-                reason = f"unmapped Cargo manifest input: {hits[0]} (under {other_manifest})"
-                for name in target_lanes:
-                    bucket = reasons.setdefault(name, [])
-                    if reason not in bucket:
-                        bucket.append(reason)
+    reasons: dict[str, list[str]] = {}
+    evaluated = {manifest for covered in lane_covered.values() for manifest in covered}
+    for manifest in all_manifests:
+        owners = [
+            name for name, lane in lanes.items()
+            if manifest not in lane_covered.get(name, ())
+            and (manifest not in evaluated or any(within(manifest, root) for root in lane.roots))
+        ]
+        if not owners:
+            continue
+        input_dirs = _manifest_input_dirs(repo, manifest, all_manifests)
+        hits = sorted(path for path in changed if _path_matches_manifest_dirs(path, input_dirs))
+        if hits:
+            reason = f"unmapped Cargo manifest input: {hits[0]} (under {manifest})"
+            for name in owners:
+                reasons.setdefault(name, []).append(reason)
     return reasons

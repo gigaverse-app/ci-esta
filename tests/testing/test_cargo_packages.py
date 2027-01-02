@@ -453,9 +453,11 @@ jobs:
     return commit(repo)
 
 
-@pytest.mark.parametrize("command", ["check", "ck", "+stable clippy", "doc", "build", "fmt", "package --locked --no-verify"])
+@pytest.mark.parametrize("command", ["check", "ck", "+stable clippy", "doc", "build", "fmt"])
 def test_zero_config_check_commands(tmp_path: Path, command: str):
     repo, _ = _init_rust_workspace(tmp_path)
+    if command == "ck":
+        write(repo, ".cargo/config.toml", '[alias]\nck = "check"\n')
     base = _workflow(repo, check=f"cargo {command}")
     write(repo, APP, "pub fn changed() {}\n")
     head = commit(repo)
@@ -471,7 +473,7 @@ def test_exempt_commands_and_combined_job(tmp_path: Path):
     repo, _ = _init_rust_workspace(tmp_path)
     base = _workflow(
         repo,
-        setup="cargo install tool && cargo fetch && cargo login && cargo metadata && cargo clean",
+        setup="cargo install tool && cargo binstall just && cargo fetch && cargo login && cargo metadata && cargo clean",
         rust="cargo test && cargo check",
     )
     assert infer(repo, base, base).runner_roots == {"rust": {LaneRunner.CARGO: ["."], LaneRunner.CARGO_CHECK: ["."]}}
@@ -598,3 +600,118 @@ pub fn validate() {
     result = _plan(ws, graph, "gen.txt")
     assert result.cargo_packages == {"check": "--workspace"}
     _check(repo, result.cargo_packages["check"], error="compile-time read failed")
+
+
+@pytest.mark.parametrize("command", ["just check", "cargo check && just check-tools"])
+def test_unevaluated_nested_workspace_runs_the_whole_check_lane(tmp_path: Path, monkeypatch, command: str):
+    monkeypatch.setenv("PATH", str(Path(_selective_binary()).parent), prepend=os.pathsep)
+    repo, _ = _init_rust_workspace(tmp_path)
+    write(repo, "tools/Cargo.toml", '[workspace]\n[package]\nname="tool"\nversion="0.1.0"\nedition="2021"\n')
+    write(repo, "tools/src/lib.rs", "pub fn tool() {}\n")
+    write(
+        repo, "justfile",
+        "check: check-tools\n    cargo check\ncheck-tools:\n    cargo check --manifest-path tools/Cargo.toml\n",
+    )
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True)
+    base = _workflow(repo, check=command)
+    config = LaneConfig(graph=ImpactConfig(test_roots=["tests"]), lanes=LANES)
+    roots = {"check": {LaneRunner.CARGO_CHECK: ["."]}}
+    write(repo, "README.md", "# Changed\n")
+    assert not work_plan.plan_work(repo, config, base, commit(repo), runner_roots=roots).cargo_packages
+    write(repo, "tools/src/lib.rs", 'compile_error!("broken tool");\n')
+    result = work_plan.plan_work(repo, config, base, commit(repo), runner_roots=roots)
+    assert result.cargo_packages == {"check": "--workspace"}
+    assert "unmapped Cargo manifest input: tools/src/lib.rs" in str(result.lane_reasons)
+    _check(repo, result.cargo_packages["check"], "--manifest-path", "tools/Cargo.toml", error="broken tool")
+
+
+@pytest.mark.parametrize("command", ["binstall just", "custom-installer"])
+def test_tool_setup_preserves_python_docs_skip_without_a_manifest(tmp_path: Path, command: str):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path, "tests/test_ok.py", "def test_ok(): pass\n")
+    write(tmp_path, "README.md", "# Before\n")
+    base = _workflow(tmp_path, py=f"cargo {command} && pytest tests")
+    write(tmp_path, "README.md", "# After\n")
+    head = commit(tmp_path)
+    resolved = infer(tmp_path, base, head)
+    assert not resolved.lanes_for(LaneRunner.CARGO_CHECK)
+    result = work_plan.plan_work(tmp_path, resolved.config, base, head, runner_roots=resolved.runner_roots)
+    assert result.lanes == {"py": False}, result.lane_reasons
+
+
+def test_package_graph_attributes_external_example_modules_to_declaring_member(tmp_path: Path):
+    repo, _ = _init_rust_workspace(tmp_path)
+    with (repo / "crates/app/Cargo.toml").open("a") as manifest:
+        manifest.write('[[example]]\nname="demo"\npath="../cli-notests/extra/demo.rs"\n')
+    folder = "crates/cli-notests/extra"
+    write(repo, f"{folder}/demo.rs", "mod bar; fn main() {}\n")
+    write(repo, f"{folder}/bar.rs")
+    commit(repo)
+    _check(repo, "--workspace")
+    conflict = f"{folder}/bar/mod.rs"
+    write(repo, conflict)
+    commit(repo)
+    ws = load_workspace(repo)
+    lanes = {**LANES, "msrv": Lane(roots=["crates/app"])}
+    result = _plan(ws, package_graph(ws, set(tracked_files(repo))), conflict, lanes=lanes)
+    assert result.cargo_packages == {"check": "-p app-crate -p cli-notests", "msrv": "-p app-crate"}
+    _check(repo, "-p cli-notests")
+    _check(repo, result.cargo_packages["msrv"], "--target-dir", "target/fresh", error="E0761")
+
+
+@pytest.mark.parametrize("alias", ['"test -p app-crate"', '["test", "-p", "app-crate"]'])
+def test_test_alias_keeps_runtime_inputs_and_unknown_commands_run_full(tmp_path: Path, monkeypatch, alias: str):
+    monkeypatch.setenv("PATH", str(Path(_selective_binary()).parent), prepend=os.pathsep)
+    repo, _ = _init_rust_workspace(tmp_path)
+    write(repo, ".cargo/config.toml", f"[alias]\nverify = {alias}\n")
+    write(repo, APP, """
+#[test]
+fn runtime() {
+    assert_eq!(std::fs::read_to_string("data.txt").unwrap(), "ok");
+}
+""")
+    write(repo, "crates/app/data.txt", "ok")
+    command = ["cargo", "verify", "--offline"]
+    subprocess.run(command, cwd=repo, check=True, capture_output=True)
+    base = _workflow(
+        repo, verify="cargo verify", direct="cargo test -p app-crate",
+        unknown="cargo mystery", package="cargo package --locked --no-verify",
+    )
+    write(repo, "crates/app/data.txt", "broken")
+    head = commit(repo)
+    resolved = infer(repo, base, head)
+    assert resolved.runner_roots["verify"] == resolved.runner_roots["direct"] == {LaneRunner.CARGO: ["."]}
+    result = work_plan.plan_work(repo, resolved.config, base, head, runner_roots=resolved.runner_roots)
+    assert result.lanes == {"verify": True, "direct": True, "unknown": True, "package": True}, result.lane_reasons
+    assert result.cargo_packages == {"unknown": "--workspace", "package": "--workspace"}
+    override = {**resolved.runner_roots, "verify": {LaneRunner.CARGO_CHECK: ["."]}}
+    forced = work_plan.plan_work(repo, resolved.config, base, head, runner_roots=override)
+    assert forced.cargo_packages["verify"] == "--workspace"
+    failed = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+    assert failed.returncode == 101 and "runtime ... FAILED" in failed.stdout
+
+
+@pytest.mark.parametrize("collision", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_msrv_keeps_member_roots_on_full_and_fallback(tmp_path: Path, collision: bool, explicit: bool):
+    repo, _ = _init_rust_workspace(tmp_path)
+    with (repo / "crates/cli-notests/Cargo.toml").open("a") as manifest:
+        manifest.write('[[example]]\nname="foreign"\npath="../app/extra/demo.rs"\n')
+        if collision:
+            for name in ("one", "two"):
+                manifest.write(f'[[bin]]\nname="{name}"\npath="src/main.rs"\n')
+    write(repo, "crates/app/extra/demo.rs", "fn main() {}\n")
+    write(repo, CLI, 'compile_error!("unsupported cli"); fn main() {}\n')
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True)
+    base = _workflow(repo, msrv="cargo check")
+    with (repo / "Cargo.lock").open("a") as lock:
+        lock.write("# edit\n")
+    head = commit(repo)
+    lane = Lane(roots=["crates/app", "crates/core"])
+    config = LaneConfig(graph=ImpactConfig(test_roots=["tests"]), lanes={"msrv": lane})
+    roots = {"msrv": {LaneRunner.CARGO_CHECK: lane.roots}} if explicit else None
+    for full in (False, True):
+        result = work_plan.plan_work(repo, config, base, head, full=full, runner_roots=roots)
+        assert result.cargo_packages == {"msrv": "-p app-crate -p core-lib"}, result.lane_reasons
+    _check(repo, result.cargo_packages["msrv"])
+    _check(repo, "--workspace", error="unsupported cli")

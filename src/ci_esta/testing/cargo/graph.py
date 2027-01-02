@@ -376,6 +376,13 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         if owner is not None:
             pkg_files[owner].add(path)
 
+    # An example or other target can live inside another crate. Cargo resolves its
+    # ordinary `mod` declarations relative to that target, regardless of package roots.
+    for target in workspace.targets:
+        if _owner_package(target.file, roots_longest_first) != target.package:
+            siblings = _files_under_dir(posixpath.dirname(target.file), files)
+            pkg_files[target.package].update(path for path in siblings if path.endswith(".rs"))
+
     owner_nodes: dict[str, tuple[set[str], str, str]] = {
         f"package:{name}": (pkg_files[name], pkg.package_root, name)
         for name, pkg in sorted(workspace.packages.items())

@@ -64,6 +64,14 @@ class CargoWorkspace:
         return (self.repo / self.workspace_root).resolve()
 
 
+class AmbiguousCargoTargets(ValueError):
+    """Metadata is usable for full package coverage but cannot identify individual tests."""
+
+    def __init__(self, details: str, workspace: CargoWorkspace):
+        super().__init__(f"Multiple Cargo test targets share the same source file: {details}")
+        self.workspace = workspace
+
+
 def _load_external_path_package(
     repo: Path,
     pkg_dir: Path,
@@ -394,12 +402,8 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
             collisions.setdefault(target.file, [file_to_target[target.file].binary_id]).append(target.binary_id)
         else:
             file_to_target[target.file] = target
-    if collisions:
-        details = "; ".join(f"{path} ({', '.join(ids)})" for path, ids in sorted(collisions.items()))
-        raise ValueError(f"Multiple Cargo test targets share the same source file: {details}")
-
     binary_to_file = {target.binary_id: target.file for target in sorted_targets}
-    return CargoWorkspace(
+    workspace = CargoWorkspace(
         repo=resolved_repo,
         manifest_path=posixpath.normpath(manifest_path.replace("\\", "/")),
         workspace_root=ws_root,
@@ -410,5 +414,9 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
         test_targets=test_targets,
         doctest_targets=doctest_targets,
         binary_to_file=binary_to_file,
-        file_to_target=file_to_target,
+        file_to_target={} if collisions else file_to_target,
     )
+    if collisions:
+        details = "; ".join(f"{path} ({', '.join(ids)})" for path, ids in sorted(collisions.items()))
+        raise AmbiguousCargoTargets(details, workspace)
+    return workspace

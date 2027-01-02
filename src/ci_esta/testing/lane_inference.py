@@ -31,7 +31,13 @@ from pytest_selective.impact_models import GitTree, ImpactConfig
 from pytest_selective.input_policy import DEFAULT_GLOBAL_INPUTS
 
 from ci_esta.git import git
-from ci_esta.testing.cargo_targets import CARGO_NO_SOURCE, CARGO_SUBCOMMAND, CARGO_TEST_COMMAND, workspace_owns_member
+from ci_esta.testing.cargo_targets import (
+    CARGO_COMPILE,
+    CARGO_NO_SOURCE,
+    CARGO_SUBCOMMAND,
+    CARGO_TEST_COMMAND,
+    workspace_owns_member,
+)
 from ci_esta.testing.lane_rules import Rule, effective
 from ci_esta.workflow_graph import (
     ALL,
@@ -221,13 +227,53 @@ def _split_shell_segments(line: str) -> list[str]:
     return [segment.strip() for segment in segments if segment.strip()]
 
 
+def _cargo_alias(graph: WorkflowGraph, directory: str | None, name: str) -> str | None:
+    """Read simple string and argv aliases from the nearest checked-in Cargo config."""
+    here = PurePosixPath(directory or ".")
+    for parent in (here, *here.parents):
+        for filename in ("config", "config.toml"):
+            config = (parent / ".cargo" / filename).as_posix()
+            if config not in graph.files:
+                continue
+            try:
+                aliases = tomllib.loads(graph.text(config) or "").get("alias", {})
+            except tomllib.TOMLDecodeError:
+                return None
+            if not isinstance(aliases, dict):
+                return None
+            if name in aliases:
+                value = aliases[name]
+                if isinstance(value, list) and all(isinstance(arg, str) for arg in value):
+                    return shlex.join(value)
+                return value if isinstance(value, str) else None
+            break
+    return None
+
+
+def _cargo_command(
+    segment: str, match: re.Match[str], directory: str | None, graph: WorkflowGraph
+) -> tuple[LaneRunner | None, str]:
+    """Unknown subcommands may execute arbitrary code, so they require full admission."""
+    name = match[1]
+    if name not in CARGO_COMPILE and "--config" not in segment:
+        alias = _cargo_alias(graph, directory, name)
+        if alias:
+            segment = segment[:match.start(1)] + alias + segment[match.end(1):]
+    root = _cargo_root_for_command(segment, directory, graph)
+    if CARGO_TEST_COMMAND.search(segment):
+        return LaneRunner.CARGO, root
+    if (expanded := CARGO_SUBCOMMAND.search(segment)) and expanded[1] in CARGO_COMPILE:
+        return LaneRunner.CARGO_CHECK, root
+    return None, root
+
+
 def _cargo_line_roots(
     line: str, directory: str | None, graph: WorkflowGraph, nested: bool = False
-) -> list[tuple[LaneRunner, str]]:
+) -> list[tuple[LaneRunner | None, str]]:
     """Every Cargo workspace root claimed by one command line (or a shell script it runs once)."""
     if line.lstrip().startswith("#"):
         return []
-    found: list[tuple[LaneRunner, str]] = []
+    found: list[tuple[LaneRunner | None, str]] = []
     current_dir = directory
     subshell_stack: list[str | None] = []
     pushd_stack: list[str | None] = []
@@ -258,7 +304,7 @@ def _cargo_line_roots(
                 if CARGO_TEST_COMMAND.search(segment):
                     found.append((LaneRunner.CARGO, _cargo_root_for_command(segment, seg_dir, graph)))
                 elif (cmd := CARGO_SUBCOMMAND.search(segment)) and cmd[1] not in CARGO_NO_SOURCE:
-                    found.append((LaneRunner.CARGO_CHECK, _cargo_root_for_command(segment, seg_dir, graph)))
+                    found.append(_cargo_command(segment, cmd, seg_dir, graph))
                 elif not nested and (match := SHELL_SCRIPT.search(segment)):
                     script = next(
                         (path for path in (joined(seg_dir, match[1]), joined(None, match[1])) if path in graph.files),
@@ -273,17 +319,26 @@ def _cargo_line_roots(
     return list(dict.fromkeys(found))
 
 
-def _cargo_lane_claims(graph: WorkflowGraph) -> dict[LaneRunner, dict[str, tuple[set[str], list[str]]]]:
+def _cargo_lane_claims(
+    graph: WorkflowGraph, unknown: set[str] | None = None
+) -> dict[LaneRunner, dict[str, tuple[set[str], list[str]]]]:
     """Collect test and compile commands in one traversal, including mixed command lines."""
     claims: dict[LaneRunner, dict[str, tuple[set[str], list[str]]]] = {
         LaneRunner.CARGO: {}, LaneRunner.CARGO_CHECK: {},
     }
+    has_manifest = any(path == "Cargo.toml" or path.endswith("/Cargo.toml") for path in graph.files)
     for (path, name), job in graph.jobs.items():
         if not job.lanes or ALL in job.lanes:
             continue
         for command, directory in graph.commands(path, name):
             for line in join_shell_lines(command):
                 for runner, root in _cargo_line_roots(line, directory, graph):
+                    if runner != LaneRunner.CARGO and not has_manifest:
+                        continue
+                    if runner is None:
+                        if unknown is not None:
+                            unknown.update(job.lanes)
+                        runner = LaneRunner.CARGO_CHECK
                     for lane in job.lanes:
                         roots, evidence = claims[runner].setdefault(lane, (set(), []))
                         roots.add(root)
@@ -296,7 +351,7 @@ def cargo_command_lanes(graph: WorkflowGraph) -> set[str]:
     return set(_cargo_lane_claims(graph)[LaneRunner.CARGO])
 
 
-def cargo_commands(graph: WorkflowGraph) -> dict[LaneRunner, dict[str, set[str]]]:
+def cargo_commands(graph: WorkflowGraph, *, unknown: set[str] | None = None) -> dict[LaneRunner, dict[str, set[str]]]:
     """Map each command lane to its manifests, retaining claims with missing manifests."""
     return {
         runner: {
@@ -306,7 +361,7 @@ def cargo_commands(graph: WorkflowGraph) -> dict[LaneRunner, dict[str, set[str]]
             }
             for lane, (roots, _) in claims.items()
         }
-        for runner, claims in _cargo_lane_claims(graph).items()
+        for runner, claims in _cargo_lane_claims(graph, unknown).items()
     }
 
 

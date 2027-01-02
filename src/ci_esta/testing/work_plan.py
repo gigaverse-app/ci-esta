@@ -110,11 +110,23 @@ def plan_work(
         return cargo_check_lanes(cache, result, check_lanes, check_manifests, cargo_environment, downstream)
 
     result = plan(repo, python_config, base, head, full=full)
-    if full or not result.changed or result.reason.startswith("full-suite fallback"):
+    complete = full or not result.changed or result.reason.startswith("full-suite fallback")
+    # A rooted override can inherit a check command even on a full checkpoint.
+    unscoped = {name for name, lane in config.lanes.items() if lane.roots and name not in (runner_roots or {})}
+    if complete and not unscoped:
         return finish(result)
     try:
-        before, after = WorkflowGraph(repo, base), WorkflowGraph(repo, head)
+        after = WorkflowGraph(repo, head)
+        unknown: set[str] = set()
+        commands = cargo_commands(after, unknown=unknown)
+        check_manifests = commands[LaneRunner.CARGO_CHECK]
+        check_lanes.update({name: config.lanes[name] for name in unscoped & check_manifests.keys()})
+        if complete:
+            return finish(result)
+        before = WorkflowGraph(repo, base)
         reasons = changed_job_lanes(before, after, set(result.changed))
+        if uncertain := unknown & set(check_lanes):
+            reasons["full-suite fallback: unknown Cargo command"] = uncertain
         for reason, lanes in python_entry_lanes(repo, config, base, head, (before, after), set(result.changed)).items():
             reasons.setdefault(reason, set()).update(lanes)
     except DependencyDeclarationError:
@@ -138,16 +150,12 @@ def plan_work(
     explicit_cargo_lanes = {
         name for name, by_runner in (runner_roots or {}).items() if LaneRunner.CARGO in by_runner
     }
-    commands = cargo_commands(after)
     test_commands = commands[LaneRunner.CARGO]
+    # A check-only override cannot prove the runtime inputs of a test command or alias.
+    if misplaced := (test_commands.keys() & check_lanes.keys()) - cargo_lanes.keys():
+        reasons["full-suite fallback: Cargo test command in a check-only lane"] = misplaced
     cargo_claimants = (explicit_cargo_lanes | set(test_commands)) & set(cargo_lanes)
     cargo_manifests = {name: paths for name, paths in test_commands.items() if name in cargo_lanes and paths}
-    check_manifests = commands[LaneRunner.CARGO_CHECK]
-    # Preserve explicitly closed inputs-only lanes. They have no graph roots or package scope.
-    for name in check_manifests:
-        lane = config.lanes.get(name)
-        if lane and lane.roots and name not in (runner_roots or {}):
-            check_lanes[name] = lane
     bun_reasons = bun_lane_reasons(
         repo, bun_lanes, set(result.changed), bun, bun_environment,
         admitted=admitted, selected_files=selected_files, downstream_workflows=downstream,
