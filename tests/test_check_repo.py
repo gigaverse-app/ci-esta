@@ -13,6 +13,7 @@ import yaml
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.check_repo import CheckSource, CheckStatus, check_repo
 from ci_esta.check_repo import main as check_repo_main
+from ci_esta.doctor import HealthStatus, diagnose
 from ci_esta.workflow_waste import workflow_waste
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -706,15 +707,21 @@ def test_check_repo_exit_code_2_on_missing_root_or_invalid_reviewed_file(
 
 
 def test_check_repo_dogfoods_ci_esta_repository_cleanly() -> None:
-    """Dogfood: ci-esta itself passes `check_repo` in non-strict mode and no longer flags cross-OS matrix-setup."""
-    report = check_repo(REPO_ROOT, strict=False)
+    """Dogfood: ci-esta itself passes `check_repo` (including strict mode) and `doctor` reports healthy."""
+    report = check_repo(REPO_ROOT, strict=True)
     assert report.ok, report.failures
     assert report.inspected_workflows >= 1
-    assert check_repo_main(["--root", str(REPO_ROOT)]) == 0
+    assert check_repo_main(["--root", str(REPO_ROOT), "--strict"]) == 0
+
+    doctor_report = diagnose(REPO_ROOT)
+    assert doctor_report.status is HealthStatus.HEALTHY
+    assert doctor_report.high_priority_count == 0
+    assert doctor_report.findings == []
 
     # Also verify our `matrix-setup` fix eliminated the real false positive on public-actions.yml!
     adoption = inspect_adoption(REPO_ROOT)
     assert "matrix-setup" not in {item.id for item in adoption.suggestions}
+    assert "failed-first" not in {item.id for item in adoption.suggestions}
 
 
 def test_check_repo_blocks_gha_cache_in_shell_by_default(tmp_path: Path) -> None:

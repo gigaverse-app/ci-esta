@@ -477,7 +477,7 @@ def infer(repo: Path, base: str, head: str, extra: dict[str, Lane] | None = None
 
     `extra` lanes (from an extending lane file) let a workflow with no lane conditions yet start from them.
     """
-    graph = WorkflowGraph(repo, head)
+    graph = WorkflowGraph.for_revision(repo, head)
     roots: dict[str, set[str]] = {}
     jobs: dict[str, set[str]] = {}
     sources: dict[str, list[str]] = {}

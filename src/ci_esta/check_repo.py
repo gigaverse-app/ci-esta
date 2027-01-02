@@ -45,6 +45,7 @@ from ci_esta.testing.workflow_policy import (
     iter_workflow_files,
 )
 from ci_esta.workflow_contracts import is_ci_esta_action, normalize_uses_target
+from ci_esta.yaml_io import safe_load_yaml
 
 PROG = "ci-esta check-repo"
 
@@ -148,7 +149,7 @@ def _load_parsed_workflows(
     for path in workflow_files:
         rel = path.relative_to(root).as_posix()
         try:
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            document = safe_load_yaml(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError) as error:
             errors.append(
                 RepoCheckFindingV1(

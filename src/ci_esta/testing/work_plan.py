@@ -116,14 +116,14 @@ def plan_work(
     if complete and not unscoped:
         return finish(result)
     try:
-        after = WorkflowGraph(repo, head)
+        after = WorkflowGraph.for_revision(repo, head)
         unknown: set[str] = set()
         commands = cargo_commands(after, unknown=unknown)
         check_manifests = commands[LaneRunner.CARGO_CHECK]
         check_lanes.update({name: config.lanes[name] for name in unscoped & check_manifests.keys()})
         if complete:
             return finish(result)
-        before = WorkflowGraph(repo, base)
+        before = WorkflowGraph.for_revision(repo, base)
         reasons = changed_job_lanes(before, after, set(result.changed))
         if uncertain := unknown & set(check_lanes):
             reasons["full-suite fallback: unknown Cargo command"] = uncertain

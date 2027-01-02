@@ -1,0 +1,106 @@
+{
+  "global_inputs": [
+    ".gitattributes",
+    ".github/public-actions-lanes.json",
+    ".github/workflows/public-actions.yml",
+    ".python-version",
+    "pyproject.toml",
+    "uv.lock"
+  ],
+  "lanes": {
+    "bun": {
+      "inputs": [
+        ".github/test-selection.json",
+        "actions/run-bun-tests/**",
+        "actions/setup-cached-bun/**",
+        "examples/bun-cache/**",
+        "scripts/ci/bun_cache.py",
+        "scripts/ci/record_measurement.py",
+        "scripts/ci/runner_packages.py",
+        "scripts/ci/tool-runtime.sh",
+        "src/**"
+      ]
+    },
+    "linux": {
+      "inputs": [
+        "actions/native-windows-git/action.yml",
+        "scripts/ci/reporting-runtime.sh",
+        "scripts/ci/tool-runtime.sh",
+        "src/**",
+        "tests/__init__.py",
+        "tests/github_actions/test_reporting_runtime.py"
+      ]
+    },
+    "windows": {
+      "inputs": [
+        "actions/native-windows-git/**",
+        "scripts/ci/reporting-runtime.sh",
+        "scripts/ci/tool-runtime.sh",
+        "src/**",
+        "tests/__init__.py",
+        "tests/github_actions/test_reporting_runtime.py"
+      ]
+    },
+    "mac": {
+      "inputs": [
+        "actions/native-windows-git/action.yml",
+        "scripts/ci/reporting-runtime.sh",
+        "scripts/ci/tool-runtime.sh",
+        "src/**",
+        "tests/__init__.py",
+        "tests/github_actions/test_reporting_runtime.py"
+      ]
+    },
+    "typecheck": {
+      "inputs": [
+        ".github/test-lanes.json",
+        "actions/typecheck-scope/**",
+        "scripts/ci/pytest_selective_requirement.py",
+        "src/**"
+      ]
+    },
+    "public": {
+      "inputs": [
+        ".github/test-lanes.json",
+        ".release-please-manifest.json",
+        "actions/check-test-policy/**",
+        "actions/ci-observability/**",
+        "actions/measure-runner-cpu/**",
+        "actions/observe-deployment/**",
+        "actions/plan-pytest-shards/**",
+        "actions/plan-runner-pools/**",
+        "actions/plan-test-policy/**",
+        "actions/publish-shard-measurements/**",
+        "actions/release-please/*[!.]md",
+        "actions/release-please/*[!d]",
+        "actions/release-please/*[!m]d",
+        "actions/release-please/**/*[!.]md",
+        "actions/release-please/**/*[!d]",
+        "actions/release-please/**/*[!m]d",
+        "actions/resolve-incremental-pr-base/**",
+        "actions/resolve-lane-evidence/**",
+        "actions/restore-test-timings/**",
+        "actions/service-container/*[!.]md",
+        "actions/service-container/*[!d]",
+        "actions/service-container/*[!m]d",
+        "actions/service-container/**/*[!.]md",
+        "actions/service-container/**/*[!d]",
+        "actions/service-container/**/*[!m]d",
+        "actions/setup-cached-uv/**",
+        "actions/test-budget/**",
+        "actions/test-impact/**",
+        "actions/weekly-checkpoint/**",
+        "examples/pytest-shards/run_shard.py",
+        "examples/test-policy/**",
+        "examples/timing-history/tests/**",
+        "release-please-config.json",
+        "scripts/ci/**",
+        "src/**",
+        "tests/__init__.py",
+        "tests/testing/__init__.py",
+        "tests/testing/test_coverage.py",
+        "tests/testing/test_runner_pools.py"
+      ]
+    }
+  }
+}

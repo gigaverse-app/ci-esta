@@ -117,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      receipt: ${{ steps.evidence.outputs.receipt || '' }}
+      receipts: ${{ steps.evidence.outputs.receipts || '{}' }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
       lanes: ${{ steps.summary.outputs.lanes }}
       release-only: ${{ steps.summary.outputs.release-only }}
@@ -242,16 +242,6 @@ jobs:
       - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
         if: ${{ !inputs.full-checkpoint && github.event_name == 'pull_request' }}
         run: 'true'
-      - id: validation-inputs
-        if: >-
-          ${{ !inputs.full-checkpoint
-              && steps.release-scope.outputs.release-only != 'true'
-              && (fromJSON(steps.summary.outputs.lanes).tests || fromJSON(steps.summary.outputs.lanes).quint)
-              && (github.event_name == 'pull_request' || github.event_name == 'push')
-              && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
-        run: |
-          paths=$(jq -c . .github/validation-inputs.json)
-          echo "paths=$paths" >> "$GITHUB_OUTPUT"
       - uses: ./actions/resolve-lane-evidence
         id: evidence
         if: >-
@@ -263,10 +253,10 @@ jobs:
         with:
           planner-job: Evidence plan
           lanes: '{"tests":"Test suite","compat":"Python compatibility","contracts":"Runtime contracts","quint":"Merged PR evidence contract"}'
+          lanes-config: .github/ci-lanes.json
           execution-context: ${{ steps.summary.outputs.mode }} ${{ steps.summary.outputs.files }}
           reuse-after-merge: 'true'
           max-age-hours: '168'
-          input-paths: ${{ steps.validation-inputs.outputs.paths }}
       - name: Record admission
         env:
           REUSED: ${{ steps.evidence.outputs.reused || '{}' }}
@@ -337,7 +327,7 @@ jobs:
         with:
           junit-pattern: junit.xml
           artifact-name: test-timings-py311
-      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').tests || 'Uncached validation completed' }}
         run: 'true'
 
   compat:
@@ -365,7 +355,7 @@ jobs:
         with:
           junit-pattern: junit.xml
           artifact-name: test-timings-py314
-      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').compat || 'Uncached validation completed' }}
         run: 'true'
 
   gate:
@@ -413,7 +403,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           share-totals: 'false'
-      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').quint || 'Uncached validation completed' }}
         run: 'true'
 
   contracts:
@@ -436,7 +426,7 @@ jobs:
         run: node --test tests/github_actions/*.test.*
       - name: Exercise selected routing and gate contracts
         run: uv run pytest -q tests/ci/test_repository_routing.py tests/ci/test_validation_gate.py tests/testing/test_workflow_adoption.py tests/testing/test_bun_python_api.py tests/testing/test_bun_lanes.py
-      - name: ${{ needs.plan.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').contracts || 'Uncached validation completed' }}
         run: 'true'
 
   quality:

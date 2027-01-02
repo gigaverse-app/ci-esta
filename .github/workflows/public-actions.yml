@@ -9,13 +9,17 @@ permissions:
   actions: read
   checks: read
   pull-requests: read
+concurrency:
+  group: public-actions-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   select-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       lanes: ${{ steps.select.outputs.lanes }}
       reused: ${{ steps.evidence.outputs.reused }}
-      receipt: ${{ steps.evidence.outputs.receipt }}
+      receipts: ${{ steps.evidence.outputs.receipts || '{}' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,24 +36,21 @@ jobs:
       - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
         if: github.event_name == 'pull_request'
         run: 'true'
-      - id: validation-inputs
-        run: |
-          paths=$(jq -c . .github/validation-inputs.json)
-          echo "paths=$paths" >> "$GITHUB_OUTPUT"
       - uses: ./actions/resolve-lane-evidence
         id: evidence
         if: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && !contains(github.event.pull_request.labels.*.name, 'test:full') }}
         with:
           lanes: '{"bun":"bun-cache","linux":"reporting-runtime (ubuntu-latest)","windows":"reporting-runtime (windows-latest)","mac":"reporting-runtime (macos-latest)","typecheck":"cold-typecheck-scope","public":"public-actions"}'
+          lanes-config: .github/public-actions-lanes.json
           reuse-after-merge: 'true'
           reuse-version-only-release: 'true'
-          input-paths: ${{ steps.validation-inputs.outputs.paths }}
   bun-cache:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).bun_cache && !fromJSON(needs.select-tests.outputs.reused || '{}').bun)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Cold Bun dependency setup
@@ -176,7 +177,7 @@ jobs:
       - name: Require successful planning after fallback execution
         if: ${{ !cancelled() && needs.select-tests.result != 'success' }}
         run: exit 1
-      - name: ${{ needs.select-tests.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').bun || 'Uncached validation completed' }}
         run: 'true'
   reporting-runtime:
     needs: select-tests
@@ -188,6 +189,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./actions/native-windows-git
@@ -206,7 +208,14 @@ jobs:
           enable-cache: false
       - name: Verify cold setup, warm reuse and consumer isolation
         run: uv run --locked pytest -q tests/github_actions/test_reporting_runtime.py
-      - name: ${{ needs.select-tests.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').linux || 'Uncached validation completed' }}
+        if: matrix.os == 'ubuntu-latest'
+        run: 'true'
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').windows || 'Uncached validation completed' }}
+        if: matrix.os == 'windows-latest'
+        run: 'true'
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').mac || 'Uncached validation completed' }}
+        if: matrix.os == 'macos-latest'
         run: 'true'
   cold-typecheck-scope:
     needs: select-tests
@@ -214,6 +223,7 @@ jobs:
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).typecheck_scope && !fromJSON(needs.select-tests.outputs.reused || '{}').typecheck)) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Prepare isolated checker configuration without installing tools
@@ -251,7 +261,7 @@ jobs:
       - name: Require successful planning after fallback execution
         if: ${{ !cancelled() && needs.select-tests.result != 'success' }}
         run: exit 1
-      - name: ${{ needs.select-tests.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').typecheck || 'Uncached validation completed' }}
         run: 'true'
   public-actions:
     needs: select-tests
@@ -259,6 +269,7 @@ jobs:
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
           (fromJSON(needs.select-tests.outputs.lanes).public_actions && !fromJSON(needs.select-tests.outputs.reused || '{}').public)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Measure runner CPU
@@ -469,8 +480,8 @@ jobs:
           dry-run: 'true'
       - name: Verify the release plan reached the outputs
         env:
-          RELEASES_CREATED: ${{ steps.release-plan.outputs.releases_created }}
-          PULL_REQUESTS_CREATED: ${{ steps.release-plan.outputs.prs_created }}
+          RELEASES_CREATED: ${{ fromJSON(toJSON(steps.release-plan.outputs)).releases_created }}
+          PULL_REQUESTS_CREATED: ${{ fromJSON(toJSON(steps.release-plan.outputs)).prs_created }}
         run: |
           [[ "$RELEASES_CREATED" =~ ^(true|false)$ && "$PULL_REQUESTS_CREATED" =~ ^(true|false)$ ]]
       - name: Select a completed source run
@@ -510,5 +521,5 @@ jobs:
       - name: Require successful planning after fallback execution
         if: ${{ !cancelled() && needs.select-tests.result != 'success' }}
         run: exit 1
-      - name: ${{ needs.select-tests.outputs.receipt || 'Uncached validation completed' }}
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').public || 'Uncached validation completed' }}
         run: 'true'

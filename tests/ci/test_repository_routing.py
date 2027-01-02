@@ -85,7 +85,8 @@ def lanes_for(tmp_path: Path, *paths: str) -> dict[str, bool]:
     ("tests/github_actions/future.test.cjs", True, False),
     ("scripts/ci/helper.ts", True, True),
     (".github/workflows/public-actions.yml", True, True),
-    (".github/validation-inputs.json", True, True),
+    (".github/ci-lanes.json", True, True),
+    (".github/public-actions-lanes.json", True, True),
 ])
 def test_repository_lane_inputs(tmp_path, path, tests, package):
     lanes = lanes_for(tmp_path, path)

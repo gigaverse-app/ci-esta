@@ -42,6 +42,16 @@ On three unchanged nights, CI-esta gave a browser workflow its verdict in **38�
 
 When a change *did* need the browsers, the team cut the workflow from **14m 56s to 5m 30s**. All 16 journeys passed exactly once in both runs. The faster build and balanced shards cost an estimated **0.6¢ more** per run. [See the PR benchmark](https://ci-esta.readthedocs.io/en/latest/adoption-case-studies/#when-all-16-browser-journeys-must-run) · [Read the Django monorepo case study](https://ci-esta.readthedocs.io/en/latest/case-study/).
 
+### Measured results across production and open-source repos
+
+| Repository | Before | After | Key lever |
+| --- | ---: | ---: | --- |
+| Full-stack monorepo (TS + Python + Docker, anonymized) | `5m 3s` PR (`4m 0s` app PR) | **`1m 15s`** app PR · **`2m 27s`** full-Docker PR (**-51%**) · **`36s`** post-merge `main` | Per-lane `lanes-config`, [`setup-native-postgres@v1`](actions/setup-native-postgres/README.md) (`-34%`/`-35%`), [`docker-stage-key@v1`](actions/docker-stage-key/README.md) (`260s → 28s` image build), `reuse-after-merge` |
+| [`gigaverse-app/dry-lint`](https://github.com/gigaverse-app/dry-lint/pull/259) | `4m 20s` PR (`3m 48s` prior `main` push; `23%` repeat waste) | **`49s`** post-merge `main` (**`59s`** runner time vs. `554s`) | `resolve-lane-evidence@v1` with `reuse-after-merge: 'true'` |
+| [`gigaverse-app/ci-esta`](https://github.com/gigaverse-app/ci-esta/pull/423) (dogfooding) | `3m 55s`–`4m 25s` full PR (`632s`–`739s` runner time) | **`1m 19s`** same-PR reuse (`102s` runner) · **`58s`** post-merge `main` (`52s` runner) | 4/4 heavy lanes reused; 14-day `doctor` waste at **2.6%** |
+
+[Read all case studies and reproducible CLI commands](https://ci-esta.readthedocs.io/en/latest/docs/case-studies/)
+
 [Runner setup and diagnostics](https://ci-esta.readthedocs.io/en/latest/docs/runners-and-diagnostics/) · [All actions](actions/README.md) · [Contribute](CONTRIBUTING.md) · [License](LICENSE)
 
 ## Go deeper
