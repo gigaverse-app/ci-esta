@@ -175,10 +175,15 @@ def _nextest_list(
 
         def _stream_stderr() -> None:
             assert proc.stderr is not None
+            broken_stderr = False
             for line in proc.stderr:
-                sys.stderr.write(line)
-                sys.stderr.flush()
                 stderr_lines.append(line)
+                if not broken_stderr:
+                    try:
+                        sys.stderr.write(line)
+                        sys.stderr.flush()
+                    except OSError:
+                        broken_stderr = True
 
         reader = threading.Thread(target=_stream_stderr, daemon=True)
         reader.start()
@@ -412,20 +417,6 @@ def _execute_nextest_batch(
         ),
         durations,
     )
-
-
-def _doctest_scope_packages(
-    workspace: CargoWorkspace,
-    doctest_packages: Sequence[str],
-    selected_packages: Sequence[str],
-) -> list[str]:
-    """Expand scoped doctest `-p` packages to include every compiled library-bearing package.
-
-    Preserves Cargo's unified feature set from the preceding `cargo nextest` build so
-    `cargo test --doc` reuses compiled `.rlib` artifacts instead of triggering a second build.
-    """
-    lib_packages = {target.package for target in workspace.targets if target.kind in {"lib", "proc-macro"}}
-    return sorted(set(doctest_packages) | (set(selected_packages) & lib_packages))
 
 
 def _run_doctests(
@@ -1004,9 +995,8 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
     )
     nextest_duration_ms = (time.perf_counter() - started) * 1000
     doctest_packages = _select_doctest_packages(request, workspace, plan, cargo_graph, files, declarations)
-    doctest_cmd_packages = _doctest_scope_packages(workspace, doctest_packages, selected_packages)
     doctest_exit, doctest_duration_ms = (
-        _run_doctests(request, doctest_cmd_packages, full=plan.mode == "full", env=env)
+        _run_doctests(request, doctest_packages, full=plan.mode == "full", env=env)
         if doctest_packages and outcome != "stopped"
         else (None, None)
     )

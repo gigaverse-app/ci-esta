@@ -36,11 +36,10 @@ dependencies in the Rust repository.
   `<failure>`/`<error>` and enter `failed_files` and `resolve-previous-failures`.
 - **Doctests:** `cargo-nextest` does not execute doctests. Pass `doctests: 'true'` to select
   doctest-enabled library packages independently of `target.test`, run `cargo test --doc`, and emit
-  an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`. On scoped runs,
-  `run-cargo-tests` passes `-p <pkg>` for every library-bearing package in the compiled
-  `selected_packages` set alongside the affected doctest packages so Cargo's unified feature set
-  matches `nextest` and `cargo test --doc` reuses compiled `.rlib` artifacts instead of triggering
-  a second compile.
+  an independent `WorkDecisionV1` (`Rust doctests`) in `ci-work-selection.json`. On workspaces where
+  different `-p` subsets shift Cargo's unified feature set between `nextest` and `cargo test --doc`,
+  use `sccache` (artifact-level rustc caching) or `compile-scope: workspace` to avoid recompiles
+  without running doctests on `[lib] doctest = false` crates.
 
 ## Quickstart workflow
 
@@ -50,9 +49,10 @@ Generate a complete starter workflow with [`ci-esta init cargo`](quickstart.md#d
 ci-esta init cargo --write   # writes .github/workflows/rust-ci.yml
 ```
 
-`ci-esta init cargo` reads the channel from `rust-toolchain.toml` (falling back to `stable`), wires
-`plan-work@v1` with `install-cargo-selective: 'true'`, adds a `check` job (`cargo check --all-targets
---locked` falling back to `--workspace`) and a `test` job (`run-cargo-tests@v1` with
+`ci-esta init cargo` reads the channel from `rust-toolchain.toml` (falling back to `stable`),
+detects the default branch and `Cargo.lock` (adding `--locked` only when `Cargo.lock` exists), wires
+`plan-work@v1` with `install-cargo-selective: 'true'`, adds a `check` job (`cargo check --all-targets`
+falling back to `--workspace`) and a `test` job (`run-cargo-tests@v1` with
 `install-cargo-selective: 'true'` and `doctests: 'true'`), uses fail-open `toJSON(...) != 'false'`
 lane guards, and gates everything with `validation-gate@v1`.
 

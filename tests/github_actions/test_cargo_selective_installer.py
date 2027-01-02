@@ -246,6 +246,70 @@ def test_install_cargo_selective_preserves_preinstalled_binary(tmp_path: Path) -
     assert outputs == {"available": "true", "version": "0.9.1"}
 
 
+def test_install_cargo_selective_explicit_version_overrides_mismatched_preinstalled(tmp_path: Path) -> None:
+    archive = tmp_path / "fixture-0.2.0.tar.gz"
+    digest = _make_tarball(archive, "#!/bin/sh\necho 'cargo-selective 0.2.0'\n")
+
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    (stub_bin / "cargo-selective").write_text("#!/bin/sh\necho 'cargo-selective 0.1.0'\n", encoding="utf-8")
+    (stub_bin / "cargo-selective").chmod(0o755)
+    curl_called = tmp_path / "curl-called"
+    (stub_bin / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        f"touch {str(curl_called)!r}\n"
+        'while [ $# -gt 0 ]; do\n'
+        f'  if [ "$1" = "--output" ]; then cp {str(archive)!r} "$2"; exit 0; fi\n'
+        "  shift\n"
+        "done\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (stub_bin / "curl").chmod(0o755)
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    gh_path = tmp_path / "gh_path.txt"
+    gh_out = tmp_path / "gh_out.txt"
+    env = {
+        **os.environ,
+        "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_PATH": str(gh_path),
+        "GITHUB_OUTPUT": str(gh_out),
+        "CARGO_SELECTIVE_VERSION": "0.2.0",
+        "CARGO_SELECTIVE_SHA256": digest,
+        "CARGO_SELECTIVE_OS": "Linux",
+        "CARGO_SELECTIVE_ARCH": "x86_64",
+    }
+    res = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert curl_called.exists(), "Mismatched preinstalled binary must not satisfy explicit version request"
+    installed_dir = Path(gh_path.read_text(encoding="utf-8").strip())
+    assert installed_dir == runner_temp / "cargo-selective-bin"
+    assert subprocess.check_output([str(installed_dir / "cargo-selective")], text=True).strip() == "cargo-selective 0.2.0"
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outputs == {"available": "true", "version": "0.2.0"}
+
+    # Matching explicit version preserves the preinstalled binary without downloading.
+    curl_called.unlink()
+    gh_path_match = tmp_path / "gh_path_match.txt"
+    gh_out_match = tmp_path / "gh_out_match.txt"
+    env_match = {
+        **env,
+        "CARGO_SELECTIVE_VERSION": "0.1.0",
+        "CARGO_SELECTIVE_SHA256": "",
+        "GITHUB_PATH": str(gh_path_match),
+        "GITHUB_OUTPUT": str(gh_out_match),
+    }
+    res_match = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env_match, capture_output=True, text=True)
+    assert res_match.returncode == 0, res_match.stdout + res_match.stderr
+    assert not curl_called.exists()
+    assert not gh_path_match.exists()
+    outputs_match = dict(line.split("=", 1) for line in gh_out_match.read_text(encoding="utf-8").splitlines())
+    assert outputs_match == {"available": "true", "version": "0.1.0"}
+
+
 def test_install_cargo_selective_unsupported_platform_warns_and_sets_available_false(tmp_path: Path) -> None:
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()

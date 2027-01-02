@@ -71,6 +71,10 @@ verify_sha256() {
 }
 
 raw_version="${CARGO_SELECTIVE_VERSION:-}"
+explicit_version=0
+if [ -n "$raw_version" ]; then
+  explicit_version=1
+fi
 version="${raw_version#v}"
 if [ -z "$version" ]; then
   version="$DEFAULT_VERSION"
@@ -90,11 +94,19 @@ if [ -n "$custom_sha256" ] && ! [[ "$custom_sha256" =~ ^[0-9a-fA-F]{64}$ ]]; the
   exit 1
 fi
 
-# Preserve any preinstalled cargo-selective on PATH.
+# Preserve a preinstalled cargo-selective on PATH when no explicit version was requested,
+# or when the preinstalled binary already matches the explicitly requested version.
 if existing="$(type -P cargo-selective 2>/dev/null)" && [ -x "$existing" ]; then
   detected_version="$("$existing" --version 2>/dev/null | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?).*/\1/p' | head -n 1 || true)"
-  write_output "true" "${detected_version:-preinstalled}"
-  exit 0
+  if [ "$explicit_version" -eq 0 ]; then
+    write_output "true" "${detected_version:-preinstalled}"
+    exit 0
+  fi
+  if [ -n "$detected_version" ] && [ "$detected_version" = "$version" ]; then
+    write_output "true" "$detected_version"
+    exit 0
+  fi
+  echo "Preinstalled cargo-selective (${detected_version:-unknown}) does not match requested v$version; installing v$version" >&2
 fi
 
 target="$(detect_target_triple)"

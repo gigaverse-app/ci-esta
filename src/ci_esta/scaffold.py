@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from enum import StrEnum
@@ -30,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ci_esta.adoption import AdoptionReport, primary_workflow
 from ci_esta.adoption import inspect as inspect_adoption
 from ci_esta.checkpoint import Checkpoint, parse_workflows, workflow_document
+from ci_esta.ci_observability.waste.code_history import GitReader
 from ci_esta.resources import parse_lanes_mapping
 from ci_esta.workflow_contracts import PR_EVIDENCE_STEP_TEMPLATE
 
@@ -335,16 +337,33 @@ def _render_cargo_toolchain_step(channel: str | None) -> list[str]:
     ]
 
 
-def _render_cargo(*, toolchain: str | None) -> str:
+def _detect_default_branch(root: Path) -> str:
+    """Detect the repository's default branch from local Git metadata, falling back to `main`."""
+    try:
+        reader = GitReader(root)
+        branch = reader.default_branch()
+        if branch:
+            return branch
+        if reader.tip("master") and not reader.tip("main"):
+            return "master"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "main"
+
+
+def _render_cargo(*, toolchain: str | None, locked: bool, default_branch: str) -> str:
     """Build `.github/workflows/rust-ci.yml` with plan-work, scoped check/test, and validation-gate."""
     toolchain_step = _render_cargo_toolchain_step(toolchain)
+    locked_flag = " --locked" if locked else ""
+    branch_yaml = _yaml_display_scalar(default_branch)
+    save_ref = f"refs/heads/{default_branch}".replace("'", "''")
     lines = [
         "name: Rust CI",
         "",
         "on:",
         "  pull_request:",
         "  push:",
-        "    branches: [main]",
+        f"    branches: [{branch_yaml}]",
         "  workflow_dispatch:",
         "",
         "permissions:",
@@ -387,9 +406,9 @@ def _render_cargo(*, toolchain: str | None) -> str:
         "      - uses: Swatinem/rust-cache@v2",
         "        with:",
         "          shared-key: check",
-        "          save-if: ${{ github.ref == 'refs/heads/main' }}",
+        f"          save-if: ${{{{ github.ref == '{save_ref}' }}}}",
         "      - name: Check Cargo targets",
-        "        run: cargo check --all-targets --locked "
+        f"        run: cargo check --all-targets{locked_flag} "
         "${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').check || '--workspace' }}",
         "",
         "  test:",
@@ -407,7 +426,7 @@ def _render_cargo(*, toolchain: str | None) -> str:
         "      - uses: Swatinem/rust-cache@v2",
         "        with:",
         "          shared-key: test",
-        "          save-if: ${{ github.ref == 'refs/heads/main' }}",
+        f"          save-if: ${{{{ github.ref == '{save_ref}' }}}}",
         "      - id: prev",
         "        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1",
         "        with:",
@@ -511,14 +530,18 @@ def generate(
 
     if feature is Feature.CARGO:
         toolchain = _detect_rust_toolchain(root)
+        locked = (root / "Cargo.lock").is_file()
+        default_branch = ref.strip() or _detect_default_branch(root)
         notes = (
             [f"Detected Rust toolchain '{toolchain}' from rust-toolchain configuration."]
             if toolchain is not None
             else ["No rust-toolchain.toml detected; defaulting to dtolnay/rust-toolchain@stable."]
         )
+        if not locked:
+            notes.append("No Cargo.lock found at repository root; omitted --locked from cargo check.")
         return ScaffoldResult(
             feature=feature,
-            content=_render_cargo(toolchain=toolchain),
+            content=_render_cargo(toolchain=toolchain, locked=locked, default_branch=default_branch),
             default_path=CARGO_DEFAULT_PATH,
             notes=notes,
         )

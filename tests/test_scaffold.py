@@ -298,6 +298,7 @@ def test_cargo_workflow_detects_rust_toolchain_and_uses_fail_open_guards(
     assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').check) != 'false'" in jobs["check"]["if"]
     check_run = next(s["run"] for s in jobs["check"]["steps"] if "run" in s)
     assert "|| '--workspace'" in check_run
+    assert "--locked" not in check_run
 
     assert "toJSON(fromJSON(needs.plan.outputs.lanes || '{}').test) != 'false'" in jobs["test"]["if"]
     cargo_step = next(s for s in jobs["test"]["steps"] if "actions/run-cargo-tests@v1" in s.get("uses", ""))
@@ -312,7 +313,31 @@ def test_cargo_workflow_detects_rust_toolchain_and_uses_fail_open_guards(
     assert gate_with["lanes"] == "${{ needs.plan.outputs.lanes || '{}' }}"
     assert json.loads(gate_with["lane-jobs"]) == {"check": ["check"], "test": ["test"]}
 
-    # 2. Pinned rust-toolchain.toml version -> dtolnay/rust-toolchain@1.88.0.
+    # 2. Cargo.lock present -> includes --locked; explicit ref overrides default branch.
+    _write(tmp_path, "Cargo.lock", "version = 3\n")
+    locked_res = generate(Feature.CARGO, root=tmp_path, ref="master")
+    locked_parsed = yaml.safe_load(locked_res.content)
+    locked_check_run = next(s["run"] for s in locked_parsed["jobs"]["check"]["steps"] if "run" in s)
+    assert "--locked" in locked_check_run
+    events = locked_parsed.get("on", locked_parsed.get(True))
+    assert events["push"]["branches"] == ["master"]
+    cache_step = next(s for s in locked_parsed["jobs"]["check"]["steps"] if "rust-cache" in s.get("uses", ""))
+    assert cache_step["with"]["save-if"] == "${{ github.ref == 'refs/heads/master' }}"
+
+    # 3. Git repo with origin/HEAD -> master auto-detects default branch.
+    git_repo = tmp_path / "git-master"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(git_repo)], check=True)
+    _write(git_repo, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\n')
+    subprocess.run(
+        ["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@e", "add", "."], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(git_repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "init"], check=True
+    )
+    detected_master = yaml.safe_load(generate(Feature.CARGO, root=git_repo).content)
+    assert detected_master.get("on", detected_master.get(True))["push"]["branches"] == ["master"]
+
+    # 4. Pinned rust-toolchain.toml version -> dtolnay/rust-toolchain@1.88.0.
     _write(tmp_path, "rust-toolchain.toml", '[toolchain]\nchannel = "1.88.0"\n')
     pinned_res = generate(Feature.CARGO, root=tmp_path)
     pinned_parsed = yaml.safe_load(pinned_res.content)
