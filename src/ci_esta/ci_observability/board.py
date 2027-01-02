@@ -477,6 +477,10 @@ class Board:
                           "run": ("next", "<b>selected</b>")}[item.decision]
             if execution is not None and execution.status in ("passed", "failed"):
                 kind = {"passed": "ran", "failed": "failed"}[execution.status] if item.decision == "run" else kind
+            elif item.decision == "run" and self.state is not State.RUNNING:
+                matched = lane_jobs(item.name, self.report.latest_attempt_jobs)
+                if len(matched) == 1 and matched[0].status == "completed":
+                    kind = "failed" if matched[0].conclusion in FAILED else "ran" if matched[0].conclusion == "success" else "skipped"
             rows.append(table_row(f"{icon(kind)} <b>{literal(item.name)}</b> · {says}{ran}: {literal(item.reason[:300])}"))
         rest = len(plan.decisions) - len(rows)
         return rows + ([table_row(f"{count(rest, 'more decision')} in the Test plan below.")] if rest else [])

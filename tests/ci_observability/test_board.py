@@ -738,3 +738,35 @@ def test_work_selection_and_offline_dict_lane_selection_confirm_unaffected_lanes
     )
     assert "<b>integration (…)</b> · <b>skipped</b> (not affected by this change)" in html.unescape(visible(sticky_dict))
     assert "<b>Not selected for this change:</b> integration." in visible(sticky_dict)
+
+
+def test_work_rows_reflect_completed_job_outcome_icon_without_file_execution() -> None:
+    work = WorkSelectionV1(
+        provider="CI-esta lanes",
+        run_id=431,
+        run_attempt=1,
+        head_sha=HEAD,
+        input_identity="tree",
+        decisions=[
+            WorkDecisionV1(name="validation", decision="run", reason="Job passed"),
+            WorkDecisionV1(name="tooling", decision="run", reason="Job failed"),
+        ],
+    )
+    completed = page(
+        [
+            *PASSED,
+            job("validation", 60, 70, 120, conclusion="success"),
+            job("tooling", 60, 70, 110, conclusion="failure"),
+        ],
+        work_selection=work,
+    )
+    assert "i-ran.svg" in completed.split("<b>validation</b>")[0].rsplit("<tr>", 1)[-1]
+    assert "i-failed.svg" in completed.split("<b>tooling</b>")[0].rsplit("<tr>", 1)[-1]
+    assert "i-next.svg" not in completed
+
+    running = page(
+        [job("validation", 60, 70, conclusion=None)],
+        work_selection=work,
+        phase="plan",
+    )
+    assert "i-next.svg" in running.split("<b>validation</b>")[0].rsplit("<tr>", 1)[-1]

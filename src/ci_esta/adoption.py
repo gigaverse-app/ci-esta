@@ -491,6 +491,9 @@ SUGGESTION_METADATA: dict[str, SuggestionMeta] = {
     "per-lane-receipt-mismatch": SuggestionMeta(
         "high", "Per-lane evidence reuse reads legacy singular receipt output", "ci-esta add evidence-reuse"
     ),
+    "planner-job-mismatch": SuggestionMeta(
+        "high", "resolve-lane-evidence planner-job does not match planner job display name", "ci-esta add evidence-reuse"
+    ),
     "coarse-lane-inputs": SuggestionMeta(
         "medium", "Multiple lanes share one coarse global input-paths list", "ci-esta add evidence-reuse"
     ),
@@ -913,6 +916,42 @@ def _find_per_lane_receipt_mismatch(
     )
 
 
+def _find_planner_job_mismatch(
+    source: str,
+    job_id: str,
+    job: dict[object, object],
+    inputs: dict[object, object],
+    env_map: dict[str, object],
+) -> Suggestion | None:
+    """Flag ``resolve-lane-evidence`` steps whose ``planner-job`` disagrees with the job's GitHub display name."""
+    raw_name = job.get("name")
+    display_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else job_id
+    if "${{" in display_name:
+        return None
+    configured, is_dynamic = resolve_static_input_text(inputs.get("planner-job"), env_map)
+    if is_dynamic:
+        return None
+    effective = configured if configured else job_id
+    if effective == display_name:
+        return None
+    detail = (
+        f"omits `planner-job` (defaulting to job id `{job_id}`)"
+        if not configured
+        else f"sets `planner-job: {configured}`"
+    )
+    return Suggestion(
+        id="planner-job-mismatch",
+        evidence=[source],
+        guide=REUSE_GUIDE,
+        advice=(
+            f"{source}: job '{job_id}' has display name '{display_name}', but `resolve-lane-evidence` "
+            f"{detail}. `ci-observability` validates the lane-decisions artifact against the job's GitHub "
+            "display name and silently discards the lane board when they differ. "
+            f"Pass `planner-job: {display_name}`."
+        ),
+    )
+
+
 def _find_lane_scoping_findings(
     source: str,
     raw: dict[object, object],
@@ -926,6 +965,9 @@ def _find_lane_scoping_findings(
         inputs = step.get("with")
         if not isinstance(inputs, dict):
             continue
+        planner_mismatch = _find_planner_job_mismatch(source, job_id, job, inputs, env_map)
+        if planner_mismatch is not None:
+            findings.append(planner_mismatch)
         distinct_lanes = _distinct_lane_count(inputs, env_map)
         per_lane_mode = _has_per_lane_inputs(inputs, env_map)
 
