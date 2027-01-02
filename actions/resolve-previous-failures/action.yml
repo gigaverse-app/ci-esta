@@ -95,7 +95,9 @@ runs:
       shell: bash
       env:
         OUTPUT: ${{ inputs.output }}
+        REPORTS_DIR: ${{ runner.temp }}/previous-failure-reports
       run: |
+        rm -rf "$REPORTS_DIR"
         mkdir -p "$(dirname "$OUTPUT")"
         : > "$OUTPUT"
 

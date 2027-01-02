@@ -16,6 +16,12 @@ inputs:
   archive-file:
     description: Optional prebuilt cargo-nextest archive (.tar.zst) to list tests from when list-json is omitted.
     default: ''
+  cargo-args:
+    description: JSON array of extra Cargo build/test arguments (ignored in archive mode).
+    default: '[]'
+  nextest-args:
+    description: JSON array of extra cargo-nextest arguments (for example ["--run-ignored", "all"]).
+    default: '[]'
   timing-history:
     description: Optional retained TimingHistory JSON (or flat duration map) used to balance shards on canonical <target_file>::<test_name> keys.
     default: ''
@@ -54,6 +60,8 @@ runs:
         CARGO_PROFILE: ${{ inputs.profile }}
         CARGO_LIST_JSON: ${{ inputs.list-json }}
         CARGO_ARCHIVE_FILE: ${{ inputs.archive-file }}
+        CARGO_ARGS: ${{ inputs.cargo-args }}
+        CARGO_NEXTEST_ARGS: ${{ inputs.nextest-args }}
         CARGO_TIMING_HISTORY: ${{ inputs.timing-history }}
         CARGO_SHARD_OUTPUT: ${{ inputs.output-directory }}
       run: |
@@ -70,6 +78,12 @@ runs:
         fi
         if [ -n "$CARGO_ARCHIVE_FILE" ]; then
           args+=(--archive-file "$CARGO_ARCHIVE_FILE")
+        fi
+        if [ -n "$CARGO_ARGS" ] && [ "$CARGO_ARGS" != "[]" ]; then
+          args+=(--cargo-args "$CARGO_ARGS")
+        fi
+        if [ -n "$CARGO_NEXTEST_ARGS" ] && [ "$CARGO_NEXTEST_ARGS" != "[]" ]; then
+          args+=(--nextest-args "$CARGO_NEXTEST_ARGS")
         fi
         if [ -n "$CARGO_TIMING_HISTORY" ]; then
           args+=(--timing-history "$CARGO_TIMING_HISTORY")

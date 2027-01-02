@@ -11,6 +11,7 @@ from pathlib import Path
 
 from pytest_selective.checkpoint import full_checkpoint_reason
 
+from ci_esta.git import git
 from ci_esta.github_outputs import append_outputs
 from ci_esta.testing.cargo.execution import run_cargo_tests
 from ci_esta.testing.cargo.models import CargoRunRequest
@@ -55,6 +56,12 @@ def _cmd_plan_shards(args: argparse.Namespace) -> int:
     repo = args.repo.resolve()
     workspace = load_workspace(repo, manifest_path=args.manifest_path)
     ws_root = workspace.workspace_root_path
+    cargo_args: list[str] = json.loads(args.cargo_args) if args.cargo_args else []
+    nextest_args: list[str] = json.loads(args.nextest_args) if args.nextest_args else []
+    try:
+        tested_sha = git(repo, "rev-parse", "HEAD").strip()
+    except (OSError, subprocess.SubprocessError):
+        tested_sha = ""
     if args.list_json is not None:
         payload = args.list_json.read_text(encoding="utf-8")
     else:
@@ -65,8 +72,10 @@ def _cmd_plan_shards(args: argparse.Namespace) -> int:
             if args.manifest_path != "Cargo.toml":
                 cmd.extend(["--manifest-path", str((repo / args.manifest_path).resolve())])
             cmd.append("--workspace")
+            cmd.extend(cargo_args)
         if args.profile != "default":
             cmd.extend(["--profile", args.profile])
+        cmd.extend(nextest_args)
         env = {**os.environ, "NEXTEST_PAGER": ""}
         payload = subprocess.run(cmd, cwd=repo, env=env, check=True, capture_output=True, text=True).stdout
     listed = parse_test_list(payload)
@@ -93,8 +102,12 @@ def _cmd_plan_shards(args: argparse.Namespace) -> int:
         if t.binary_id in listed_binaries and t.file not in listed_case_files
     )
     plan = ShardPlan(
+        tested_sha=tested_sha,
         manifest_path=workspace.manifest_path,
         profile=args.profile,
+        cargo_args=[] if args.archive_file else cargo_args,
+        nextest_args=nextest_args,
+        archive_mode=bool(args.archive_file),
         total_shards=len(specs),
         listed_binaries=sorted(listed_binaries),
         empty_targets=empty_targets,
@@ -123,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     shards_parser.add_argument("--profile", default="default")
     shards_parser.add_argument("--list-json", type=Path, default=None)
     shards_parser.add_argument("--archive-file", default=None)
+    shards_parser.add_argument("--cargo-args", default="[]")
+    shards_parser.add_argument("--nextest-args", default="[]")
     shards_parser.add_argument("--timing-history", type=Path, default=None)
 
     args = parser.parse_args(argv)

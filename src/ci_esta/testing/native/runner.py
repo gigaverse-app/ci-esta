@@ -13,6 +13,12 @@ from typing import Protocol
 from selective_deps import file_of, is_declaration
 
 from ci_esta.resources import load_per_lane_inputs
+from ci_esta.testing.repo_paths import (
+    in_repository_path as in_repository_path,
+)
+from ci_esta.testing.repo_paths import (
+    repository_path as repository_path,
+)
 
 #: A line of runner output that says why the graph failed, rather than a warning before it.
 FAILURE = re.compile(r"\berror\b|could not|cannot|panic", re.IGNORECASE)
@@ -97,12 +103,6 @@ class NativeRunner(Protocol):
     def can_ignore(self, path: str, files: set[str]) -> bool:
         """Whether an unmodeled changed `path` is known to have no untracked effect on this runner."""
         ...
-
-
-def repository_path(path: str | Path, repo: Path) -> str:
-    """Return the POSIX repository-relative form of `path` after resolving symlinks."""
-    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(repo)).replace("\\", "/")
-    return "." if rel == "." else rel.removeprefix("./")
 
 
 def resolve_executable(repo: Path, executable: str) -> str:

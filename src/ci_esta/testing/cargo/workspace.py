@@ -6,31 +6,22 @@ import os
 import posixpath
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from pydantic import ConfigDict
 from pydantic.alias_generators import to_camel
 
-from ci_esta.testing.cargo_targets import cargo_metadata_json, extract_package_targets
+from ci_esta.testing.cargo_targets import (
+    CargoTarget as CargoTarget,
+)
+from ci_esta.testing.cargo_targets import (
+    TargetKind as TargetKind,
+)
+from ci_esta.testing.cargo_targets import (
+    cargo_metadata_json,
+    extract_package_targets,
+)
 from ci_esta.testing.native.models import JsonContract
-from ci_esta.testing.native.runner import repository_path
-
-TargetKind = Literal["lib", "proc-macro", "bin", "test", "example", "bench"]
-
-
-class CargoTarget(JsonContract):
-    """One Cargo build/test target keyed by its repository-relative root file (Invariant I1)."""
-
-    model_config = ConfigDict(frozen=True, alias_generator=to_camel, populate_by_name=True)
-
-    file: str
-    package: str
-    kind: TargetKind
-    name: str
-    binary_id: str
-    test: bool
-    doctest: bool
-    package_root: str
+from ci_esta.testing.repo_paths import in_repository_path
 
 
 class CargoPackage(JsonContract):
@@ -67,13 +58,6 @@ class CargoWorkspace:
         return (self.repo / self.workspace_root).resolve()
 
 
-def _in_repo(repo: Path, path: Path) -> str | None:
-    rel = repository_path(path, repo)
-    if rel == ".." or rel.startswith("../"):
-        return None
-    return rel
-
-
 def _load_external_path_package(
     repo: Path,
     pkg_dir: Path,
@@ -82,7 +66,7 @@ def _load_external_path_package(
     visiting: set[str],
 ) -> CargoPackage | None:
     """Discover an in-repo path dependency outside `[workspace].members` via `cargo metadata`."""
-    pkg_root = _in_repo(repo, pkg_dir)
+    pkg_root = in_repository_path(pkg_dir, repo)
     manifest = pkg_dir / "Cargo.toml"
     if pkg_root is None or not manifest.is_file():
         return None
@@ -117,7 +101,7 @@ def _load_external_path_package(
         if dep.get("kind") == "dev":
             continue
         dep_dir = Path(str(dep["path"])).resolve()
-        dep_root = _in_repo(repo, dep_dir)
+        dep_root = in_repository_path(dep_dir, repo)
         if dep_root is None:
             continue
         dep_pkg = packages_by_root.get(dep_root) or _load_external_path_package(
@@ -155,7 +139,7 @@ def _collect_member_dependencies(
             if not isinstance(dep, dict) or not isinstance(dep.get("path"), str):
                 continue
             dep_dir = Path(str(dep["path"])).resolve()
-            dep_root = _in_repo(repo, dep_dir)
+            dep_root = in_repository_path(dep_dir, repo)
             if dep_root is None:
                 continue
             dep_pkg = packages_by_root.get(dep_root) or _load_external_path_package(
@@ -181,7 +165,7 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
     if not manifest.is_file():
         raise FileNotFoundError(f"Cargo manifest not found: {manifest_path}")
     metadata = cargo_metadata_json(resolved_repo, None if manifest_path == "Cargo.toml" else manifest)
-    ws_root = _in_repo(resolved_repo, Path(str(metadata["workspace_root"]))) or "."
+    ws_root = in_repository_path(Path(str(metadata["workspace_root"])), resolved_repo) or "."
     target_dir = Path(str(metadata["target_directory"]))
     member_ids = set(metadata.get("workspace_members") or ())
     raw_members = [
@@ -195,24 +179,12 @@ def load_workspace(repo: Path, *, manifest_path: str = "Cargo.toml") -> CargoWor
     all_targets: list[CargoTarget] = []
     for raw_pkg in raw_members:
         pkg_manifest = Path(str(raw_pkg["manifest_path"]))
-        pkg_root = _in_repo(resolved_repo, pkg_manifest.parent)
-        rel_manifest = _in_repo(resolved_repo, pkg_manifest)
+        pkg_root = in_repository_path(pkg_manifest.parent, resolved_repo)
+        rel_manifest = in_repository_path(pkg_manifest, resolved_repo)
         if pkg_root is None or rel_manifest is None:
             raise ValueError(f"Workspace member {raw_pkg.get('name')!r} lies outside repository")
-        raw_targets, build_script = extract_package_targets(resolved_repo, raw_pkg, pkg_root=pkg_root)
-        all_targets.extend(
-            CargoTarget(
-                file=t.file,
-                package=t.package,
-                kind=t.kind,  # type: ignore[arg-type]
-                name=t.name,
-                binary_id=t.binary_id,
-                test=t.test,
-                doctest=t.doctest,
-                package_root=t.package_root,
-            )
-            for t in raw_targets
-        )
+        targets, build_script = extract_package_targets(resolved_repo, raw_pkg, pkg_root=pkg_root)
+        all_targets.extend(targets)
         pkg = CargoPackage(
             name=str(raw_pkg["name"]),
             package_root=pkg_root,

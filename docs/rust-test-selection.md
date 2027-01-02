@@ -16,9 +16,12 @@ dependencies in the Rust repository.
 - **Package fallback:** When `cargo-selective` is absent (with `selector: auto`) or `selector: package`
   is requested, CI-esta falls back to Cargo workspace metadata: normal/build/proc-macro path
   dependencies propagate transitively, while `dev-dependencies` attach directly onto each testable
-  or doctest-enabled target so dev-dependencies remain non-transitive. Without module-precision
-  proof, unmodeled edits (including `.rs` files outside packages, `docs/*.md`, and deleted files)
-  conservatively fall back to a full run.
+  or doctest-enabled target so dev-dependencies remain non-transitive. Literal compile-time
+  `include!`/`include_str!`/`include_bytes!` and `#[path = "..."]` references are scanned across
+  packages; dynamic runtime file reads require `.gv-dependency.yaml` declarations (or
+  `cargo-selective` in `module` precision). Without module-precision proof, unmodeled edits
+  (including `.rs` files outside packages, `docs/*.md`, and deleted files) conservatively fall back
+  to a full run.
 - **Compile scope and archive hygiene:** Scoped runs default to `compile-scope: affected` (`-p` for
   affected packages only). Full checkpoints always use `--workspace` across every batch and shard
   so workspace feature unification is preserved. When `archive-file` is set, Cargo build flags are

@@ -188,6 +188,7 @@ def test_incomplete_archive_required_features_empty_full_plan_and_run_ignored(tm
     assert res_gated.exit_code != 0
     assert res_gated.complete is False
     assert "crates/core/tests/gated.rs" not in (res_gated.executed_files or [])
+    assert any("crates/core/tests/gated.rs" in (b.error or "") for b in res_gated.executions)
 
 
 @requires_cargo_nextest
@@ -565,16 +566,28 @@ def test_graph_soundness_unmodeled_rs_deleted_helper_examples_external_cfg_dep_a
     assert plan_cfg.mode == "scoped"
     assert "crates/app/src/lib.rs" in (plan_cfg.selected_files or [])
 
-    # 2. Editing unmodeled shared/value.rs (outside any package) falls back in BOTH select_affected & plan_work!
+    # 2a. Editing shared/value.rs (referenced via include!) accurately selects app-crate in BOTH entry points!
     write(repo, "shared/value.rs", "pub const VAL: i32 = 99;\n")
-    head2 = commit(repo)
+    head2a = commit(repo)
     plan_shared = select_affected(
         CargoRunRequest(cwd=repo, base=head1, output_directory=tmp_path / "o-shared", selector="package"),
         CargoRunner(selector="package", workspace=workspace),
     )
-    assert plan_shared.mode == "full"
-    lp_shared = plan_work(repo, config, head1, head2)
-    assert all(lp_shared.lanes.values()), lp_shared.lane_reasons
+    assert plan_shared.mode == "scoped"
+    assert plan_shared.selected_files == ["crates/app/src/lib.rs"]
+    lp_shared = plan_work(repo, config, head1, head2a)
+    assert lp_shared.lanes["app"] is True, lp_shared.lane_reasons
+
+    # 2b. Editing an unmodeled .rs file outside all packages (e.g. vendored [patch] crate) falls back to full!
+    write(repo, "patched/unmodeled.rs", "pub fn x() -> i32 { 1 }\n")
+    head2 = commit(repo)
+    plan_unmod = select_affected(
+        CargoRunRequest(cwd=repo, base=head2a, output_directory=tmp_path / "o-unmod", selector="package"),
+        CargoRunner(selector="package", workspace=workspace),
+    )
+    assert plan_unmod.mode == "full"
+    lp_unmod = plan_work(repo, config, head2a, head2)
+    assert all(lp_unmod.lanes.values()), lp_unmod.lane_reasons
 
     # 3. Editing crates/app/examples/ex.rs selects app-crate (included in package compile inputs)!
     write(repo, "crates/app/examples/ex.rs", 'fn main() { println!("ex"); }\n')
@@ -607,3 +620,376 @@ def test_graph_soundness_unmodeled_rs_deleted_helper_examples_external_cfg_dep_a
     lp_nocargo = plan_work(repo, config, head2, head3)
     assert all(lp_nocargo.lanes.values()), lp_nocargo.lane_reasons
     assert any("Cargo dependency graph unavailable" in r for r in lp_nocargo.lane_reasons["app"])
+
+
+@requires_cargo_nextest
+def test_scoped_matrix_shards_with_unaffected_canary_and_diverging_timings_never_skip_tests(tmp_path: Path):
+    """GV R2 #1 & Architect R2 #1: scoped canary on shard 1 and diverging local timings never drop cases."""
+    from ci_esta.testing.cargo.nextest import parse_nextest_junit
+
+    repo, base = _init_rust_workspace(tmp_path)
+    # Break a test in crates/core/tests/integ.rs only (app-crate is unaffected!).
+    write(
+        repo,
+        "crates/core/tests/integ.rs",
+        '#[test] fn integ_fail() { panic!("must not be skipped"); }\n'
+        "#[test] fn integ_ok_1() { assert_eq!(core_lib::compute(), 42); }\n"
+        "#[test] fn integ_ok_2() { assert_eq!(core_lib::compute(), 42); }\n"
+        "#[test] fn integ_ok_3() { assert_eq!(core_lib::compute(), 42); }\n",
+    )
+    commit(repo)
+
+    # Shard 1 has unaffected canary `crates/app/src/lib.rs`, shard 2 has none.
+    s1 = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            base=base,
+            shards=2,
+            shard_index=1,
+            previous_failures=["crates/app/src/lib.rs"],
+            output_directory=tmp_path / "out-scoped-s1",
+            selector="package",
+        )
+    )
+    s2 = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            base=base,
+            shards=2,
+            shard_index=2,
+            output_directory=tmp_path / "out-scoped-s2",
+            selector="package",
+        )
+    )
+    # Plain unsharded run fails; combined matrix shards MUST also fail and cover all 4 integ tests!
+    assert (s1.exit_code != 0) or (s2.exit_code != 0)
+    obs1 = parse_nextest_junit(tmp_path / "out-scoped-s1/junit-0-affected.xml")
+    obs2 = parse_nextest_junit(tmp_path / "out-scoped-s2/junit-1-affected.xml")
+    assert obs1 is not None and obs2 is not None
+    assert (obs1[0] | obs2[0]) == {
+        ("core-lib::integ", "integ_fail"),
+        ("core-lib::integ", "integ_ok_1"),
+        ("core-lib::integ", "integ_ok_2"),
+        ("core-lib::integ", "integ_ok_3"),
+    }
+
+    # Fix integ test, then test diverging local timing histories on full indexed shards WITHOUT shard_plan!
+    write(repo, "crates/core/tests/integ.rs", "#[test] fn integ_compute() { assert_eq!(core_lib::compute(), 42); }\n")
+    commit(repo)
+    hist_a = tmp_path / "hist_a.json"
+    hist_b = tmp_path / "hist_b.json"
+    hist_a.write_text(json.dumps({"crates/core/src/lib.rs::tests::unit_compute": 100.0}))
+    hist_b.write_text(json.dumps({"crates/app/src/lib.rs::tests::app_ok": 100.0}))
+    f1 = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            full=True,
+            shards=2,
+            shard_index=1,
+            timing_history=str(hist_a),
+            output_directory=tmp_path / "out-full-h1",
+        )
+    )
+    f2 = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            full=True,
+            shards=2,
+            shard_index=2,
+            timing_history=str(hist_b),
+            output_directory=tmp_path / "out-full-h2",
+        )
+    )
+    assert f1.exit_code == 0 and f2.exit_code == 0
+    fo1 = parse_nextest_junit(tmp_path / "out-full-h1/junit-0-full.xml")
+    fo2 = parse_nextest_junit(tmp_path / "out-full-h2/junit-1-full.xml")
+    assert fo1 is not None and fo2 is not None
+    assert len(fo1[0] | fo2[0]) == 4
+
+
+@requires_cargo_nextest
+def test_saved_shard_plan_rejects_mismatched_features_args_profile_and_stale_sha(tmp_path: Path):
+    """GV R2 #2 & Architect R2 #2: ShardPlan rejects cargo_args, nextest_args, profile, and SHA drift."""
+    repo, _base = _init_rust_workspace(tmp_path)
+    write(
+        repo,
+        "crates/core/Cargo.toml",
+        '[package]\nname = "core-lib"\nversion = "0.1.0"\nedition = "2021"\n'
+        "[features]\nextra = []\n"
+        '[dependencies]\next-helper = { path = "../../vendor/ext" }\n'
+        '[dev-dependencies]\ndevutil = { path = "../devutil" }\n',
+    )
+    write(
+        repo,
+        "crates/core/src/lib.rs",
+        "pub fn compute() -> i32 { ext_helper::magic() + 2 }\n"
+        "#[cfg(test)]\nmod tests {\n"
+        "  #[test] fn unit_compute() { assert_eq!(super::compute(), devutil::expected()); }\n"
+        "  #[test] #[ignore] fn unit_ignored() { panic!(\"ignored\"); }\n"
+        '  #[cfg(feature = "extra")]\n'
+        '  #[test] fn extra_fail() { panic!("extra feature boom"); }\n'
+        "}\n",
+    )
+    write(repo, ".config/nextest.toml", "[profile.ci]\nretries = 0\n")
+    commit(repo)
+
+    plan_dir = tmp_path / "plan-default"
+    assert cargo_cli_main(["plan-shards", "--repo", str(repo), "--shards", "2", "--output-dir", str(plan_dir)]) == 0
+    plan_file = plan_dir / "shard-plan.json"
+
+    # 1. Running with --all-features against default plan must FAIL!
+    r_feat = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo, full=True, shard_plan=plan_file, shard_index=1,
+            cargo_args=["--all-features"], output_directory=tmp_path / "o-feat",
+        )
+    )
+    assert r_feat.exit_code != 0 and r_feat.complete is False
+
+    # 2. Running with --run-ignored all against default plan must FAIL!
+    r_ign = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo, full=True, shard_plan=plan_file, shard_index=1,
+            nextest_args=["--run-ignored", "all"], output_directory=tmp_path / "o-ign",
+        )
+    )
+    assert r_ign.exit_code != 0 and r_ign.complete is False
+
+    # 3. Running with profile="ci" against profile="default" plan must FAIL!
+    r_prof = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo, full=True, shard_plan=plan_file, shard_index=1,
+            profile="ci", output_directory=tmp_path / "o-prof",
+        )
+    )
+    assert r_prof.exit_code != 0 and r_prof.complete is False
+
+    # 4. Stale plan from older commit after adding a new test must FAIL (even sequentially)!
+    write(
+        repo,
+        "crates/app/src/lib.rs",
+        "pub fn run() -> i32 { core_lib::compute() }\n"
+        "#[cfg(test)]\nmod tests {\n"
+        "  #[test] fn app_ok() { assert_eq!(super::run(), 42); }\n"
+        '  #[test] fn app_new_fail() { panic!("new test"); }\n'
+        "}\n",
+    )
+    commit(repo)
+    r_stale = run_cargo_tests(
+        CargoRunRequest(cwd=repo, full=True, shard_plan=plan_file, output_directory=tmp_path / "o-stale")
+    )
+    assert r_stale.exit_code != 0 and r_stale.complete is False
+
+    # 5. Planning with --cargo-args '["--all-features"]' includes extra_fail and catches it!
+    plan_feat_dir = tmp_path / "plan-feat"
+    assert (
+        cargo_cli_main(
+            [
+                "plan-shards", "--repo", str(repo), "--shards", "2",
+                "--cargo-args", '["--all-features"]', "--output-dir", str(plan_feat_dir),
+            ]
+        )
+        == 0
+    )
+    loaded = ShardPlan.model_validate_json((plan_feat_dir / "shard-plan.json").read_text(encoding="utf-8"))
+    assert ("core-lib", "tests::extra_fail") in {c for s in loaded.shards for c in s.cases}
+
+
+@requires_cargo_nextest
+def test_package_graph_scans_cross_package_include_str_and_path_attr(tmp_path: Path):
+    """Architect R2 #3: package_graph catches cross-package include_str! and #[path] reads."""
+    repo = tmp_path / "cross"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    write(repo, ".gitignore", "target/\n")
+    write(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/a", "crates/b"]\nresolver = "2"\n')
+    write(repo, "crates/a/Cargo.toml", '[package]\nname = "crate-a"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/Cargo.toml", '[package]\nname = "crate-b"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo, "crates/b/data/v.txt", "ok")
+    write(repo, "crates/b/src/c.rs", "pub fn val() -> i32 { 7 }\n")
+    write(repo, "crates/b/src/lib.rs", "#[test] fn b_ok() {}\n")
+    write(
+        repo,
+        "crates/a/src/lib.rs",
+        '#[path = "../../b/src/c.rs"]\nmod c;\n'
+        'const DATA: &str = include_str!("../../b/data/v.txt");\n'
+        '#[test] fn a_checks_b() { assert_eq!(DATA, "ok"); assert_eq!(c::val(), 7); }\n',
+    )
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    base = commit(repo)
+
+    # Editing b/data/v.txt must select crate-a and fail!
+    write(repo, "crates/b/data/v.txt", "broken")
+    head1 = commit(repo)
+    res1 = run_cargo_tests(
+        CargoRunRequest(cwd=repo, base=base, output_directory=tmp_path / "o1", selector="package")
+    )
+    assert res1.exit_code != 0
+    assert "crate-a" in res1.selected_packages
+
+    # Restore data, break b/src/c.rs via #[path]: must also select crate-a and fail!
+    write(repo, "crates/b/data/v.txt", "ok")
+    write(repo, "crates/b/src/c.rs", "pub fn val() -> i32 { 99 }\n")
+    commit(repo)
+    res2 = run_cargo_tests(
+        CargoRunRequest(cwd=repo, base=head1, output_directory=tmp_path / "o2", selector="package")
+    )
+    assert res2.exit_code != 0
+    assert "crate-a" in res2.selected_packages
+
+
+@requires_cargo_nextest
+def test_plan_work_custom_lib_path_without_cargo_and_multiple_nested_workspaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Architect R2 #4: missing cargo with custom [lib] path and multiple nested workspaces fall back safely."""
+    # Case 1: custom [lib] path = "b.rs" with missing cargo must NOT skip lane b!
+    repo1 = tmp_path / "custom-lib"
+    subprocess.run(["git", "init", "-q", str(repo1)], check=True)
+    write(repo1, "Cargo.toml", '[workspace]\nmembers = ["crates/a", "crates/b"]\nresolver = "2"\n')
+    write(repo1, "crates/a/Cargo.toml", '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo1, "crates/a/src/lib.rs", "#[test] fn a_ok() {}\n")
+    write(repo1, "crates/b/Cargo.toml", '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "b.rs"\n')
+    write(repo1, "crates/b/b.rs", "#[test] fn b_ok() {}\n")
+    base1 = commit(repo1)
+    write(repo1, "crates/b/b.rs", "#[test] fn b_ok() { panic!(); }\n")
+    head1 = commit(repo1)
+
+    git_only = tmp_path / "git-only"
+    git_only.mkdir()
+    git_path = shutil.which("git")
+    assert git_path is not None
+    (git_only / "git").symlink_to(git_path)
+    monkeypatch.setenv("PATH", str(git_only))
+
+    cfg1 = LaneConfig(
+        graph=ImpactConfig(module_roots=["."], test_roots=["crates"]),
+        lanes={"a": Lane(roots=["crates/a"]), "b": Lane(roots=["crates/b"])},
+        global_inputs=["uv.lock"],
+    )
+    lp1 = plan_work(repo1, cfg1, base1, head1)
+    assert lp1.lanes == {"a": True, "b": True}, lp1.lane_reasons
+
+    # Case 2: two nested workspaces r1/Cargo.toml and r2/Cargo.toml must NOT skip r1!
+    repo2 = tmp_path / "two-nested"
+    subprocess.run(["git", "init", "-q", str(repo2)], check=True)
+    write(repo2, "r1/Cargo.toml", '[package]\nname = "r1"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo2, "r1/src/lib.rs", "#[test] fn r1_ok() {}\n")
+    write(repo2, "r2/Cargo.toml", '[package]\nname = "r2"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(repo2, "r2/src/lib.rs", "#[test] fn r2_ok() {}\n")
+    base2 = commit(repo2)
+    write(repo2, "r1/src/lib.rs", "#[test] fn r1_ok() { panic!(); }\n")
+    head2 = commit(repo2)
+    cfg2 = LaneConfig(
+        graph=ImpactConfig(module_roots=["."], test_roots=["r1", "r2"]),
+        lanes={"r1": Lane(roots=["r1"]), "r2": Lane(roots=["r2"])},
+        global_inputs=["uv.lock"],
+    )
+    lp2 = plan_work(repo2, cfg2, base2, head2)
+    assert lp2.lanes == {"r1": True, "r2": True}, lp2.lane_reasons
+    assert any("multiple nested Cargo workspaces" in r for r in lp2.lane_reasons["r1"])
+
+
+@requires_cargo_nextest
+def test_module_graph_omitting_doctest_only_target_falls_back_and_catches_doctest_failure(tmp_path: Path):
+    """GV R2 #3 & Architect R2 #5: module graph missing a doctest-only target fails validation and falls back."""
+    import stat
+
+    from ci_esta.testing.cargo.graph import package_graph
+
+    repo, _base = _init_rust_workspace(tmp_path)
+    write(
+        repo,
+        "Cargo.toml",
+        '[workspace]\nmembers = ["crates/core", "crates/app", "crates/devutil", "crates/cli-notests", "crates/doconly"]\n'
+        'exclude = ["vendor/ext"]\nresolver = "2"\n',
+    )
+    write(
+        repo,
+        "crates/doconly/Cargo.toml",
+        '[package]\nname = "doconly"\nversion = "0.1.0"\nedition = "2021"\n'
+        "[lib]\ntest = false\ndoctest = true\n",
+    )
+    write(repo, "crates/doconly/src/lib.rs", "/// ```\n/// assert_eq!(doconly::val(), 1);\n/// ```\npub fn val() -> i32 { 1 }\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True, capture_output=True)
+    base = commit(repo)
+
+    # Break doctest in doconly!
+    write(repo, "crates/doconly/src/lib.rs", "/// ```\n/// assert_eq!(doconly::val(), 999);\n/// ```\npub fn val() -> i32 { 1 }\n")
+    commit(repo)
+
+    # Fake cargo-selective emitting all test=true targets while OMITTING doctest-only crates/doconly/src/lib.rs!
+    ws = load_workspace(repo)
+    files = set(subprocess.check_output(["git", "ls-files"], cwd=repo, text=True).splitlines())
+    g = package_graph(ws, files)
+    incomplete_g = g.model_copy(
+        update={
+            "precision": "module",
+            "targets": [t for t in g.targets if t.file != "crates/doconly/src/lib.rs"],
+        }
+    )
+    fake_bin = tmp_path / "fake-cargo-selective"
+    fake_bin.write_text(f"#!/bin/sh\ncat <<'EOF'\n{incomplete_g.model_dump_json()}\nEOF\n", encoding="utf-8")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+    res = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo,
+            base=base,
+            output_directory=tmp_path / "out-mod-doc",
+            selector="auto",
+            cargo_selective=str(fake_bin),
+            run_doctests=True,
+        )
+    )
+    assert res.exit_code != 0
+    assert res.doctest_packages == ["doconly"]
+    assert res.doctest_exit_code != 0
+
+
+@requires_cargo_nextest
+def test_platform_default_filter_override_still_shards_and_external_cargo_target_dir_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Architect R2 #7 (platform default-filter override) + just#2 catch (external CARGO_TARGET_DIR)."""
+    from ci_esta.testing.cargo.nextest import parse_nextest_junit
+
+    repo, _base = _init_rust_workspace(tmp_path)
+    write(
+        repo,
+        ".config/nextest.toml",
+        '[profile.ci]\nretries = 0\n'
+        '[[profile.ci.overrides]]\nplatform = "cfg(unix)"\ndefault-filter = "not test(=unit_ignored)"\n',
+    )
+    commit(repo)
+
+    # 1. Platform override must NOT defeat sharding: 4 tests split across 2 shards (2 + 2, not 4 + 4)!
+    res_ov = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo, full=True, profile="ci", shards=2, output_directory=tmp_path / "out-ov"
+        )
+    )
+    assert res_ov.exit_code == 0 and res_ov.complete is True
+    o1 = parse_nextest_junit(tmp_path / "out-ov/junit-0-full.xml")
+    o2 = parse_nextest_junit(tmp_path / "out-ov/junit-1-full.xml")
+    assert o1 is not None and o2 is not None
+    assert len(o1[0]) < 4 and len(o2[0]) < 4 and len(o1[0] | o2[0]) == 4
+
+    # 2. External CARGO_TARGET_DIR (non-archive AND archive) must find JUnit and pass!
+    ext_target = tmp_path / "external-cargo-target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(ext_target))
+    res_ext = run_cargo_tests(
+        CargoRunRequest(cwd=repo, full=True, output_directory=tmp_path / "out-ext-target")
+    )
+    assert res_ext.exit_code == 0 and res_ext.complete is True
+
+    archive = tmp_path / "ext-target.tar.zst"
+    subprocess.run(
+        ["cargo", "nextest", "archive", "--workspace", "--archive-file", str(archive)],
+        cwd=repo, check=True, capture_output=True,
+    )
+    res_ext_arch = run_cargo_tests(
+        CargoRunRequest(
+            cwd=repo, full=True, archive_file=str(archive), output_directory=tmp_path / "out-ext-arch"
+        )
+    )
+    assert res_ext_arch.exit_code == 0 and res_ext_arch.complete is True

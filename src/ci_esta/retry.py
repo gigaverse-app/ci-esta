@@ -23,12 +23,13 @@ _BUN_FAILED = re.compile(r"\(fail\) |# Unhandled error between tests$")
 # Where a file's results end: its log group closes, the next `bun test` starts, or Bun lists the run's
 # failed and skipped tests again, this time under no file.
 _BUN_END = re.compile(r"(?:##\[endgroup\]|::endgroup::)$|bun test v\d|\d+ tests? \w+:$")
-# cargo-nextest result lines (including retries, signals, leaks, exec errors, and flaky-fail):
-# e.g. `TRY 1 FAIL [ 0.002s] (───) crate test`, `TRY 2 PASS [ 0.002s] (1/2) crate test`,
+# cargo-nextest result lines (including retries, signals/abbreviated retry signals, leaks, exec errors, flaky-fail):
+# e.g. `TRY 1 FAIL [ 0.002s] (───) crate test`, `TRY 2 ABRT [ 0.002s] (1/2) crate test`,
 # `FAIL [ 0.025s] (2/3) crate::integ test`, `SIGABRT [ 0.010s] crate test`, `FLKY-FL 2/2 [ 0.002s] (1/1) crate test`.
 _NEXTEST_RESULT = re.compile(
     r"^\s*(?:TRY\s+\d+\s+)?"
-    r"(PASS|FLAKY\s+\d+/\d+|FLKY-FL\s+\d+/\d+|FAIL|TIMEOUT|LEAK-FAIL|EXECFAIL|SIG[A-Z0-9]+)"
+    r"(PASS|FLAKY\s+\d+/\d+|FLKY-FL\s+\d+/\d+|FAIL|TIMEOUT|LEAK-FAIL|EXECFAIL|"
+    r"SIG[A-Z0-9]+|ABRT|SEGV|KILL|BUS|FPE|ILL|SYS|TRAP|TERM|ALRM|PIPE|HUP|INT|QUIT)"
     r"\s+\[\s*[\d.]+s\]\s+(?:\([^)]+\)\s+)?(\S+)\s+(\S+)\s*$"
 )
 

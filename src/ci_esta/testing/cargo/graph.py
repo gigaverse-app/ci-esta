@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import subprocess
 from collections.abc import Callable, Mapping
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from selective_deps import file_of
 
+from ci_esta.git import tracked_files
 from ci_esta.testing.cargo.models import CARGO_ENVIRONMENT_FILES, CARGO_ENVIRONMENT_NAMES
 from ci_esta.testing.cargo.workspace import CargoWorkspace, TargetKind, load_workspace
 from ci_esta.testing.cargo_targets import discover_cargo_manifests
@@ -39,6 +41,14 @@ if TYPE_CHECKING:
 CI_TEST = re.compile(r"\.github/tests/test_[a-zA-Z0-9_]+\.py")
 _MODULE_GRAPH_SOURCE = "Cargo module dependency graph (cargo-selective) and shared dependency declarations"
 _PACKAGE_GRAPH_SOURCE = "Cargo package dependency graph and shared dependency declarations"
+
+_RUST_STRING_LIT = r'(?:r(#*)"([^"]*)"\1|"((?:[^"\\]|\\.)*)")'
+_RUST_PATH_ATTR = re.compile(rf"#\[[^\]]*\bpath\s*=\s*{_RUST_STRING_LIT}[^\]]*\]")
+_RUST_INCLUDE_HEAD = re.compile(r'(?<![\w"\'\\])include(?:_str|_bytes)?!\s*\(')
+_RUST_SINGLE_LITERAL = re.compile(rf"^\s*{_RUST_STRING_LIT}\s*,?\s*$")
+_RUST_MANIFEST_CONCAT = re.compile(
+    rf'^\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*{_RUST_STRING_LIT}\s*,?\s*\)\s*,?\s*$'
+)
 
 
 class GraphGenerator(BaseModel):
@@ -127,6 +137,166 @@ def _owner_package(path: str, roots_longest_first: list[tuple[str, str]]) -> str
     return None
 
 
+def _strip_rust_comments(source: str) -> str:
+    """Strip `//` and `/* ... */` comments outside string literals to avoid doc-comment false positives."""
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+        elif ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth, i = 1, i + 2
+            while i < n and depth > 0:
+                if source[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif source[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _balanced_paren_arg(text: str, open_end: int) -> str | None:
+    depth, i, n = 1, open_end, len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_end:i]
+        i += 1
+    return None
+
+
+def _resolve_include_target(base_dir: str, raw_lit: str, files: set[str]) -> str | None:
+    clean = raw_lit.replace("\\", "/")
+    joined = posixpath.join(base_dir, clean.lstrip("/")) if clean.startswith("/") and base_dir != "." else (
+        clean.lstrip("/") if clean.startswith("/") else posixpath.join(base_dir, clean)
+    )
+    normalized = posixpath.normpath(joined).removeprefix("./")
+    return normalized if normalized in files else None
+
+
+def _scan_rust_compile_includes(
+    repo: Path,
+    rs_file: str,
+    pkg_root: str,
+    files: set[str],
+) -> tuple[set[str], bool]:
+    """Scan a Rust source file for literal `include*!` and `#[path = "..."]` compile-time inputs."""
+    file_path = repo / rs_file
+    if not file_path.is_file():
+        return set(), False
+    try:
+        cleaned = _strip_rust_comments(file_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return set(), False
+
+    resolved: set[str] = set()
+    unresolved = False
+    base_dir = posixpath.dirname(rs_file) or "."
+
+    for match in _RUST_PATH_ATTR.finditer(cleaned):
+        literal = match.group(2) if match.group(2) is not None else match.group(3)
+        if literal is None:
+            continue
+        target = _resolve_include_target(base_dir, literal, files)
+        if target is not None:
+            resolved.add(target)
+        else:
+            unresolved = True
+
+    for match in _RUST_INCLUDE_HEAD.finditer(cleaned):
+        arg = _balanced_paren_arg(cleaned, match.end())
+        if arg is None:
+            continue
+        if '"OUT_DIR"' in arg:
+            continue
+        if lit_match := _RUST_SINGLE_LITERAL.match(arg):
+            literal = lit_match.group(2) if lit_match.group(2) is not None else lit_match.group(3)
+            target = _resolve_include_target(base_dir, literal or "", files)
+        elif manifest_match := _RUST_MANIFEST_CONCAT.match(arg):
+            literal = manifest_match.group(2) if manifest_match.group(2) is not None else manifest_match.group(3)
+            target = _resolve_include_target(pkg_root, literal or "", files)
+        else:
+            unresolved = True
+            continue
+        if target is not None:
+            resolved.add(target)
+        else:
+            unresolved = True
+
+    return resolved, unresolved
+
+
+def _collect_cross_package_includes(
+    workspace: CargoWorkspace,
+    files: set[str],
+    owner_nodes: Mapping[str, tuple[set[str], str]],
+) -> tuple[dict[str, set[str]], list[UnresolvedDependency]]:
+    """Follow literal `include*!` and `#[path]` edges transitively across packages."""
+    extra_edges: dict[str, set[str]] = {}
+    unresolved: list[UnresolvedDependency] = []
+    for owner_node, (seed_files, pkg_root) in owner_nodes.items():
+        seen_rs: set[str] = set()
+        queue = sorted(path for path in seed_files if path.endswith(".rs"))
+        while queue:
+            rs_file = queue.pop()
+            if rs_file in seen_rs:
+                continue
+            seen_rs.add(rs_file)
+            found, has_unresolved = _scan_rust_compile_includes(workspace.repo, rs_file, pkg_root, files)
+            if found:
+                extra_edges.setdefault(owner_node, set()).update(found)
+                for nxt in found:
+                    if nxt.endswith(".rs") and nxt not in seen_rs:
+                        queue.append(nxt)
+            if has_unresolved:
+                unresolved.append(
+                    UnresolvedDependency(
+                        file=rs_file,
+                        kind="include",
+                        scope=UnresolvedScope(kind="any"),
+                        reason="Unresolved compile-time include!/#[path] target",
+                    )
+                )
+    return extra_edges, unresolved
+
+
 def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
     """Permanent package-level fallback graph preserving Invariant I6 (non-transitive dev-deps).
 
@@ -135,9 +305,9 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
       Standalone testable `test`/`bench` root files depend only on their own file + `package:<name>`
       + `dev_deps`.
     - Normal/build/proc-macro path dependencies connect `package:<name>` -> `package:<dep>`
-      transitively.
-    - Dev dependencies attach directly onto every `test=true` target's `inputs` without routing
-      `package:<name>` through them so `dev_deps` remain non-transitive.
+      transitively; literal `include*!` and `#[path]` edges are scanned across packages.
+    - Dev dependencies attach directly onto every `test=true` or `doctest=true` target's `inputs`
+      without routing `package:<name>` through them so `dev_deps` remain non-transitive.
     """
     standalone_roots = {t.file for t in workspace.targets if t.kind in {"test", "bench"} and t.test}
     roots_longest_first = sorted(
@@ -153,15 +323,28 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         if owner is not None:
             pkg_files[owner].add(path)
 
+    owner_nodes: dict[str, tuple[set[str], str]] = {
+        f"package:{name}": (pkg_files[name], pkg.package_root)
+        for name, pkg in sorted(workspace.packages.items())
+    }
+    for target in workspace.targets:
+        if target.file in standalone_roots:
+            owner_nodes[target.file] = ({target.file}, workspace.packages[target.package].package_root)
+    include_edges, unresolved = _collect_cross_package_includes(workspace, files, owner_nodes)
+
     edges: dict[str, list[str]] = {}
     for name, pkg in sorted(workspace.packages.items()):
-        deps = set(pkg_files[name])
+        node = f"package:{name}"
+        deps = set(pkg_files[name]) | include_edges.get(node, set())
         if pkg.manifest_path in files:
             deps.add(pkg.manifest_path)
         if pkg.build_script and pkg.build_script in files:
             deps.add(pkg.build_script)
         deps.update(f"package:{dep}" for dep in pkg.normal_deps if dep in workspace.packages)
-        edges[f"package:{name}"] = sorted(deps)
+        edges[node] = sorted(deps)
+    for target_file, found in include_edges.items():
+        if not target_file.startswith("package:"):
+            edges[target_file] = sorted(found)
 
     graph_targets: list[GraphTarget] = []
     for target in workspace.targets:
@@ -189,23 +372,34 @@ def package_graph(workspace: CargoWorkspace, files: set[str]) -> CargoGraph:
         global_inputs=list(CARGO_ENVIRONMENT_NAMES),
         targets=graph_targets,
         edges=edges,
+        unresolved=unresolved,
     )
 
 
 def _validate_graph_targets(graph: CargoGraph, workspace: CargoWorkspace) -> None:
-    expected = {t.file: t.binary_id for t in workspace.test_targets}
-    actual = {t.file: t.binary_id for t in graph.targets if t.test}
-    if expected != actual:
+    """Validate both `test=true` and `doctest=true` target membership against `cargo metadata`."""
+    checks = (
+        ("test", {t.file: t.binary_id for t in workspace.test_targets}, {t.file: t.binary_id for t in graph.targets if t.test}),
+        (
+            "doctest",
+            {t.file: t.binary_id for t in workspace.doctest_targets},
+            {t.file: t.binary_id for t in graph.targets if t.doctest},
+        ),
+    )
+    parts: list[str] = []
+    for label, expected, actual in checks:
+        if expected == actual:
+            continue
         missing = sorted(set(expected) - set(actual))
         extra = sorted(set(actual) - set(expected))
         mismatched = sorted(f for f in set(expected) & set(actual) if expected[f] != actual[f])
-        parts = []
         if missing:
-            parts.append(f"missing={missing}")
+            parts.append(f"missing_{label}={missing}")
         if extra:
-            parts.append(f"extra={extra}")
+            parts.append(f"extra_{label}={extra}")
         if mismatched:
-            parts.append(f"binary_id_mismatch={mismatched}")
+            parts.append(f"{label}_binary_id_mismatch={mismatched}")
+    if parts:
         raise ValueError(f"cargo-selective targets do not match cargo metadata ({'; '.join(parts)})")
 
 
@@ -414,24 +608,49 @@ class CargoRunner:
         return path in files and bool(CI_TEST.fullmatch(path))
 
 
-def _resolve_lane_manifest(repo: Path, lanes: dict[str, Lane], manifest_path: str) -> str | None:
+def _resolve_lane_manifests(repo: Path, lanes: dict[str, Lane], manifest_path: str) -> list[str]:
     if (repo / manifest_path).is_file():
-        return manifest_path
+        return [manifest_path]
     if manifest_path != "Cargo.toml":
-        return None
+        return []
     from pytest_selective.impact_graph import within
 
     candidates: list[str] = []
     for manifest in discover_cargo_manifests(repo):
         rel = repository_path(manifest, repo)
         rel_dir = rel.rsplit("/", 1)[0] if "/" in rel else "."
-        if any(
-            within(rel, root) or within(root, rel_dir)
-            for lane in lanes.values()
-            for root in lane.roots
-        ):
+        if any(within(rel, root) or within(root, rel_dir) for lane in lanes.values() for root in lane.roots):
             candidates.append(rel)
-    return candidates[0] if len(candidates) == 1 else None
+    return candidates
+
+
+def _fallback_rust_lanes(
+    repo: Path,
+    lanes: dict[str, Lane],
+    changed: set[str],
+    admitted: set[str],
+    reason: str,
+) -> dict[str, list[str]]:
+    """Conservatively select every lane owning any Rust source (including custom target paths)."""
+    from pytest_selective.impact_graph import within
+
+    all_paths = set(tracked_files(repo)) | changed
+    rs_paths = {path for path in all_paths if path.endswith(".rs")}
+    if not rs_paths:
+        return {}
+    rust_lanes = [
+        name
+        for name, lane in lanes.items()
+        if name not in admitted
+        and any(lane.contains_test(path) or any(within(path, root) for root in lane.roots) for path in rs_paths)
+    ]
+    unclaimed = {
+        path
+        for path in rs_paths
+        if not any(lane.contains_test(path) or any(within(path, root) for root in lane.roots) for lane in lanes.values())
+    }
+    target_lanes = [name for name in lanes if name not in admitted] if (unclaimed or not rust_lanes) else rust_lanes
+    return {name: [reason] for name in target_lanes}
 
 
 def cargo_lane_reasons(
@@ -448,15 +667,21 @@ def cargo_lane_reasons(
     selected_files: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """Reasons each lane with Cargo tests is selected; lanes without them are absent."""
-    resolved_manifest = _resolve_lane_manifest(repo, lanes, manifest_path)
-    if resolved_manifest is None:
+    manifests = _resolve_lane_manifests(repo, lanes, manifest_path)
+    if not manifests:
         return {}
-    workspace: CargoWorkspace | None = None
+    if len(manifests) > 1:
+        reason = f"full-suite fallback: multiple nested Cargo workspaces found: {', '.join(manifests)}"
+        return _fallback_rust_lanes(repo, lanes, changed, admitted or set(), reason)
+
+    resolved_manifest = manifests[0]
     try:
         workspace = load_workspace(repo, manifest_path=resolved_manifest)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        # Leave workspace=None so native_lane_reasons turns missing/broken cargo into a clean fallback.
-        workspace = None
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # Fallback across every lane containing any .rs file (including custom `[lib] path = "..."`!).
+        reason = f"full-suite fallback: Cargo dependency graph unavailable: {failure(error)}"
+        return _fallback_rust_lanes(repo, lanes, changed, admitted or set(), reason)
+
     return native_lane_reasons(
         CargoRunner(
             manifest_path=resolved_manifest,

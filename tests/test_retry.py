@@ -200,6 +200,8 @@ def test_retry_parses_cargo_nextest_failures_and_skips_retries_and_unknown_binar
         "   LEAK-FAIL [   0.015s] (5/6) demo tests::leaked\n"
         "    EXECFAIL [   0.005s] demo tests::exec_err\n"
         "     SIGABRT [   0.005s] (6/6) demo tests::aborted\n"
+        "  TRY 2 ABRT [   0.005s] (6/6) demo tests::retry_aborted\n"
+        "     SIGSEGV [   0.005s] demo tests::segfaulted\n"
         "        FAIL [   0.015s] demo::integ bad_case\n"
         "        FAIL [   0.005s] gone-crate::integ removed_test\n",
         encoding="utf-8",
@@ -209,7 +211,7 @@ def test_retry_parses_cargo_nextest_failures_and_skips_retries_and_unknown_binar
     assert out.strip() == (
         "cargo nextest run --workspace -E "
         "'(binary_id(=demo) & test(/^(?:tests::aborted|tests::broken|tests::exec_err"
-        "|tests::flaky_configured_fail|tests::leaked|tests::retry_fail)$/)) | "
+        "|tests::flaky_configured_fail|tests::leaked|tests::retry_aborted|tests::retry_fail|tests::segfaulted)$/)) | "
         "(binary_id(=demo::integ) & test(/^(?:bad_case)$/))'"
     )
     assert "gone-crate::integ removed_test" in err

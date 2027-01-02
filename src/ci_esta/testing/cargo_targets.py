@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+
+from ci_esta.testing.repo_paths import in_repository_path
 
 _LIB_KINDS = frozenset({"lib", "rlib", "dylib", "cdylib", "staticlib"})
 _SKIP_MANIFEST_DIRS = frozenset({".git", "target", "node_modules", ".venv", "__pycache__", ".tox"})
@@ -20,15 +22,16 @@ CARGO_ENVIRONMENT_NAMES: tuple[str, ...] = (
     ".cargo/config",
     ".config/nextest.toml",
 )
+TargetKind = Literal["lib", "proc-macro", "bin", "test", "example", "bench"]
 
 
 @dataclass(frozen=True)
-class RawCargoTarget:
-    """One parsed Cargo target with repository-relative root file and nextest `binary_id`."""
+class CargoTarget:
+    """One parsed Cargo target with repository-relative root file and nextest `binary_id` (I1)."""
 
     file: str
     package: str
-    kind: str
+    kind: TargetKind
     name: str
     binary_id: str
     test: bool
@@ -36,7 +39,7 @@ class RawCargoTarget:
     package_root: str
 
 
-def normalize_cargo_target_kind(kinds: Sequence[str]) -> str | None:
+def normalize_cargo_target_kind(kinds: Sequence[str]) -> TargetKind | None:
     """Normalize Cargo metadata target `kind` list to a canonical single kind, skipping build scripts."""
     kind_set = set(kinds)
     if "custom-build" in kind_set:
@@ -47,7 +50,7 @@ def normalize_cargo_target_kind(kinds: Sequence[str]) -> str | None:
         return "lib"
     for kind in ("test", "bin", "example", "bench"):
         if kind in kind_set:
-            return kind
+            return kind  # type: ignore[return-value]
     return None
 
 
@@ -76,32 +79,24 @@ def cargo_metadata_json(repo: Path, manifest_path: Path | None = None) -> dict[s
     return json.loads(result.stdout)
 
 
-def _in_repo_relative(repo_real: str, path: Path) -> str | None:
-    rel = os.path.relpath(os.path.realpath(path), repo_real).replace("\\", "/")
-    if rel == ".." or rel.startswith("../"):
-        return None
-    return "." if rel == "." else rel.removeprefix("./")
-
-
 def extract_package_targets(
     repo: Path,
     raw_package: Mapping[str, object],
     *,
     pkg_root: str | None = None,
     allow_outside: bool = False,
-) -> tuple[list[RawCargoTarget], str | None]:
+) -> tuple[list[CargoTarget], str | None]:
     """Parse one `cargo metadata` package entry into normalized targets and optional build script."""
     pkg_name = raw_package.get("name")
     raw_targets = raw_package.get("targets")
     if not isinstance(pkg_name, str) or not isinstance(raw_targets, list):
         return [], None
-    repo_real = os.path.realpath(repo)
     resolved_pkg_root = pkg_root
     if resolved_pkg_root is None and isinstance(raw_package.get("manifest_path"), str):
-        resolved_pkg_root = _in_repo_relative(repo_real, Path(str(raw_package["manifest_path"])).parent) or "."
+        resolved_pkg_root = in_repository_path(Path(str(raw_package["manifest_path"])).parent, repo) or "."
     resolved_pkg_root = resolved_pkg_root or "."
 
-    targets: list[RawCargoTarget] = []
+    targets: list[CargoTarget] = []
     build_script: str | None = None
     for raw_target in raw_targets:
         if not isinstance(raw_target, dict):
@@ -111,19 +106,19 @@ def extract_package_targets(
         if not isinstance(src_path, str):
             continue
         if "custom-build" in raw_kinds:
-            build_script = _in_repo_relative(repo_real, Path(src_path))
+            build_script = in_repository_path(Path(src_path), repo)
             continue
         kind = normalize_cargo_target_kind(raw_kinds)
         target_name = raw_target.get("name")
         if kind is None or not isinstance(target_name, str):
             continue
-        rel_file = _in_repo_relative(repo_real, Path(src_path))
+        rel_file = in_repository_path(Path(src_path), repo)
         if rel_file is None:
             if allow_outside:
                 continue
             raise ValueError(f"Cargo target {target_name!r} in {pkg_name!r} lies outside repository")
         targets.append(
-            RawCargoTarget(
+            CargoTarget(
                 file=rel_file,
                 package=pkg_name,
                 kind=kind,

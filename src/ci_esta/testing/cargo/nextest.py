@@ -1,4 +1,4 @@
-"""`cargo-nextest` listing, ARG_MAX-safe filtersets, tool configs, JUnit parsing, and sharding."""
+"""`cargo-nextest` listing, ARG_MAX-safe filtersets, merged configs, JUnit parsing, and sharding."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class NextestListResult(BaseModel):
 
 
 class ShardSpec(JsonContract):
-    """One duration-balanced nextest shard and its portable `--tool-config-file`."""
+    """One duration-balanced nextest shard and its portable `--config-file`."""
 
     model_config = ConfigDict(frozen=True, alias_generator=to_camel, populate_by_name=True)
 
@@ -57,13 +57,17 @@ class ShardSpec(JsonContract):
 
 
 class ShardPlan(JsonContract):
-    """Portable shard plan artifact emitted by `plan-cargo-shards` and consumed by matrix shards."""
+    """Portable shard plan artifact emitted by `plan-cargo-shards` and validated by matrix shards."""
 
     model_config = ConfigDict(frozen=True, alias_generator=to_camel, populate_by_name=True)
 
     schema_version: Literal["ci-esta/cargo-shard-plan/v1"] = "ci-esta/cargo-shard-plan/v1"
+    tested_sha: str = ""
     manifest_path: str = "Cargo.toml"
     profile: str = "default"
+    cargo_args: list[str] = Field(default_factory=list)
+    nextest_args: list[str] = Field(default_factory=list)
+    archive_mode: bool = False
     total_shards: int
     listed_binaries: list[str] = Field(default_factory=list)
     empty_targets: list[str] = Field(default_factory=list)
@@ -116,26 +120,60 @@ def _read_nextest_config(workspace_root: Path) -> dict[str, object]:
     return tomllib.loads(config_path.read_text(encoding="utf-8"))
 
 
-def _inherited_default_filter(workspace_root: Path, inherits: str) -> str | None:
-    """Return the effective `default-filter` inherited from `.config/nextest.toml` for `inherits`."""
+def _profile_chain(workspace_root: Path, inherits: str) -> list[dict[str, object]]:
+    """Return `[profile.<inherits>]` sections from child to parent along the `inherits` chain."""
     config = _read_nextest_config(workspace_root)
     profiles = config.get("profile")
     if not isinstance(profiles, dict):
-        return None
+        return []
+    chain: list[dict[str, object]] = []
     current: str | None = inherits
     seen: set[str] = set()
     while current is not None and current not in seen:
         seen.add(current)
         section = profiles.get(current)
         if isinstance(section, dict):
-            raw_filter = section.get("default-filter")
-            if isinstance(raw_filter, str) and raw_filter.strip():
-                return raw_filter.strip()
+            chain.append(section)
             parent = section.get("inherits")
             if isinstance(parent, str) and parent.strip():
                 current = parent.strip()
                 continue
         current = "default" if current != "default" else None
+    return chain
+
+
+def _inherited_default_filter(workspace_root: Path, inherits: str) -> str | None:
+    """Return the effective top-level `default-filter` inherited for `inherits`."""
+    for section in _profile_chain(workspace_root, inherits):
+        raw_filter = section.get("default-filter")
+        if isinstance(raw_filter, str) and raw_filter.strip():
+            return raw_filter.strip()
+    return None
+
+
+def _inherited_default_filter_overrides(workspace_root: Path, inherits: str) -> list[tuple[object, str]]:
+    """Collect inherited `[[profile.*.overrides]]` entries that set `default-filter`."""
+    found: list[tuple[object, str]] = []
+    for section in _profile_chain(workspace_root, inherits):
+        overrides = section.get("overrides")
+        if not isinstance(overrides, list):
+            continue
+        for entry in overrides:
+            if not isinstance(entry, dict):
+                continue
+            raw_filter = entry.get("default-filter")
+            if isinstance(raw_filter, str) and raw_filter.strip():
+                found.append((entry.get("platform"), raw_filter.strip()))
+    return found
+
+
+def _format_toml_platform(platform: object) -> str | None:
+    if isinstance(platform, str):
+        return f"platform = {json.dumps(platform)}"
+    if isinstance(platform, dict):
+        pairs = [f"{k} = {json.dumps(v)}" for k, v in platform.items() if isinstance(k, str) and isinstance(v, str)]
+        if pairs:
+            return f"platform = {{ {', '.join(pairs)} }}"
     return None
 
 
@@ -211,13 +249,7 @@ def write_tool_config(
     junit_relpath: str = "junit.xml",
     repo: Path | None = None,
 ) -> Path:
-    """Write an ARG_MAX-safe `--config-file` TOML merging `.config/nextest.toml` (Invariant I2).
-
-    Merging the repository's `.config/nextest.toml` (when present) lets `profile_name` inherit
-    custom repository profiles such as `ci` without triggering cargo-nextest exit 96, preserves
-    `[store]`, `[test-groups]`, and `[[profile.*.overrides]]`, and intersects any inherited
-    `default-filter` with `filterset`.
-    """
+    """Write an ARG_MAX-safe `--config-file` TOML merging `.config/nextest.toml` (Invariant I2)."""
     if not _PROFILE_NAME.fullmatch(profile_name):
         raise ValueError(f"Invalid nextest profile name: {profile_name!r}")
     if not _PROFILE_NAME.fullmatch(inherits):
@@ -233,12 +265,29 @@ def write_tool_config(
         f"[profile.{profile_name}]",
         f"inherits = {json.dumps(inherits)}",
     ]
+    override_lines: list[str] = []
     if filterset is not None:
         effective_filter = filterset
         if repo is not None and filterset != "none()":
             inherited_filter = _inherited_default_filter(repo, inherits)
             if inherited_filter is not None:
                 effective_filter = f"({inherited_filter}) & ({filterset})"
+            # Mirror inherited platform `default-filter` overrides so child overrides take precedence
+            # over parent overrides without losing platform exclusions or defeating sharding.
+            inherited_overrides = _inherited_default_filter_overrides(repo, inherits)
+            if inherited_overrides:
+                for platform, ov_filter in inherited_overrides:
+                    override_lines.append(f"[[profile.{profile_name}.overrides]]")
+                    if (plat_line := _format_toml_platform(platform)) is not None:
+                        override_lines.append(plat_line)
+                    override_lines.append(f"default-filter = {json.dumps(f'({ov_filter}) & ({filterset})')}")
+                override_lines.extend(
+                    [
+                        f"[[profile.{profile_name}.overrides]]",
+                        'platform = "cfg(all())"',
+                        f"default-filter = {json.dumps(effective_filter)}",
+                    ]
+                )
         lines.append(f"default-filter = {json.dumps(effective_filter)}")
     lines.extend(
         [
@@ -250,6 +299,8 @@ def write_tool_config(
             "",
         ]
     )
+    if override_lines:
+        lines.extend([*override_lines, ""])
     rendered = f"{base_text}\n\n" + "\n".join(lines) if base_text else "\n".join(lines)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(rendered, encoding="utf-8")

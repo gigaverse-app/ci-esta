@@ -34,3 +34,17 @@ distinct:
       InputGraph is an in-memory dependency graph produced by native test runners (mapping test units and setup
       files to transitive repository inputs), whereas adoption.py::ActionUse is a Pydantic inventory row describing
       a GitHub Actions `uses:` reference in a workflow; they belong to unrelated domains and evolve independently.
+  - symbol: "src/ci_esta/testing/cargo/graph.py::GraphTarget"
+    from:
+      - "src/ci_esta/testing/cargo_targets.py::CargoTarget"
+    reason: >-
+      GraphTarget is the external `cargo-selective/graph/v1` Pydantic wire contract carrying graph `inputs: list[str]`,
+      whereas cargo_targets.py::CargoTarget is a stdlib-only dataclass parsed from `cargo metadata` carrying
+      `package_root: str` so report_dialects.py can resolve nextest JUnit targets without importing the Cargo graph.
+  - symbol: "src/ci_esta/testing/cargo/graph.py::UnresolvedScope"
+    from:
+      - "actions/docker-stage-key/stage_key.py::ContextEntry"
+    reason: >-
+      UnresolvedScope is a Pydantic wire model for a `cargo-selective/graph/v1` unresolved static-analysis reader
+      scope (any/dir/file/package), whereas ContextEntry is a standalone Docker stage-key build context entry; they
+      belong to unrelated domains and evolve independently.

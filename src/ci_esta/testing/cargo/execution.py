@@ -149,7 +149,9 @@ def _verify_batch_junit(
             f"Missing {len(missing_cases)} planned test case(s) in JUnit",
         )
     executed_files = sorted(f for f in target_files if f in positively_listed)
-    return executed_files, failed_files, canonical_durations, None
+    unlisted = sorted(set(target_files) - positively_listed)
+    err = f"Targets absent from nextest listing: {', '.join(unlisted)}" if unlisted else None
+    return executed_files, failed_files, canonical_durations, err
 
 
 def _nextest_list(
@@ -208,10 +210,20 @@ def _junit_candidates(
     junit_relpath: str,
 ) -> list[Path]:
     ws_root = workspace.workspace_root_path
+    env_target_raw = (os.environ.get("CARGO_TARGET_DIR") or "").strip()
+    env_target_dir: Path | None = None
+    if env_target_raw:
+        raw_path = Path(env_target_raw)
+        env_target_dir = raw_path if raw_path.is_absolute() else (ws_root / raw_path)
     dirs: list[Path] = []
+    # cargo-nextest's default `[store].dir` is `<workspace_root>/target/nextest` even when
+    # `CARGO_TARGET_DIR` points outside the repository, so always check `ws_root / "target"`
+    # alongside `listed_target_dir`, `workspace.target_directory`, and `CARGO_TARGET_DIR`.
     for candidate_dir in (
+        ws_root / "target",
         listed_target_dir,
         workspace.target_directory,
+        env_target_dir,
         (_archive_extract_dir(request) / "target") if request.archive_file else None,
     ):
         if candidate_dir is None:
@@ -493,34 +505,15 @@ def cargo_work_selection_report(execution: CargoExecution, context: ReportContex
     return base.model_copy(update={"decisions": [*base.decisions, doctest_decision]})
 
 
-def _load_or_build_shard_plan(
+def _list_remaining_for_sharding(
     request: CargoRunRequest,
     workspace: CargoWorkspace,
     remaining: list[str],
     *,
     compile_full: bool,
     filter_full: bool,
-    costs: dict[str, float],
     env: dict[str, str],
-) -> tuple[ShardPlan | None, Path, Path | None, BatchExecution | None]:
-    if request.shard_plan is not None:
-        plan_path = request.shard_plan.resolve()
-        plan = ShardPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
-        if request.shard_index is not None and request.shard_index > plan.total_shards:
-            raise ValueError(f"shard_index ({request.shard_index}) exceeds shard_plan total_shards ({plan.total_shards})")
-        if filter_full and not any(spec.cases for spec in plan.shards):
-            return (
-                None,
-                plan_path.parent,
-                None,
-                BatchExecution(
-                    shard=request.shard_index or 1, affected=not compile_full, exit_code=1,
-                    duration_ms=0.0, executed_files=None,
-                    error="Full Cargo shard plan contains zero tests", failed_files=None,
-                ),
-            )
-        return plan, plan_path.parent, None, None
-
+) -> tuple[NextestListResult | None, int, str | None]:
     packages = sorted({workspace.file_to_target[f].package for f in remaining if f in workspace.file_to_target})
     list_cfg = _prepare_batch_config(
         request, workspace, batch_name="shard-list", profile_name="ci-esta-list",
@@ -531,7 +524,92 @@ def _load_or_build_shard_plan(
         request, packages, compile_full=compile_full, for_list=True, workspace_root=workspace.workspace_root_path
     )
     common = ["--config-file", str(list_cfg), "--profile", "ci-esta-list", *list_scope, *request.nextest_args]
-    listed, list_rc, list_err = _nextest_list(request, common, env)
+    return _nextest_list(request, common, env)
+
+
+def _validate_saved_shard_plan(
+    plan: ShardPlan,
+    request: CargoRunRequest,
+    workspace: CargoWorkspace,
+    tested_sha: str,
+    remaining: list[str],
+    *,
+    compile_full: bool,
+    filter_full: bool,
+    env: dict[str, str],
+) -> tuple[Path | None, str | None]:
+    """Validate saved `ShardPlan` metadata, revision, and live test-case union before running."""
+    if request.shard_index is not None and request.shard_index > plan.total_shards:
+        raise ValueError(f"shard_index ({request.shard_index}) exceeds shard_plan total_shards ({plan.total_shards})")
+    mismatches: list[str] = []
+    if plan.manifest_path != workspace.manifest_path:
+        mismatches.append(f"manifest_path ({plan.manifest_path!r} != {workspace.manifest_path!r})")
+    if plan.profile != request.profile:
+        mismatches.append(f"profile ({plan.profile!r} != {request.profile!r})")
+    if plan.archive_mode != bool(request.archive_file):
+        mismatches.append(f"archive_mode ({plan.archive_mode} != {bool(request.archive_file)})")
+    if not request.archive_file and plan.cargo_args != list(request.cargo_args):
+        mismatches.append(f"cargo_args ({plan.cargo_args!r} != {list(request.cargo_args)!r})")
+    if plan.nextest_args != list(request.nextest_args):
+        mismatches.append(f"nextest_args ({plan.nextest_args!r} != {list(request.nextest_args)!r})")
+    if not plan.tested_sha or (tested_sha and plan.tested_sha != tested_sha):
+        mismatches.append(f"tested_sha ({plan.tested_sha!r} != {tested_sha!r})")
+    if mismatches:
+        return None, f"Shard plan does not match current run: {'; '.join(mismatches)}"
+    if filter_full and not any(spec.cases for spec in plan.shards):
+        return None, "Full Cargo shard plan contains zero tests"
+
+    listed, _list_rc, list_err = _list_remaining_for_sharding(
+        request, workspace, remaining, compile_full=compile_full, filter_full=filter_full, env=env
+    )
+    if listed is None:
+        return None, list_err or "Failed to verify shard plan against cargo nextest list"
+    live_cases = {(case.binary_id, case.test_name) for case in listed.cases}
+    planned_cases = {case for spec in plan.shards for case in spec.cases}
+    missing_cases = live_cases - planned_cases
+    if missing_cases:
+        return listed.target_directory, f"Shard plan is stale: missing {len(missing_cases)} live test case(s)"
+    if filter_full and (extra_cases := planned_cases - live_cases):
+        return listed.target_directory, f"Shard plan is stale: contains {len(extra_cases)} absent test case(s)"
+    missing_binaries = set(listed.binaries) - set(plan.listed_binaries)
+    if missing_binaries:
+        return listed.target_directory, f"Shard plan is stale: missing listed binaries {sorted(missing_binaries)}"
+    return listed.target_directory, None
+
+
+def _load_or_build_shard_plan(
+    request: CargoRunRequest,
+    workspace: CargoWorkspace,
+    remaining: list[str],
+    *,
+    tested_sha: str,
+    compile_full: bool,
+    filter_full: bool,
+    costs: dict[str, float],
+    env: dict[str, str],
+) -> tuple[ShardPlan | None, Path, Path | None, BatchExecution | None]:
+    if request.shard_plan is not None:
+        plan_path = request.shard_plan.resolve()
+        plan = ShardPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        listed_target_dir, err = _validate_saved_shard_plan(
+            plan, request, workspace, tested_sha, remaining,
+            compile_full=compile_full, filter_full=filter_full, env=env,
+        )
+        if err is not None:
+            return (
+                None,
+                plan_path.parent,
+                listed_target_dir,
+                BatchExecution(
+                    shard=request.shard_index or 1, affected=not compile_full, exit_code=1,
+                    duration_ms=0.0, executed_files=None, error=err, failed_files=None,
+                ),
+            )
+        return plan, plan_path.parent, listed_target_dir, None
+
+    listed, list_rc, list_err = _list_remaining_for_sharding(
+        request, workspace, remaining, compile_full=compile_full, filter_full=filter_full, env=env
+    )
     if listed is None:
         return (
             None,
@@ -565,8 +643,12 @@ def _load_or_build_shard_plan(
         output_dir=request.output_directory, inherits=request.profile, repo=workspace.workspace_root_path,
     )
     plan = ShardPlan(
+        tested_sha=tested_sha,
         manifest_path=workspace.manifest_path,
         profile=request.profile,
+        cargo_args=[] if request.archive_file else list(request.cargo_args),
+        nextest_args=list(request.nextest_args),
+        archive_mode=bool(request.archive_file),
         total_shards=len(specs),
         listed_binaries=sorted(listed_binaries),
         empty_targets=sorted(positively_listed - listed_case_files),
@@ -580,6 +662,7 @@ def _execute_sharded_remaining(
     workspace: CargoWorkspace,
     remaining: list[str],
     *,
+    tested_sha: str,
     compile_full: bool,
     filter_full: bool,
     costs: dict[str, float],
@@ -587,7 +670,8 @@ def _execute_sharded_remaining(
 ) -> tuple[list[BatchExecution], dict[str, float]]:
     """Execute pre-planned or dynamically balanced shards with positive listing & case verification."""
     plan, config_base, listed_target_dir, err_batch = _load_or_build_shard_plan(
-        request, workspace, remaining, compile_full=compile_full, filter_full=filter_full, costs=costs, env=env
+        request, workspace, remaining, tested_sha=tested_sha,
+        compile_full=compile_full, filter_full=filter_full, costs=costs, env=env,
     )
     if plan is None:
         assert err_batch is not None
@@ -641,6 +725,7 @@ def _run_batches(
     request: CargoRunRequest,
     workspace: CargoWorkspace,
     *,
+    tested_sha: str,
     previous: list[str],
     remaining: list[str],
     full_plan: bool,
@@ -671,7 +756,7 @@ def _run_batches(
         full_remaining = full_plan and (not previous or request.shard_index is not None)
         if request.shards > 1 or request.shard_plan is not None:
             batches, durations = _execute_sharded_remaining(
-                request, workspace, remaining,
+                request, workspace, remaining, tested_sha=tested_sha,
                 compile_full=full_plan, filter_full=full_remaining, costs=costs, env=env,
             )
             executions.extend(batches)
@@ -750,7 +835,17 @@ def _publish_cargo_execution(
     incomplete_single = request.shard_index is None and not result.complete
     incomplete_shard = request.shard_index is not None and not known
     if (incomplete_single or incomplete_shard) and result.nextest_exit_code == 0:
-        print("Cargo execution inventory is incomplete; successful processes alone cannot establish validation", file=sys.stderr)
+        expected_files = (
+            inventory
+            if result.mode == "full"
+            else sorted(set(result.selected_files or []) | set(result.always_run_files) | set(result.previous_failures))
+        )
+        missing = sorted(set(expected_files) - set(result.executed_files or [])) if result.executed_files is not None else []
+        detail = f" (missing targets: {', '.join(missing)})" if missing else ""
+        print(
+            f"Cargo execution inventory is incomplete{detail}; successful processes alone cannot establish validation",
+            file=sys.stderr,
+        )
         result.nextest_exit_code = 1
         result.exit_code = result.exit_code or 1
     if history_path is not None and result.exit_code == 0:
@@ -768,6 +863,19 @@ def _publish_cargo_execution(
         },
     )
     return result
+
+
+def _resolve_shard_costs(request: CargoRunRequest, history_path: Path | None) -> dict[str, float]:
+    """Return shard timing hints, ignoring local histories on uncoordinated indexed shards."""
+    if request.shard_index is not None and request.shard_plan is None:
+        if history_path is not None:
+            print(
+                "ci-esta cargo: ignoring local timing-history for indexed shard without shard-plan; "
+                "pass shard-plan from plan-cargo-shards for duration-balanced matrix shards",
+                file=sys.stderr,
+            )
+        return {}
+    return load_timing_costs(history_path)
 
 
 def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
@@ -815,6 +923,8 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
     plan = select_affected(request, runner)
     precision: str = cargo_graph.precision if cargo_graph is not None and plan.mode != "full" else "full"
 
+    # Capture original selection BEFORE canary admission so indexed matrix shards partition identically!
+    base_selected = list(inventory if plan.mode == "full" else (plan.selected_files or []))
     admitted_previous = request.previous_failures if request.shard_index in (None, 1) else []
     plan, previous = admit_failed_tests(plan, inventory, admitted_previous)
     request.output_directory.mkdir(parents=True, exist_ok=True)
@@ -825,19 +935,17 @@ def run_cargo_tests(request: CargoRunRequest) -> CargoExecution:
         else [workspace.file_to_target[f] for f in (plan.selected_files or []) if f in workspace.file_to_target]
     )
     selected_packages = sorted({t.package for t in selected_targets})
-    partition_inventory = inventory if plan.mode == "full" else (plan.selected_files or [])
-    # In indexed matrix shards (shard_index is set), never remove previous-failures before
-    # partitioning so shard 1 and shards 2..N always agree on identical shard boundaries.
     remaining = (
-        list(partition_inventory)
+        list(base_selected)
         if request.shard_index is not None
-        else [f for f in partition_inventory if f not in previous]
+        else [f for f in base_selected if f not in previous]
     )
+    shard_costs = _resolve_shard_costs(request, history_path)
 
     started = time.perf_counter()
     executions, observed_durations, outcome = _run_batches(
-        request, workspace, previous=previous, remaining=remaining,
-        full_plan=plan.mode == "full", costs=load_timing_costs(history_path), env=env,
+        request, workspace, tested_sha=plan.tested_sha, previous=previous, remaining=remaining,
+        full_plan=plan.mode == "full", costs=shard_costs, env=env,
     )
     nextest_duration_ms = (time.perf_counter() - started) * 1000
     doctest_packages = _select_doctest_packages(request, workspace, plan, cargo_graph, files, declarations)
