@@ -94,6 +94,7 @@ extra:
   - docs/benchmarks/2026-11-17-self-hosted-disk.md
   - docs/benchmarks/2026-11-17-shard-cpus.md
   - docs/benchmarks/2026-11-17-shard-bytecode.md
+  - docs/benchmarks/2027-01-02-rust-ci-acceleration.md
   - docs/bun-test-selection.md
   - docs/rust-test-selection.md
   - docs/dependency-declarations.md
@@ -175,6 +176,7 @@ nav:
   - Compare alternatives: docs/alternatives.md
 - Benchmarks and evidence:
   - Case studies: docs/case-studies.md
+  - Rust CI acceleration (git-cliff, just, oxc): docs/benchmarks/2027-01-02-rust-ci-acceleration.md
   - When CI can be 10× faster and cheaper: adoption-case-studies.md
   - "From the trenches: faster, cheaper CI": case-study.md
   - A 2× faster CI replay for the Riemann Hypothesis proof: riemann-lean-ci.md
